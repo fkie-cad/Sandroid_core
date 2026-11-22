@@ -657,3 +657,35 @@ def test_writers_create_their_own_folder_and_readers_take_none_as_empty(
 
     extraction.pull_spotlight_files(["/data/x.db"])
     assert (device / "spotlight_files").is_dir()
+
+
+# --------------------------------------------------------------------------
+# Dialog buttons: Left / Right move the focus along the button row
+# --------------------------------------------------------------------------
+
+
+async def test_dialog_left_right_switch_the_focused_button() -> None:
+    from textual.app import App
+
+    from sandroid.tui.modals import ConfirmModal
+
+    results: list[bool | None] = []
+    app = App()
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.push_screen(
+            ConfirmModal("Attach?", yes_label="Attach anyway", no_label="Cancel"),
+            results.append,
+        )
+        await pilot.pause()
+        modal = app.screen
+        yes, no = modal.query_one("#yes"), modal.query_one("#no")
+        assert app.focused is yes
+        await pilot.press("right")
+        assert app.focused is no
+        await pilot.press("right")  # the end of the row: stays
+        assert app.focused is no
+        await pilot.press("left")
+        assert app.focused is yes
+        await pilot.press("right", "enter")  # Enter presses the focused Cancel
+        await pilot.pause()
+        assert results == [False]

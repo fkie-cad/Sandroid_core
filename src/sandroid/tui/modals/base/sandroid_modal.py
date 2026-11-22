@@ -299,6 +299,13 @@ class SandroidModal(ModalScreen[T], Generic[T]):
             self.focus_previous()
             return
 
+        if key in ("left", "right") and self._focus_sibling_button(
+            -1 if key == "left" else 1
+        ):
+            event.stop()
+            event.prevent_default()
+            return
+
         if (
             self.ENTER_SUBMITS_FROM_INPUT
             and key in ("enter", "return")
@@ -328,6 +335,30 @@ class SandroidModal(ModalScreen[T], Generic[T]):
 
     def action_focus_previous(self) -> None:
         self.focus_previous()
+
+    def _focus_sibling_button(self, step: int) -> bool:
+        """←/→ on a focused button: focus the neighbouring button in its row.
+
+        Returns:
+            Whether the key was used (a button had the focus).
+        """
+        focused = self.focused
+        if not isinstance(focused, Button) or focused.parent is None:
+            return False
+        row = [
+            child
+            for child in focused.parent.children
+            if isinstance(child, Button)
+            and child.focusable
+            and child.display
+            and child.visible
+        ]
+        if focused not in row:
+            return False
+        index = row.index(focused) + step
+        if 0 <= index < len(row):
+            row[index].focus()
+        return True
 
     def _press_primary_button(self) -> None:
         """Press the modal's primary button if present, else fall back to the first button."""
