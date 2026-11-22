@@ -2772,6 +2772,15 @@ class FilesPanel(Widget):
                 self._inspect_notify,
                 pulling=wl is not None and wl.is_looking(row.key),
             )
+        wl = self._watchlist_or_none()
+        if (
+            wl is not None
+            and wl.is_pulling(row.key)
+            and not file_inspect.load_versions(row.key)
+        ):
+            return [
+                ("", Text("Pulling a first version from the device…", style=_c("warn")))
+            ]
         return file_inspect.content_sections(row.key, self._inspect_notify)
 
     def _content_target(self, row: _Row) -> tuple[str, Path | None, str]:
@@ -3495,11 +3504,15 @@ class FilesPanel(Widget):
         self.open_input("look")
 
     def _look_at_versions(self, row: _Row) -> None:
-        """A watched file: its newest version, nothing pulled (without a
-        version yet the Content tab says ``u`` pulls one).
+        """A watched file: its newest version, nothing pulled. Never pulled
+        yet: ``v`` pulls its first version (as ``u``), into its history.
         """
         if file_inspect.load_versions(row.key):
             file_inspect.state_for(row.key).selected = None
+        else:
+            wl = self._watchlist_or_none()
+            if wl is not None and row.key in wl.rows and not wl.is_pulling(row.key):
+                wl.pull([row.key])
         self._open_content(row)
 
     def _inspected_row(self) -> _Row | None:

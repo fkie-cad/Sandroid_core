@@ -492,6 +492,39 @@ async def test_v_on_a_watched_file_shows_its_newest_version(tmp_path, monkeypatc
         assert store.quicklook_file(PLACES) is None
 
 
+async def test_v_on_a_watched_file_never_pulled_pulls_its_first_version(
+    tmp_path, monkeypatch
+):
+    from sandroid.tui.app import SandroidTUI
+
+    db = make_places(tmp_path / "device" / "places.sqlite", 2)
+    pulls = _fake_device(monkeypatch, tmp_path, {PLACES: lambda: db})
+    get_forensic_service().add_spotlight_file(PLACES)  # watched, no version
+    app = SandroidTUI()
+    async with app.run_test(size=(160, 45)) as pilot:
+        ms = await boot(app, pilot)
+        await pilot.press("3")
+        await settle(pilot)
+        panel = ms.lens_widget("files")
+        panel.refresh_rows()
+        panel.table.focus()
+        await settle(pilot)
+        assert panel.current_row().key == PLACES
+        await pilot.press("v")
+        await until(pilot, lambda: len(store.version_dirs(PLACES)) == 1)
+        await until(pilot, lambda: not panel.watchlist.is_pulling(PLACES))
+        await settle(pilot)
+        assert ms.query_one("#inspector").tab_name == "Content"
+        text = _sections_text(ms.inspector_content.tabs[2][1], width=90)
+        assert "moz_historyvisits · 8 of 8" in text
+        assert store.quicklook_file(PLACES) is None  # a version, not a look
+        assert pulls.count(PLACES) == 1
+        await pilot.press("v")  # now it has a version: nothing pulled
+        await settle(pilot)
+        assert pulls.count(PLACES) == 1
+        assert len(store.version_dirs(PLACES)) == 1
+
+
 async def test_shift_v_looks_at_a_typed_path(tmp_path, monkeypatch):
     from sandroid.tui.app import SandroidTUI
     from sandroid.tui.modals.db_browser_modal import DbBrowserModal

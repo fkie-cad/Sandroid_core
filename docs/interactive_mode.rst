@@ -352,7 +352,8 @@ Sandroid's own pulls (adb's ``sync svc``) never count as activity.
   ``quicklook/<package>/<app path>/`` with its ``acquisition.json``
   (``trigger: quicklook``), beside the versions and never one of them; the
   next ``v`` replaces it, so there is no history. On a watched file ``v``
-  opens the newest version and pulls nothing. Shift+``V`` asks for a
+  opens the newest version and pulls nothing; a watched file never pulled
+  yet gets its first version (as with ``u``). Shift+``V`` asks for a
   device path (one file, no ``*``) and looks at it the same way, also when
   the file is not in the list. Each look is a ``files/pull`` timeline line.
 - ``u`` pulls the row and diffs it against the previous pull, Shift+``U``
