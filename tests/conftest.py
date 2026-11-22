@@ -64,6 +64,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -430,9 +431,11 @@ def _reset_module_singletons(*, fresh_config: bool) -> None:
     # The process-wide "stop replaying" flag: a test that quits the TUI
     # (launcher -> Player.cancel_all) left it set, so a later Play on the
     # same worker raised "Replay cancelled".
-    player = sys.modules.get("sandroid.features.player")
-    if player is not None:
-        player.Player.clear_cancel()
+    # (A test may have a stand-in there until its monkeypatch undo: only a
+    # real Event is cleared; the reset before the next test gets it then.)
+    cancel = getattr(sys.modules.get("sandroid.features.player"), "_cancel_event", None)
+    if isinstance(cancel, threading.Event):
+        cancel.clear()
     # AI runtime singletons: agent manager (cancels live agents), arbiter,
     # permission store + approval broker, result-store cache, thread-index
     # locks.
