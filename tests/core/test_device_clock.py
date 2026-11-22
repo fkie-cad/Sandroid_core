@@ -1142,7 +1142,7 @@ def test_reconnect_after_reboot_starts_a_new_clock_world(monkeypatch, device):
         Adb, "send_adb_command", classmethod(lambda cls, c, **kw: adb.send(c))
     )
     monkeypatch.setattr(Adb, "_target_device", SERIAL)
-    monkeypatch.setattr(device_prep, "_settle", lambda serial, cancel: True)
+    monkeypatch.setattr(device_prep, "_settle", lambda serial, cancel, stage=None: True)
     monkeypatch.setattr(setup_checks.time, "sleep", lambda s: None)
     manager = DeviceManager()
     active = Device(serial=SERIAL, state="device", root_kind="adbd root")
