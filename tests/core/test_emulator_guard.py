@@ -89,8 +89,9 @@ def _guard(proc, monkeypatch, *, limit_gb=8, action="kill"):
 
 def test_launch_args_disable_vulkan():
     assert eg.emulator_launch_args() == ["-feature", "-Vulkan", "-gpu", "host"]
-    assert eg.emulator_launch_args(headless=True)[-1] == "swiftshader_indirect"
-    assert eg.vulkan_disabled(eg.emulator_launch_args(headless=True))
+    assert eg.emulator_launch_args(software_gpu=False)[-1] == "host"
+    assert eg.emulator_launch_args(software_gpu=True)[-1] == "swiftshader_indirect"
+    assert eg.vulkan_disabled(eg.emulator_launch_args(software_gpu=True))
 
 
 @pytest.mark.parametrize(

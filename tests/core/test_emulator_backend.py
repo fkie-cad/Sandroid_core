@@ -137,6 +137,9 @@ def test_build_emulator_command_boot_modes(opts, tail):
 
 
 def test_build_emulator_command_headless():
+    """Show in Sandroid (no window) keeps the host GPU unless software is
+    chosen: the window and the GPU are separate choices.
+    """
     cmd = emu.build_emulator_command(
         "/sdk/emulator", "Pixel", 5554, AvdLaunchOptions(headless=True, boot="cold")
     )
@@ -144,12 +147,29 @@ def test_build_emulator_command_headless():
         "-feature",
         "-Vulkan",
         "-gpu",
-        "swiftshader_indirect",
+        "host",
         "-no-window",
         "-no-boot-anim",
         "-no-snapshot-load",
         "-no-snapshot-save",
     ]
+
+
+@pytest.mark.parametrize(
+    ("headless", "software", "gpu"),
+    [
+        (False, False, "host"),
+        (True, False, "host"),
+        (False, True, "swiftshader_indirect"),
+        (True, True, "swiftshader_indirect"),
+    ],
+)
+def test_build_emulator_command_gpu_follows_software_gpu_only(headless, software, gpu):
+    opts = AvdLaunchOptions(headless=headless, software_gpu=software)
+    cmd = emu.build_emulator_command("/sdk/emulator", "Pixel", 5554, opts)
+    assert cmd[5:9] == ["-feature", "-Vulkan", "-gpu", gpu]
+    assert cmd.count("-gpu") == 1
+    assert ("-no-window" in cmd) is headless
 
 
 def test_free_console_port_skips_taken_and_busy(monkeypatch):
@@ -415,6 +435,31 @@ def test_old_prefs_migrate_wipe_to_normal_and_save_off(
     assert prefs["avds"]["B"]["save_on_exit"] is False
 
 
+def test_prefs_keep_software_gpu_and_old_headless_entries_use_the_host_gpu(
+    no_config, tmp_path, monkeypatch
+):
+    """An AVD remembered headless before software_gpu existed now launches
+    on the host GPU (no window, no software); a ticked software_gpu stays.
+    """
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    path = tmp_path / "xdg" / "sandroid" / "devices.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '{"schema_version": 1, "last_avd": null, "avds": {'
+        '"Old": {"headless": true, "boot": "normal", "snapshot": null}}}'
+    )
+    old = emu.remembered_options("Old")
+    assert old == AvdLaunchOptions(headless=True, software_gpu=False)
+    cmd = emu.build_emulator_command("/sdk/emulator", "Old", 5554, old)
+    assert cmd[cmd.index("-gpu") + 1] == "host"
+
+    emu.remember_launch("Soft", AvdLaunchOptions(software_gpu=True), make_last=False)
+    assert emu.load_launch_prefs()["avds"]["Soft"]["software_gpu"] is True
+    assert emu.remembered_options("Soft") == AvdLaunchOptions(software_gpu=True)
+    emu.remember_launch("Soft", AvdLaunchOptions(software_gpu=False), make_last=False)
+    assert emu.remembered_options("Soft").software_gpu is False
+
+
 def test_prefs_round_trip_never_store_wipe(no_config, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     assert emu.load_launch_prefs() == {
@@ -436,6 +481,7 @@ def test_prefs_round_trip_never_store_wipe(no_config, tmp_path, monkeypatch):
         "boot": "normal",
         "snapshot": None,
         "save_on_exit": False,
+        "software_gpu": False,
     }
     assert emu.remembered_options("A") == AvdLaunchOptions(headless=True)
     assert emu.remembered_options("B") == AvdLaunchOptions(

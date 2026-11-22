@@ -13,14 +13,21 @@ One screen replaces the old device / AVD / boot-mode pickers. Two boxes:
   contents: its persona snapshot, else clean_8g and the persona stage
   builds it). A snapshot whose ``snapshot.pb`` (read only) says the
   emulator refuses it, or that another emulator build wrote it, is marked
-  on the row and named in the box.
+  on the row and named in the box. A ready emulator's State says whether
+  its phone can be shown in Sandroid (``ready · screen`` / ``ready · no
+  screen``: it has a gRPC discovery file or not).
 * **Launch options** -- for the highlighted row. A stopped AVD's options
-  are editable and saved for that AVD at once (``devices.json``): boot
-  (quick / cold / a snapshot), headless, save state on exit and a one-off
-  wipe; ⏎ starts with exactly what is shown. ``c`` / ``n`` / ``h`` / ``s``
-  / ``w`` change them without leaving the list (the mouse works too). A
-  running emulator shows, read-only, what it was started with -- what ``R``
-  reuses. Physical devices show their state and what to do about it.
+  are editable and saved for that AVD at once (``devices.json``): Boot
+  (quick / cold / a snapshot), Window (the emulator's own window, or none:
+  "Show in Sandroid", where the device column shows the phone; stored as
+  ``AvdLaunchOptions.headless``) with a status line saying whether the
+  phone can be shown in Sandroid, and Options (software graphics, save
+  state on exit, a one-off wipe, the console port); ⏎ starts with exactly
+  what is shown. ``c`` / ``n`` / ``h`` / ``g`` / ``s`` / ``w`` change them
+  without leaving the list (the mouse works too). A running emulator
+  shows, read-only, what it was started with -- what ``R`` reuses.
+  Physical devices show their state and what to do about it. Below about
+  96 columns the three option columns become two (Options under Boot).
 
 The module is split in two halves:
 
@@ -44,12 +51,12 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from rich.text import Text
 from textual.await_complete import AwaitComplete
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Container, Vertical
 from textual.content import Content
 from textual.css.query import NoMatches
 from textual.screen import ModalScreen
@@ -175,6 +182,9 @@ class DeviceRow:
         unprobed: Deliberately not probed: this session is pinned to another
             serial and did not launch it -- another session's or tool's
             device (whatever adb state it is in).
+        screen: An emulator with a live gRPC discovery file (its phone can
+            be shown in Sandroid); ``None``: not looked up (not an
+            emulator, or a launch adb does not list yet).
     """
 
     serial: str
@@ -194,6 +204,7 @@ class DeviceRow:
     persona: str = ""
     snapshot_warnings: tuple[tuple[str, str], ...] = ()
     unprobed: bool = False
+    screen: bool | None = None
 
     @property
     def key(self) -> str:
@@ -347,6 +358,7 @@ def build_snapshot(
     ports: dict[str, tuple[int, str]] | None = None,
     snapshot_warnings: dict[str, dict[str, str]] | None = None,
     personas: dict[str, str] | None = None,
+    screens: Collection[str] | None = None,
 ) -> HubSnapshot:
     """Combine adb, probes, the AVD catalogue and our launches (pure).
 
@@ -375,6 +387,9 @@ def build_snapshot(
         personas: The persona each serial holds by the identity service's
             record (a device of an earlier Sandroid run has no launch of
             ours to name it).
+        screens: Serials of the emulators that advertise a gRPC endpoint
+            (:func:`screen_serials`); ``None``: not looked up, every row's
+            ``screen`` stays ``None``.
 
     Returns:
         The snapshot. Our launch not yet listed (or still offline) shows as
@@ -435,6 +450,7 @@ def build_snapshot(
             persona=_persona_of(launch) or personas.get(serial, ""),
             snapshot_warnings=warned(avd_name),
             unprobed=serial in unprobed and launch is None,
+            screen=(serial in screens) if is_emulator and screens is not None else None,
         )
 
     for serial, launch in by_serial.items():
@@ -534,22 +550,83 @@ def format_elapsed(seconds: float | None) -> str:
 def describe_options(options: Any) -> str:
     """Launch options in a few words (``window · quick boot``).
 
-    Saving the state on exit and a one-off wipe are named only when set.
+    The window is ``window`` (the emulator's own) or ``in Sandroid`` (none,
+    ``headless``). Software graphics, saving the state on exit and a
+    one-off wipe are named only when set.
     """
     if options is None:
         return ""
-    window = "headless" if options.headless else "window"
+    window = "in Sandroid" if options.headless else "window"
     boot = {
         "normal": "quick boot",
         "cold": "cold boot",
         "snapshot": f"snapshot {options.snapshot}",
     }.get(options.boot, options.boot)
     parts = [window, boot]
+    if getattr(options, "software_gpu", False):
+        parts.append("software graphics")
     if getattr(options, "save_on_exit", False):
         parts.append("saves state on exit")
     if getattr(options, "wipe_once", False):
         parts.append("wipe data")
     return " · ".join(parts)
+
+
+def screen_serials(serials: Iterable[str]) -> set[str]:
+    """Those emulator *serials* whose phone can be shown in Sandroid.
+
+    An emulator can when it advertises a gRPC endpoint (a live
+    ``pid_<pid>.ini`` discovery file, see
+    :func:`sandroid.core.emulator_grpc.support.find_emulator`). grpc-free;
+    reads the discovery directory once for all serials (a few small ini
+    files), so call it off the UI thread.
+    """
+    from sandroid.core.emulator_grpc import support
+
+    wanted = {s for s in serials if support.serial_console_port(s) is not None}
+    if not wanted:
+        return set()
+    try:
+        live = {ep.serial for ep in support.list_emulators()}
+    except Exception:
+        logger.debug("Devices screen: gRPC discovery failed", exc_info=True)
+        return set()
+    return wanted & live
+
+
+#: Status line under the Window radios: (text, lens colour role).
+PhoneStatus = tuple[str, str]
+
+
+def phone_status(running: bool, screen: bool | None = None) -> PhoneStatus:
+    """Whether a phone can be shown in Sandroid, in plain words.
+
+    ``Phone in Sandroid: ready`` -- the ``screen`` extra (grpcio) is
+    installed and config ``tui.device_screen.grpc_on_launch`` is on, so the
+    next start gets ``-grpc``. ``needs sandroid[screen]`` without grpcio
+    (Show in Sandroid still launches, with no window and no screen),
+    ``off in Settings`` with the launch hook off. For an AVD that is
+    already running (*running*) the window cannot change: when *screen*
+    says its emulator has no gRPC endpoint (or it is unknown), the line
+    says ``applies at next start``; with one it is ``ready`` even with
+    the launch hook off.
+
+    Args:
+        running: The highlighted AVD runs now (its emulator row, or an AVD
+            running elsewhere).
+        screen: For a running emulator, whether it advertises gRPC.
+    """
+    from sandroid.core import emulator_grpc
+
+    if not emulator_grpc.grpc_available():
+        return "Phone in Sandroid: needs sandroid[screen]", "warn"
+    if running and screen is True:
+        return "Phone in Sandroid: ready", "ok"  # its own -grpc counts too
+    if not emulator_grpc._grpc_on_launch():
+        return "Phone in Sandroid: off in Settings", "dim"
+    if running:
+        return "Phone in Sandroid: applies at next start", "dim"
+    return "Phone in Sandroid: ready", "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -896,6 +973,7 @@ class HubCollector:
             probes = dict(self._probes)
             avd_names = {k: v for k, v in self._avd_names.items() if v}
         personas = self._personas(entries, unprobed)
+        screens = screen_serials(entry.serial for entry in entries)
         return build_snapshot(
             entries,
             probes,
@@ -912,6 +990,7 @@ class HubCollector:
             ports=ports,
             snapshot_warnings=warnings,
             personas=personas,
+            screens=screens,
         )
 
     @staticmethod
@@ -1036,25 +1115,38 @@ _STATE_STYLE = {
 _DEVICE_ACTIONS = frozenset({"attach"})
 _EMULATOR_ACTIONS = frozenset({"stop", "restart"})
 #: Launch-option keys: they edit the highlighted stopped AVD's options.
-_OPTION_ACTIONS = frozenset({"cold", "snapshot", "headless", "save", "wipe"})
+_OPTION_ACTIONS = frozenset(
+    {"cold", "snapshot", "headless", "software", "save", "wipe"}
+)
 _AVD_ACTIONS = frozenset({"start", "rename", "persona"}) | _OPTION_ACTIONS
 
 #: Boot radio button ids -> ``AvdLaunchOptions.boot``.
 _BOOT_IDS = {"opt-quick": "normal", "opt-cold": "cold", "opt-snap": "snapshot"}
+#: Window radio button ids -> ``AvdLaunchOptions.headless`` (no window:
+#: the phone is shown in Sandroid).
+_WINDOW_IDS = {"opt-window": False, "opt-sandroid": True}
+#: Option checkbox ids -> ``AvdLaunchOptions`` field.
+_OPTION_FIELDS = {
+    "opt-software": "software_gpu",
+    "opt-save": "save_on_exit",
+    "opt-wipe": "wipe_once",
+}
 #: Option control ids -> (label, its key). The key is shown only while the
 #: options can be edited.
 _LABELS = {
     "opt-quick": ("Quick boot", ""),
     "opt-cold": ("Cold boot", "c"),
     "opt-snap": ("Snapshot", "n"),
-    "opt-headless": ("Headless", "h"),
+    "opt-window": ("Emulator window", "h"),
+    "opt-sandroid": ("Show in Sandroid", ""),
+    "opt-software": ("Software graphics (slower)", "g"),
     "opt-save": ("Save state on exit", "s"),
     "opt-wipe": ("Wipe data, once", "w"),
 }
 
 
 def _label(control_id: str, with_key: bool) -> str:
-    """Markup label of an option control (``Headless  h`` when editable)."""
+    """Markup label of an option control (``Cold boot  c`` when editable)."""
     label, key = _LABELS[control_id]
     return f"{label}  [dim]{key}[/]" if with_key and key else label
 
@@ -1112,9 +1204,13 @@ class _BootRadios(RadioSet, can_focus=False):
     """Boot mode; clicked or set with ``c`` / ``n`` (the list keeps focus)."""
 
 
+class _WindowRadios(RadioSet, can_focus=False):
+    """Emulator window / Show in Sandroid; clicked or toggled with ``h``."""
+
+
 class _Radio(RadioButton):
-    """A boot mode drawn as ``●`` / ``○`` (the house dots): readable on any
-    background.
+    """A boot mode or window drawn as ``●`` / ``○`` (the house dots):
+    readable on any background.
     """
 
     @property
@@ -1185,6 +1281,12 @@ class DevicesScreen(ModalScreen[str | None]):
     #: Factory of the adb ``track-devices`` monitor (tests set ``None``).
     monitor_factory: Callable[..., Any] | None = AdbDeviceMonitor
 
+    #: Below 96 columns the option columns become two (``-narrow``).
+    HORIZONTAL_BREAKPOINTS: ClassVar[list[tuple[int, str]]] = [
+        (0, "-narrow"),
+        (96, "-wide"),
+    ]
+
     #: Seconds between refreshes while something boots / the backstop.
     BOOT_POLL_SECONDS = 2.0
     BACKSTOP_SECONDS = 10.0
@@ -1252,19 +1354,29 @@ class DevicesScreen(ModalScreen[str | None]):
         display: none;  /* no glyphs: the prompt says what it is */
     }
     DevicesScreen #opt-row {
+        /* Boot | Window | Options; two columns (Options under Boot) on a
+           narrow screen (see HORIZONTAL_BREAKPOINTS). */
+        layout: grid;
+        grid-size: 3;
+        grid-columns: auto auto auto;
+        grid-rows: auto;
+        grid-gutter: 0 3;
         height: auto;
-        margin: 0 0 1 0;
+        margin: 0;
+    }
+    DevicesScreen.-narrow #opt-row {
+        grid-size: 2;
+        grid-columns: auto auto;
     }
     DevicesScreen .opt-col {
         width: auto;
         height: auto;
-        margin: 0 3 0 0;
     }
     DevicesScreen .opt-heading {
         color: $lens-header;
         height: 1;
     }
-    DevicesScreen #opt-boot {
+    DevicesScreen #opt-boot, DevicesScreen #opt-win {
         border: none;
         background: transparent;
         padding: 0;
@@ -1307,10 +1419,20 @@ class DevicesScreen(ModalScreen[str | None]):
         width: 26;
         margin: 0 0 0 4;
     }
+    DevicesScreen #opt-screen {
+        width: auto;
+        max-width: 24;
+        height: auto;
+    }
+    DevicesScreen #opt-port {
+        width: auto;
+        height: 1;
+    }
     DevicesScreen #opt-facts {
         width: 1fr;
         height: auto;
         color: $lens-dim;
+        margin: 0 0 1 0;
     }
     DevicesScreen #opt-note {
         height: auto;
@@ -1324,7 +1446,8 @@ class DevicesScreen(ModalScreen[str | None]):
     BINDINGS = [
         Binding("c", "cold", "Cold"),
         Binding("n", "snapshot", "Snapshot…"),
-        Binding("h", "headless", "Headless"),
+        Binding("h", "headless", "Window"),
+        Binding("g", "software", "Graphics"),
         Binding("s", "save", "Save state"),
         Binding("w", "wipe", "Wipe"),
         Binding("e", "rename", "Rename…"),
@@ -1399,7 +1522,7 @@ class DevicesScreen(ModalScreen[str | None]):
             yield Static("", id="hub-notes")
         with Vertical(id="hub-options", classes="hub-box") as box:
             box.border_title = "Launch options"
-            with Horizontal(id="opt-row"):
+            with Container(id="opt-row"):
                 with Vertical(classes="opt-col"):
                     yield Static("Boot", classes="opt-heading")
                     with _BootRadios(id="opt-boot", compact=True):
@@ -1414,12 +1537,19 @@ class DevicesScreen(ModalScreen[str | None]):
                         id="opt-snapshot",
                     )
                 with Vertical(classes="opt-col"):
+                    yield Static("Window", classes="opt-heading")
+                    with _WindowRadios(id="opt-win", compact=True):
+                        for window_id in _WINDOW_IDS:
+                            yield _Radio(_label(window_id, True), id=window_id)
+                    yield Static("", id="opt-screen")
+                with Vertical(classes="opt-col"):
                     yield Static("Options", classes="opt-heading")
-                    for option_id in ("opt-headless", "opt-save", "opt-wipe"):
+                    for option_id in _OPTION_FIELDS:
                         yield _Option(
                             _label(option_id, True), id=option_id, compact=True
                         )
-                yield Static("", id="opt-facts")
+                    yield Static("", id="opt-port")
+            yield Static("", id="opt-facts")
             yield Static("", id="opt-note")
         yield Footer()
 
@@ -1603,11 +1733,13 @@ class DevicesScreen(ModalScreen[str | None]):
                 return Text("● running elsewhere", style=_c("warn"))
             return Text("○ stopped", style=_c("dim"))
         if row.active:
-            return Text("● ready, active", style=f"bold {_c('ok')}")
+            return self._with_screen(
+                Text("● ready, active", style=f"bold {_c('ok')}"), row
+            )
         label = row.state.value
         if row.state is RowState.READY:
-            label = f"● {label}"
-        elif row.state is RowState.BOOTING:
+            return self._with_screen(Text(f"● {label}", style=_c("ok")), row)
+        if row.state is RowState.BOOTING:
             elapsed = format_elapsed(self._elapsed(row))
             label = f"◌ booting {elapsed}".strip()
         elif row.state is RowState.OTHER:
@@ -1615,6 +1747,17 @@ class DevicesScreen(ModalScreen[str | None]):
         elif row.state is RowState.UNPROBED:
             label = "in use · ◌ not probed" if row.is_emulator else "◌ not probed"
         return Text(label, style=_c(_STATE_STYLE[row.state]))
+
+    @staticmethod
+    def _with_screen(cell: Text, row: DeviceRow) -> Text:
+        """A ready emulator's State plus whether its phone can be shown in
+        Sandroid (``· screen`` / ``· no screen``); others unchanged.
+        """
+        if row.screen is None or not row.is_emulator:
+            return cell
+        cell.append(" · ", style=_c("dim"))
+        cell.append("screen" if row.screen else "no screen", style=_c("dim"))
+        return cell
 
     def _cells(self, row: DeviceRow | AvdRow) -> tuple[Any, ...]:
         dim = Text("–", style=_c("dim"))
@@ -1839,9 +1982,13 @@ class DevicesScreen(ModalScreen[str | None]):
         box.border_title = title
         controls = self.query_one("#opt-row")
         controls.display = options is not None
+        facts = self.query_one("#opt-facts", Static)
+        facts.display = options is not None
         if options is not None:
             self._set_controls(row, options, editable)
-        self.query_one("#opt-facts", Static).update(self._facts_text(row))
+            self.query_one("#opt-port", Static).update(self._port_text(row))
+            self.query_one("#opt-screen", Static).update(self._screen_text(row))
+        facts.update(self._facts_text(row))
         self.query_one("#opt-note", Static).update(self._note_text(row))
 
     def _set_controls(self, row: Any, options: Any, editable: bool) -> None:
@@ -1861,25 +2008,50 @@ class DevicesScreen(ModalScreen[str | None]):
             for button_id, boot in _BOOT_IDS.items():
                 button = self.query_one(f"#{button_id}", RadioButton)
                 button.value = options.boot == boot
+            for button_id, headless in _WINDOW_IDS.items():
+                button = self.query_one(f"#{button_id}", RadioButton)
+                button.value = bool(options.headless) == headless
             select.value = (
                 options.snapshot
                 if options.boot == "snapshot" and options.snapshot in names
                 else Select.NULL
             )
-            self.query_one("#opt-headless", Checkbox).value = bool(options.headless)
-            self.query_one("#opt-save", Checkbox).value = bool(options.save_on_exit)
-            self.query_one("#opt-wipe", Checkbox).value = bool(options.wipe_once)
+            for option_id, field_name in _OPTION_FIELDS.items():
+                self.query_one(f"#{option_id}", Checkbox).value = bool(
+                    getattr(options, field_name, False)
+                )
         for widget in self.query("#opt-row RadioButton, #opt-row Checkbox"):
             if widget.disabled == editable:  # editability changed
                 widget.label = _label(widget.id or "", editable)
             widget.disabled = not editable
         self.query_one("#opt-boot").disabled = not editable
+        self.query_one("#opt-win").disabled = not editable
         self.query_one("#opt-snap", RadioButton).disabled = not editable or not names
         # Lists the AVD's snapshots in every boot mode; pickable only for a
         # Snapshot boot (the Snapshot radio / ``n`` switch to it).
         select.disabled = not editable or not names or options.boot != "snapshot"
 
+    def _port_text(self, row: DeviceRow | AvdRow) -> Text:
+        """The console port line under the Options (``Port: 5554 (pinned)``)."""
+        if isinstance(row, AvdRow):
+            if row.port is None or row.running_elsewhere:
+                return Text("")
+            return Text(f"Port: {row.port} ({row.port_reason})")
+        from sandroid.core.emulator import serial_port
+
+        port = serial_port(row.serial)
+        return Text(f"Port: {port}") if port is not None else Text("")
+
+    def _screen_text(self, row: DeviceRow | AvdRow) -> Text:
+        """The status line under the Window radios (see :func:`phone_status`)."""
+        if isinstance(row, AvdRow):
+            words, role = phone_status(running=row.running_elsewhere)
+        else:
+            words, role = phone_status(running=True, screen=row.screen)
+        return Text(words, style=_c(role))
+
     def _facts_text(self, row: DeviceRow | AvdRow) -> Text:
+        """The AVD / device info line under the option columns."""
         text = Text()
         if isinstance(row, AvdRow):
             facts = [
@@ -1899,15 +2071,8 @@ class DevicesScreen(ModalScreen[str | None]):
                 facts.append(
                     f"{personas} persona snapshot{'s' if personas != 1 else ''}"
                 )
-            if row.port is not None and not row.running_elsewhere:
-                text.append(f"Port: {row.port} ({row.port_reason})\n")
             text.append(" · ".join(f for f in facts if f), style=_c("dim"))
             return text
-        from sandroid.core.emulator import serial_port
-
-        port = serial_port(row.serial)
-        if port is not None:
-            text.append(f"Port: {port}\n")
         facts = [
             f"API {row.api}" if row.api else "",
             f"root: {row.root_kind}" if row.root_kind else "",
@@ -2035,6 +2200,9 @@ class DevicesScreen(ModalScreen[str | None]):
 
     def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         event.stop()
+        if (event.pressed.id or "") in _WINDOW_IDS:
+            self._edit(headless=_WINDOW_IDS[event.pressed.id or ""])
+            return
         boot = _BOOT_IDS.get(event.pressed.id or "", "normal")
         row = self._editable()
         if boot == "snapshot" and row is not None:
@@ -2050,11 +2218,7 @@ class DevicesScreen(ModalScreen[str | None]):
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
         event.stop()
-        field_name = {
-            "opt-headless": "headless",
-            "opt-save": "save_on_exit",
-            "opt-wipe": "wipe_once",
-        }.get(event.checkbox.id or "")
+        field_name = _OPTION_FIELDS.get(event.checkbox.id or "")
         if field_name:
             self._edit(**{field_name: bool(event.value)})
 
@@ -2290,6 +2454,7 @@ class DevicesScreen(ModalScreen[str | None]):
         if row is None or row.options is None:
             return
         options = self._shown_options(row)
+        self._warn_no_screen(options)
         if not options.wipe_once:
             self._call("start_avd", row.key, "starting…", row.name, options)
             return
@@ -2316,6 +2481,26 @@ class DevicesScreen(ModalScreen[str | None]):
                 guard_typing=True,
             ),
             confirmed,
+        )
+
+    def _warn_no_screen(self, options: Any) -> None:
+        """Show in Sandroid without the means to: say it starts unseen."""
+        if not getattr(options, "headless", False):
+            return
+        words, _role = phone_status(running=False)
+        if words.endswith("ready"):
+            return
+        how = (
+            "install sandroid[screen] to see it"
+            if "sandroid[screen]" in words
+            else "turn tui.device_screen.grpc_on_launch on in Settings to see it"
+        )
+        self.app.notify(
+            f"It starts with no window and Sandroid cannot show it: {how} "
+            "(or choose Emulator window, h).",
+            title="Devices",
+            severity="warning",
+            timeout=8,
         )
 
     def action_persona(self) -> None:
@@ -2547,12 +2732,18 @@ class DevicesScreen(ModalScreen[str | None]):
             title="Devices",
             timeout=6,
         )
+        options = start.options
+        shown = self._shown_options(row)
+        if shown is not None and hasattr(options, "software_gpu"):
+            # persona_start knows the window, not the GPU choice.
+            options = replace(options, software_gpu=bool(shown.software_gpu))
+        self._warn_no_screen(options)
         self._call(
             "start_avd",
             row.key,
             "starting as persona…",
             row.name,
-            start.options,
+            options,
             meta=start.meta,
             remember=False,
         )
@@ -2586,9 +2777,16 @@ class DevicesScreen(ModalScreen[str | None]):
         )
 
     def action_headless(self) -> None:
+        """``h``: Emulator window <-> Show in Sandroid (no window)."""
         row = self._editable()
         if row is not None:
             self._edit(headless=not self._shown_options(row).headless)
+
+    def action_software(self) -> None:
+        """``g``: software graphics on / off (default: the host GPU)."""
+        row = self._editable()
+        if row is not None:
+            self._edit(software_gpu=not self._shown_options(row).software_gpu)
 
     def action_save(self) -> None:
         row = self._editable()

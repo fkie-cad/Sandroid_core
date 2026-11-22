@@ -767,7 +767,14 @@ class AvdLaunchOptions:
     """How to launch an AVD.
 
     Attributes:
-        headless: No window (``-no-window -no-boot-anim``, software GLES).
+        headless: No emulator window (``-no-window -no-boot-anim``): the
+            phone is shown in Sandroid (the device column, over the
+            emulator's gRPC). Shown as "Show in Sandroid" in the Devices
+            screen; the field keeps its name (``launch_record`` /
+            ``devices.json`` key ``headless``).
+        software_gpu: Software graphics (``-gpu swiftshader_indirect``:
+            slower, ~6x the host CPU) instead of the host GPU (``-gpu
+            host``, the default with or without a window).
         boot: ``normal`` (quick boot from the AVD's quick-boot snapshot),
             ``cold`` (no snapshot load) or ``snapshot`` (load *snapshot*).
         snapshot: Snapshot name for ``boot="snapshot"``.
@@ -788,6 +795,7 @@ class AvdLaunchOptions:
     save_on_exit: bool = False
     wipe_once: bool = False
     extra_args: tuple[str, ...] = ()
+    software_gpu: bool = False
 
     def __post_init__(self) -> None:
         if self.boot == "wipe":  # type: ignore[comparison-overlap]
@@ -803,8 +811,9 @@ def build_emulator_command(
 
     command = [str(binary), "-avd", avd, "-port", str(port)]
     # Guest Vulkan off in every mode: SwiftShader Vulkan leaks host memory on
-    # every snapshot load (see core/emulator_guard.py).
-    command += emulator_launch_args(headless=opts.headless)
+    # every snapshot load (see core/emulator_guard.py). The GPU mode and the
+    # window are separate choices (host GPU without a window is allowed).
+    command += emulator_launch_args(software_gpu=bool(opts.software_gpu))
     if opts.headless:
         command += ["-no-window", "-no-boot-anim"]
     if opts.boot == "cold":
@@ -1821,6 +1830,7 @@ def _record_dict(launch: EmulatorLaunch) -> dict[str, Any]:
         "started": round(launch.started_wall, 3),
         "options": {
             "headless": opts.headless,
+            "software_gpu": bool(opts.software_gpu),
             "boot": opts.boot,
             "snapshot": opts.snapshot,
             "save_on_exit": opts.save_on_exit,
@@ -2167,7 +2177,10 @@ def options_from_cmdline(
     """The launch options of an emulator command line (pure).
 
     Maps what :func:`build_emulator_command` writes back to options:
-    ``-no-window`` (headless), ``-no-snapshot-load`` / ``-no-snapshot``
+    ``-no-window`` (headless), ``-gpu swiftshader*`` / ``-gpu guest``
+    (``software_gpu``; ``-gpu host``, any other mode or none: host GPU),
+    ``-no-snapshot-load`` /
+    ``-no-snapshot``
     (cold boot), ``-snapshot NAME``, ``-no-snapshot-save`` /
     ``-no-snapshot`` (no save on exit; without it the emulator saves, its
     default). Everything else is kept, in order, as ``extra_args`` -- except
@@ -2188,6 +2201,7 @@ def options_from_cmdline(
     snapshot: str | None = None
     save = True
     boot_anim_off = False
+    gpu: str | None = None
     extra: list[str] = []
     i = 0
     while i < len(args):
@@ -2199,7 +2213,10 @@ def options_from_cmdline(
         elif arg.startswith("@") and len(arg) > 1 and named is None:
             named = arg[1:]
             i += 1
-        elif arg in ("-port", "-ports", "-gpu") and value is not None:
+        elif arg in ("-port", "-ports") and value is not None:
+            i += 2
+        elif arg == "-gpu" and value is not None:
+            gpu = value  # the last one wins, as in the emulator
             i += 2
         elif arg == "-feature" and value is not None:
             rest = [f for f in value.split(",") if f and f != "-Vulkan"]
@@ -2240,7 +2257,14 @@ def options_from_cmdline(
         snapshot=snapshot,
         save_on_exit=save,
         extra_args=tuple(extra),
+        software_gpu=_software_gpu_of(gpu),
     )
+
+
+def _software_gpu_of(gpu: str | None) -> bool:
+    """True if a ``-gpu`` value selects software graphics."""
+    mode = (gpu or "").strip().lower()
+    return mode.startswith("swiftshader") or mode == "guest"
 
 
 def running_options(serial: str, avd: str) -> AvdLaunchOptions | None:
@@ -2471,7 +2495,9 @@ def load_launch_prefs() -> dict[str, Any]:
     Returns:
         ``{"schema_version": 1, "last_avd": str | None, "avds": {name:
         {"headless": bool, "boot": str, "snapshot": str | None,
-        "save_on_exit": bool, "port": int, "hook_args": list[str]}}}``
+        "save_on_exit": bool, "software_gpu": bool, "port": int,
+        "hook_args": list[str]}}}`` (a missing ``software_gpu`` reads as
+        False: the host GPU)
         (``port``: the console port of its last launch; ``hook_args``: the
         pre-launch hook arguments it got); the empty document when the file is
         missing or unreadable. Older files (``boot: "wipe"``, no
@@ -2536,6 +2562,7 @@ def options_from_prefs(prefs: dict[str, Any], name: str) -> AvdLaunchOptions:
         boot=boot,
         snapshot=snapshot if boot == "snapshot" else None,
         save_on_exit=entry.get("save_on_exit") is True,
+        software_gpu=entry.get("software_gpu") is True,
     )
 
 
@@ -2575,6 +2602,7 @@ def remember_launch(
             "snapshot": snapshot,
             "save_on_exit": bool(opts.save_on_exit),
         }
+        entry["software_gpu"] = bool(opts.software_gpu)
         kept = prefs["avds"].get(name, {})
         for key in ("port", "hook_args", "pins", "pins_seen"):
             if kept.get(key) is not None:

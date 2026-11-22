@@ -505,6 +505,34 @@ def test_restart_reuses_port_and_launch_options(env):
     assert ("telnet kill", "emulator-5560") in adb.calls
 
 
+@pytest.mark.parametrize("software", [False, True])
+def test_restart_keeps_the_window_and_the_gpu_choice(env, software):
+    """Ours (launch record) and foreign (command line) restarts alike."""
+    adb = env["adb"]
+    opts = AvdLaunchOptions(headless=True, software_gpu=software)
+    first = emu.launch_avd("Pixel", opts, port=5560)
+    adb.add(first.serial, avd="Pixel")
+    record = emu.launch_record(first.serial)
+    assert record["options"]["headless"] is True
+    assert record["options"]["software_gpu"] is software
+    second = emu.restart_emulator(first.serial)
+    assert (second.options.headless, second.options.software_gpu) == (
+        True,
+        software,
+    )
+    gpu = "swiftshader_indirect" if software else "host"
+    command = env["spawned"][-1]
+    assert command[command.index("-gpu") + 1] == gpu
+    assert "-no-window" in command
+    # A Sandroid process that did not launch it reads its command line.
+    env["adb"].add("emulator-5554", avd="Demo")
+    env["cmdlines"]["emulator-5554"] = emu.build_emulator_command(
+        _QEMU, "Demo", 5554, AvdLaunchOptions(headless=True, software_gpu=software)
+    )
+    third = emu.restart_emulator("emulator-5554")
+    assert (third.options.headless, third.options.software_gpu) == (True, software)
+
+
 def test_restart_cancels_the_old_launch_s_boot_waiter(env):
     first = emu.launch_avd("Pixel", port=5560)
     env["adb"].add(first.serial, avd="Pixel")
@@ -594,8 +622,17 @@ def test_restart_falls_back_to_remembered_options_without_a_command_line(env):
         ([], AvdLaunchOptions(save_on_exit=True)),
         (
             ["-no-window", "-no-boot-anim", "-gpu", "swiftshader_indirect"],
+            AvdLaunchOptions(headless=True, save_on_exit=True, software_gpu=True),
+        ),
+        (
+            ["-no-window", "-no-boot-anim", "-gpu", "host"],
             AvdLaunchOptions(headless=True, save_on_exit=True),
         ),
+        (
+            ["-gpu", "swiftshader_indirect"],
+            AvdLaunchOptions(save_on_exit=True, software_gpu=True),
+        ),
+        (["-gpu", "auto"], AvdLaunchOptions(save_on_exit=True)),
         (["-no-snapshot"], AvdLaunchOptions(boot="cold", save_on_exit=False)),
         (
             ["-no-snapshot-load", "-snapshot", "x"],
@@ -612,6 +649,20 @@ def test_restart_falls_back_to_remembered_options_without_a_command_line(env):
 def test_options_from_cmdline_maps_back_what_build_writes(args, expected):
     cmdline = [_QEMU, "-avd", "Pixel", "-port", "5560", *args]
     assert emu.options_from_cmdline(cmdline, "Pixel") == expected
+
+
+@pytest.mark.parametrize("headless", [False, True])
+@pytest.mark.parametrize("software", [False, True])
+def test_options_from_cmdline_round_trips_window_and_gpu(headless, software):
+    """What build writes, a restart reads back: both choices survive."""
+    opts = AvdLaunchOptions(headless=headless, software_gpu=software)
+    cmdline = emu.build_emulator_command(_QEMU, "Pixel", 5560, opts)
+    back = emu.options_from_cmdline(cmdline, "Pixel")
+    assert back is not None
+    assert (back.headless, back.software_gpu) == (headless, software)
+    assert back.extra_args == ()
+    again = emu.build_emulator_command(_QEMU, "Pixel", 5560, back)
+    assert again == cmdline
 
 
 def test_options_from_cmdline_reads_at_name_and_rejects_other_avds():
@@ -1026,6 +1077,7 @@ def _inline(controller) -> None:
 
 @pytest.mark.parametrize("headless", [False, True])
 def test_tui_start_avd_launches_with_safe_flags_and_attaches(env, headless):
+    """No window keeps the host GPU (software only when chosen)."""
     from sandroid.core.emulator_guard import emulator_launch_args
 
     adb = env["adb"]
@@ -1034,17 +1086,20 @@ def test_tui_start_avd_launches_with_safe_flags_and_attaches(env, headless):
     )
     dm, logs = _Dm(), []
     controller = _controller(dm, logs)
-    controller.start_avd("Pixel", emu.AvdLaunchOptions(headless=headless))
+    controller.start_avd(
+        "Pixel", emu.AvdLaunchOptions(headless=headless, software_gpu=headless)
+    )
     for thread in threading.enumerate():
         if thread.name == "start-avd-Pixel":
             thread.join(10)
     cmd = env["spawned"][0]
     assert cmd[:5] == ["/sdk/emulator", "-avd", "Pixel", "-port", "5554"]
-    tail = emulator_launch_args(headless=headless)
+    tail = emulator_launch_args(software_gpu=headless)
     assert cmd[5 : 5 + len(tail)] == tail
     assert ("-no-window" in cmd) is headless
     assert dm.switched == ["emulator-5554"]  # nothing was active: attach
     assert emu.remembered_options("Pixel").headless is headless
+    assert emu.remembered_options("Pixel").software_gpu is headless
 
 
 def test_tui_boot_does_not_steal_an_active_device(env):
@@ -1790,7 +1845,15 @@ def test_each_launch_has_its_own_record(env):
         "emulator-5560",
         5560,
     )
-    assert record["options"]["boot"] == "cold"
+    assert record["options"] == {
+        "headless": False,
+        "software_gpu": False,
+        "boot": "cold",
+        "snapshot": None,
+        "save_on_exit": False,
+        "wipe_once": False,
+        "extra_args": [],
+    }
     assert record["meta"] == {"persona_id": "x"}
     assert record["hooks"] == {"identity_sim": {"profile": "p1"}}
     assert record["command"][:3] == ["/sdk/emulator", "-avd", "Pixel"]

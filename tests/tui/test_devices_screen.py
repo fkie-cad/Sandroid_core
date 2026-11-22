@@ -273,7 +273,11 @@ def test_formatting_helpers() -> None:
         describe_options(
             AvdLaunchOptions(headless=True, boot="snapshot", snapshot="s1")
         )
-        == "headless · snapshot s1"
+        == "in Sandroid · snapshot s1"
+    )
+    assert (
+        describe_options(AvdLaunchOptions(software_gpu=True))
+        == "window · quick boot · software graphics"
     )
     assert describe_options(
         AvdLaunchOptions(boot="cold", save_on_exit=True, wipe_once=True)
@@ -608,10 +612,15 @@ def _box(screen) -> dict:
         "controls": screen.query_one("#opt-row").display,
         "boot": boot,
         "snapshot": select.value if isinstance(select.value, str) else None,
-        "headless": checked("opt-headless"),
+        # Window radios: "Show in Sandroid" is AvdLaunchOptions.headless.
+        "headless": screen.query_one("#opt-sandroid", RadioButton).value,
+        "window": screen.query_one("#opt-window", RadioButton).value,
+        "software": checked("opt-software"),
         "save": checked("opt-save"),
         "wipe": checked("opt-wipe"),
-        "editable": not screen.query_one("#opt-headless").disabled,
+        "editable": not screen.query_one("#opt-sandroid").disabled,
+        "screen": str(screen.query_one("#opt-screen").render()),
+        "port": str(screen.query_one("#opt-port").render()),
         "note": str(screen.query_one("#opt-note").render()),
     }
 
@@ -752,13 +761,14 @@ async def test_option_keys_persist_per_avd_and_keep_the_focus(saved) -> None:
         await _shown(pilot, screen)
         table = screen.query_one("#hub-table")
         assert screen.current_row() == IDLE
-        await pilot.press("h")  # headless off
+        await pilot.press("h")  # Show in Sandroid -> Emulator window
         await pilot.press("s")  # save state on
         await pilot.press("c")  # cold -> quick boot
         await settle(pilot)
         assert screen.focused is table
         box = _box(screen)
         assert (box["boot"], box["headless"], box["save"]) == ("normal", False, True)
+        assert box["window"]
         assert saved[-1] == ("Idle_AVD", AvdLaunchOptions(save_on_exit=True), False)
         assert screen.current_row().options == AvdLaunchOptions(save_on_exit=True)
         await pilot.press("down", "c")  # OTHER: cold boot
@@ -870,18 +880,25 @@ async def test_running_row_is_read_only(saved) -> None:
     app, screen = _hub(devices=[READY])
     async with app.run_test(size=SIZE) as pilot:
         await _shown(pilot, screen)
-        for key in ("h", "s", "c", "w"):
-            assert not screen.check_action(
-                {"h": "headless", "s": "save", "c": "cold", "w": "wipe"}[key], ()
-            )
+        actions = {
+            "h": "headless",
+            "g": "software",
+            "s": "save",
+            "c": "cold",
+            "w": "wipe",
+        }
+        for key, action in actions.items():
+            assert not screen.check_action(action, ())
             await pilot.press(key)
         await pilot.click("#opt-save")
+        await pilot.click("#opt-window")
         await settle(pilot)
         box = _box(screen)
         assert not box["editable"]
         assert (box["boot"], box["headless"], box["save"]) == ("cold", True, False)
         assert "R restarts with them" in box["note"]
-        assert "  h" not in str(screen.query_one("#opt-headless").label)
+        assert "  h" not in str(screen.query_one("#opt-window").label)
+        assert "  g" not in str(screen.query_one("#opt-software").label)
     assert saved == []
 
 
@@ -1165,14 +1182,15 @@ async def test_the_options_box_shows_the_console_port() -> None:
     async with app.run_test(size=SIZE) as pilot:
         await _shown(pilot, screen)
 
-        def facts() -> str:
-            return str(screen.query_one("#opt-facts").render())
+        def port() -> str:
+            return str(screen.query_one("#opt-port").render())
 
-        assert "Port: 5554" in facts()  # running: its actual port
+        assert port() == "Port: 5554"  # running: its actual port
         await pilot.press("down")
-        await until(pilot, lambda: "Port: 5562 (pinned)" in facts())
+        await until(pilot, lambda: port() == "Port: 5562 (pinned)")
         await pilot.press("down")
-        await until(pilot, lambda: "Port" not in facts())  # unknown: no line
+        await until(pilot, lambda: port() == "")  # unknown: no line
+        assert "Port" not in str(screen.query_one("#opt-facts").render())
 
 
 async def test_footer_keys_follow_the_highlighted_row() -> None:
@@ -2501,3 +2519,261 @@ async def test_hub_keys_are_words_and_no_gap_between_the_boxes() -> None:
         note = str(screen._note_text(READY))
         assert "Shift+R restarts" in note
         assert " R restarts" not in note
+
+
+# --------------------------------------------------------------------------
+# Window (Emulator window / Show in Sandroid), software graphics, the
+# "Phone in Sandroid" status line and the device list's screen word
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def phone(monkeypatch):
+    """Control the status line's inputs: grpcio found? launch hook on?"""
+    import importlib.util
+
+    from sandroid.core import emulator_grpc
+
+    state = {"grpc": True, "hook": True}
+    real = importlib.util.find_spec
+
+    def find_spec(name, *args, **kw):
+        if name == "grpc" or name.startswith("google.protobuf"):
+            if not state["grpc"]:
+                return None
+            return SimpleNamespace(name=name)  # never imported
+        return real(name, *args, **kw)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    monkeypatch.setattr(emulator_grpc, "_grpc_on_launch", lambda: state["hook"])
+    return state
+
+
+def test_phone_status_words(phone) -> None:
+    assert hub.phone_status(running=False) == ("Phone in Sandroid: ready", "ok")
+    phone["hook"] = False
+    assert hub.phone_status(running=False)[0] == "Phone in Sandroid: off in Settings"
+    # A running emulator with its own gRPC endpoint can be shown anyway.
+    assert hub.phone_status(running=True, screen=True)[0].endswith("ready")
+    phone["hook"] = True
+    assert hub.phone_status(running=True, screen=False) == (
+        "Phone in Sandroid: applies at next start",
+        "dim",
+    )
+    assert hub.phone_status(running=True)[0].endswith("applies at next start")
+    phone["grpc"] = False
+    for running, screen in ((False, None), (True, True), (True, False)):
+        assert hub.phone_status(running=running, screen=screen) == (
+            "Phone in Sandroid: needs sandroid[screen]",
+            "warn",
+        )
+
+
+async def test_window_radios_and_h_toggle_show_in_sandroid(saved, phone) -> None:
+    """The h key flips Emulator window <-> Show in Sandroid (headless);
+    the radios are clickable and the GPU choice is untouched.
+    """
+    actions = FakeActions()
+    app, screen = _hub(avds=[OTHER], actions=actions)
+    async with app.run_test(size=SIZE) as pilot:
+        await _shown(pilot, screen)
+        box = _box(screen)
+        assert (box["window"], box["headless"], box["software"]) == (
+            True,
+            False,
+            False,
+        )
+        assert str(screen.query_one("#opt-window").label) == "Emulator window  h"
+        assert str(screen.query_one("#opt-sandroid").label) == "Show in Sandroid"
+        await pilot.press("h")
+        await settle(pilot)
+        box = _box(screen)
+        assert (box["window"], box["headless"], box["software"]) == (
+            False,
+            True,
+            False,
+        )
+        assert saved[-1] == ("Other", AvdLaunchOptions(headless=True), False)
+        await pilot.click("#opt-window")
+        await until(pilot, lambda: _box(screen)["window"])
+        assert saved[-1] == ("Other", AvdLaunchOptions(), False)
+        await pilot.click("#opt-sandroid")
+        await until(pilot, lambda: _box(screen)["headless"])
+        assert screen.focused is screen.query_one("#hub-table")
+        await pilot.press("enter")
+        await until(pilot, lambda: actions.calls)
+    ((_, _, options),) = actions.calls
+    command = _command(options)
+    assert "-no-window" in command
+    assert command[command.index("-gpu") + 1] == "host"  # no window, host GPU
+
+
+async def test_g_toggles_software_graphics_per_avd(saved, phone) -> None:
+    actions = FakeActions()
+    app, screen = _hub(avds=[IDLE, OTHER], actions=actions)
+    async with app.run_test(size=SIZE) as pilot:
+        await _shown(pilot, screen)
+        assert screen.current_row() == IDLE
+        assert not _box(screen)["software"]  # a remembered headless AVD: host
+        assert screen.active_bindings["g"].binding.action == "software"
+        assert (
+            str(screen.query_one("#opt-software").label)
+            == "Software graphics (slower)  g"
+        )
+        await pilot.press("g")
+        await settle(pilot)
+        assert _box(screen)["software"]
+        assert saved[-1] == (
+            "Idle_AVD",
+            AvdLaunchOptions(headless=True, boot="cold", software_gpu=True),
+            False,
+        )
+        await pilot.press("down")  # OTHER keeps its own (host GPU)
+        await until(pilot, lambda: screen.current_row() == OTHER)
+        assert not _box(screen)["software"]
+        await pilot.click("#opt-software")
+        await until(pilot, lambda: _box(screen)["software"])
+        assert saved[-1] == ("Other", AvdLaunchOptions(software_gpu=True), False)
+        await pilot.press("g")  # and off again
+        await until(pilot, lambda: not _box(screen)["software"])
+        assert saved[-1] == ("Other", AvdLaunchOptions(), False)
+        await pilot.press("up")
+        await until(pilot, lambda: screen.current_row().name == "Idle_AVD")
+        assert _box(screen)["software"]
+        await pilot.press("enter")
+        await until(pilot, lambda: actions.calls)
+    ((_, _, options),) = actions.calls
+    command = _command(options)
+    assert command[command.index("-gpu") + 1] == "swiftshader_indirect"
+    assert "-no-window" in command
+
+
+async def test_the_status_line_under_the_window_radios(phone) -> None:
+    on = dataclasses.replace(READY, screen=True)
+    off = dataclasses.replace(
+        ACTIVE, screen=False, launch_options=AvdLaunchOptions(headless=True)
+    )
+    app, screen = _hub(devices=[on, off], avds=[OTHER, BUSY_AVD])
+    async with app.run_test(size=SIZE) as pilot:
+        await _shown(pilot, screen)
+
+        async def status_of(row) -> str:
+            index = [r.key for r in screen.snapshot.rows].index(row.key)
+            screen.query_one("#hub-table").move_cursor(row=index, animate=False)
+            await until(pilot, lambda: screen.current_row() == row)
+            await settle(pilot)
+            return " ".join(_box(screen)["screen"].split())
+
+        assert await status_of(OTHER) == "Phone in Sandroid: ready"
+        assert await status_of(on) == "Phone in Sandroid: ready"
+        assert await status_of(off) == "Phone in Sandroid: applies at next start"
+        assert _box(screen)["headless"]
+        assert not _box(screen)["editable"]
+        assert await status_of(BUSY_AVD) == "Phone in Sandroid: applies at next start"
+        phone["grpc"] = False
+        expected = "Phone in Sandroid: needs sandroid[screen]"
+        assert await status_of(OTHER) == expected
+        assert await status_of(on) == expected
+        # Still selectable without grpcio: it then starts with no window.
+        await status_of(OTHER)
+        await pilot.press("h")
+        await until(pilot, lambda: _box(screen)["headless"])
+        assert not any(g in _box(screen)["screen"] for g in NO_GLYPHS)
+
+
+async def test_show_in_sandroid_without_grpc_says_so_on_start(saved, phone) -> None:
+    phone["grpc"] = False
+    actions = FakeActions()
+    shown = dataclasses.replace(OTHER, options=AvdLaunchOptions(headless=True))
+    app, screen = _hub(avds=[shown], actions=actions)
+    async with app.run_test(size=SIZE, notifications=True) as pilot:
+        await _shown(pilot, screen)
+        await pilot.press("enter")
+        await until(pilot, lambda: actions.calls)
+        texts = [n.message for n in app._notifications]
+    assert any("no window" in t and "sandroid[screen]" in t for t in texts)
+    ((_, _, options),) = actions.calls
+    assert options.headless
+
+
+def test_build_snapshot_marks_which_emulators_have_a_screen() -> None:
+    entries = _entries("emulator-5554\tdevice\nemulator-5556\tdevice\nR58M\tdevice\n")
+    snap = build_snapshot(
+        entries, {}, {}, [], {}, [], None, 0.0, screens={"emulator-5554"}
+    )
+    by = {row.serial: row.screen for row in snap.devices}
+    assert by == {"emulator-5554": True, "emulator-5556": False, "R58M": None}
+    unknown = build_snapshot(entries, {}, {}, [], {}, [], None, 0.0)
+    assert {row.screen for row in unknown.devices} == {None}
+
+
+def test_screen_serials_reads_the_discovery_files_once(monkeypatch) -> None:
+    from sandroid.core.emulator_grpc import support
+
+    calls: list = []
+
+    def list_emulators(dirs=None):
+        calls.append(dirs)
+        return [support.EmulatorEndpoint(console_port=5554, grpc_port=8554)]
+
+    monkeypatch.setattr(support, "list_emulators", list_emulators)
+    serials = ["emulator-5554", "emulator-5556", "R58M", "10.0.0.2:5555"]
+    assert hub.screen_serials(serials) == {"emulator-5554"}
+    assert len(calls) == 1
+    assert hub.screen_serials(["R58M"]) == set()  # no emulator: no scan
+    assert len(calls) == 1
+
+    def broken(dirs=None):
+        raise OSError("gone")
+
+    monkeypatch.setattr(support, "list_emulators", broken)
+    assert hub.screen_serials(["emulator-5554"]) == set()
+
+
+async def test_state_says_whether_a_ready_emulator_can_be_shown() -> None:
+    with_screen = dataclasses.replace(READY, screen=True)
+    without = dataclasses.replace(ACTIVE, screen=False)
+    booting = dataclasses.replace(BOOTING, screen=True)
+    app, screen = _hub(devices=[with_screen, without, booting, UNAUTH], avds=[IDLE])
+    async with app.run_test(size=SIZE) as pilot:
+        await _shown(pilot, screen)
+        table = screen.query_one("#hub-table")
+        state = {r.key: table.get_row(r.key)[3].plain for r in screen.snapshot.rows}
+        assert state[with_screen.key] == "● ready · screen"
+        assert state[without.key] == "● ready, active · no screen"
+        assert state[booting.key].startswith("◌ booting")
+        assert "screen" not in state[booting.key]
+        assert state[UNAUTH.key] == "unauthorized"
+        assert state[IDLE.key] == "○ stopped"
+        assert "screen" not in screen._state_cell(READY).plain  # not looked up
+
+
+@pytest.mark.parametrize("width", [140, 120, 80])
+async def test_option_columns_fit_wide_and_narrow(width, phone) -> None:
+    """Boot | Window | Options side by side when wide; below 96 columns
+    Options moves under Boot. Nothing is cut off at the right edge.
+    """
+    phone["grpc"] = False  # the longest status line
+    row = dataclasses.replace(
+        OTHER, port=5554, port_reason="pinned", snapshots=("default_boot",)
+    )
+    app, screen = _hub(avds=[row])
+    async with app.run_test(size=(width, 40)) as pilot:
+        await _shown(pilot, screen)
+        cols = list(screen.query(".opt-col"))
+        boot, window, options = (c.region for c in cols)
+        assert window.x > boot.right - 1
+        if width >= 96:
+            assert screen.has_class("-wide")
+            assert options.x > window.right - 1
+            assert boot.y == window.y == options.y
+        else:
+            assert screen.has_class("-narrow")
+            assert options.x == boot.x
+            assert options.y >= boot.bottom
+        inner = screen.query_one("#hub-options").content_region.right
+        for widget_id in ("opt-software", "opt-screen", "opt-port", "opt-snapshot"):
+            assert screen.query_one(f"#{widget_id}").region.right <= inner
+        status = screen.query_one("#opt-screen")
+        assert status.region.height <= 2
+        assert _box(screen)["port"] == "Port: 5554 (pinned)"

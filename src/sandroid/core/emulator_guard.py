@@ -9,7 +9,8 @@ snapshot for every replay and dry run, so a long session can grow
 This module provides
 
 * :data:`SAFE_EMULATOR_ARGS` / :func:`emulator_launch_args` -- the flags every
-  Sandroid-launched emulator uses (guest Vulkan off, host GPU), and
+  Sandroid-launched emulator uses (guest Vulkan off; host GPU unless software
+  graphics is chosen), and
 * :class:`EmulatorMemoryGuard` -- a daemon thread that watches the qemu process
   behind the active ADB serial and stops the emulator once its host memory
   stays above the limit (see :func:`effective_limit_bytes`). It also warns
@@ -50,14 +51,16 @@ SAFE_EMULATOR_ARGS: list[str] = ["-feature", "-Vulkan"]
 _GB = 1024**3
 
 
-def emulator_launch_args(*, headless: bool = False) -> list[str]:
+def emulator_launch_args(*, software_gpu: bool = False) -> list[str]:
     """Return the safe emulator flags (Vulkan off + GPU mode).
 
-    Windowed emulators use the host GPU for GLES. Headless emulators fall
-    back to software GLES (``swiftshader_indirect``); with guest Vulkan
-    disabled that path does not leak.
+    Args:
+        software_gpu: Software GLES (``-gpu swiftshader_indirect``: slower,
+            needs no host GPU); otherwise the host GPU (``-gpu host``),
+            with or without a window. With guest Vulkan disabled neither
+            path leaks.
     """
-    gpu = "swiftshader_indirect" if headless else "host"
+    gpu = "swiftshader_indirect" if software_gpu else "host"
     return [*SAFE_EMULATOR_ARGS, "-gpu", gpu]
 
 
