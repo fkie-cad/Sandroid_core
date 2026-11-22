@@ -50,7 +50,12 @@ combines with the ``/`` query.
 **Folding (view only).** Consecutive file rows of the same app less than
 ``BURST_GAP_S`` apart fold into one row (``file · org.x · 214 changes (88
 modify, 61 create …) in cache2, databases``); Enter or a click opens /
-closes it. ``z`` (or a click on a section's header row) folds the section
+closes it. Consecutive rows that would read the same -- bursts of one app
+with the same kind and folder counts, or identical plain file rows -- fold
+into one row that says how often and over how long (``file · org.x · 3
+changes (1 create, 1 modify, 1 rename) in glean_data · 4 times over 11 s``);
+Enter opens it into its bursts (Enter on one opens that burst on its own).
+``z`` (or a click on a section's header row) folds the section
 around the cursor into one row (``Section 3 'Login' · 2:14 · 412 lines (12
 taps, 300 files, 80 requests)``). Filters apply before folding; the rows, the
 Inspector, ``J``/``V`` and the report keep every line.
@@ -916,6 +921,11 @@ class _Fold:
     ``burst``: consecutive file rows of one app (``head`` = the first
     member's seq, ``n`` members). ``section``: a folded section (``head`` =
     its start row's seq, ``n`` = the rows after it, its end row included).
+    ``repeat``: consecutive display rows that read the same (closed bursts
+    of one app with the same kind and folder counts, or plain file rows
+    with the same summary): ``times`` members of ``unit`` rows each, ``n``
+    = all their rows, ``head`` / ``last`` = the first / last of them, and
+    ``key`` what each member reads like (``TimelineLens._repeat_key``).
     """
 
     kind: str
@@ -929,6 +939,21 @@ class _Fold:
     stats: dict[str, dict[str, int]] | None = None
     stats_n: int = 0
     stats_last: int | None = None
+    times: int = 1
+    unit: int = 0
+    key: tuple | None = None
+
+
+def _counts(counts: dict[str, int] | None) -> tuple:
+    """A count table as a comparable tuple (a repeat's key)."""
+    return tuple(sorted(counts.items())) if counts else ()
+
+
+def _key_stats(key: tuple | None) -> dict[str, dict[str, int]]:
+    """The burst counts a repeat's key holds (``_fold_stats`` shape)."""
+    if not key or key[0] != "burst":
+        return {"a": {}, "b": {}, "n": {"lines": 0}}
+    return {"a": dict(key[3]), "b": dict(key[4]), "n": {"lines": 0}}
 
 
 def _folder_of(summary: str) -> str:
@@ -1226,12 +1251,16 @@ class TimelineLens(Vertical):
         #: Display entries: a row index, or ``~i`` for a fold's header row.
         self._view: list[int] = []
         self._folds: dict[int, _Fold] = {}
-        #: Seqs of the members shown below an opened burst (indented).
+        #: Seqs of the members shown below an opened burst or repeat
+        #: (indented); a repeat's members are their first rows.
         self._open_members: set[int] = set()
+        #: An opened repeat's members by first seq: their burst (None: a row).
+        self._member_folds: dict[int, _Fold | None] = {}
         #: The fold that ends at the newest visible row (live appends).
         self._tail_fold: _Fold | None = None
-        #: Opened bursts (their head seq) and folded sections (numbers).
+        #: Opened bursts and repeats (their head seq), folded sections.
         self._open_bursts: set[int] = set()
+        self._open_repeats: set[int] = set()
         self._folded_sections: set[int] = set()
         self._hidden_types: set[str] = set()
         self._type_counts: dict[str, int] = {}
@@ -1366,12 +1395,16 @@ class TimelineLens(Vertical):
 
     @property
     def cursor_fold(self) -> _Fold | None:
-        """The fold whose header row the cursor is on (None: a plain row)."""
+        """The fold whose header row the cursor is on, or the burst an opened
+        repeat shows there (None: a plain row).
+        """
         if not self._view:
             return None
         self._cursor = max(0, min(self._cursor, len(self._view) - 1))
         v = self._view[self._cursor]
-        return self._folds.get(self._rows[~v].seq) if v < 0 else None
+        if v < 0:
+            return self._folds.get(self._rows[~v].seq)
+        return self._member_folds.get(self._rows[v].seq)
 
     @property
     def following(self) -> bool:
@@ -1499,6 +1532,7 @@ class TimelineLens(Vertical):
         self._lines.clear()
         self._detail.clear()
         self._open_bursts.clear()
+        self._open_repeats.clear()
         self._folded_sections.clear()
         if is_shown(self):
             self.reload()
@@ -1791,11 +1825,12 @@ class TimelineLens(Vertical):
                     self._vis.insert(0, 0)
                 elif self._vis and self._vis[0] == 0:
                     del self._vis[0]
-                self._build_display()
-                self._strips.clear()
-                if anchor is None or not self._select_seq(anchor.seq, quiet=True):
-                    self._cursor = 0
-                return
+            # Shown, hidden, or a plain row now (it may join a burst).
+            self._build_display()
+            self._strips.clear()
+            if anchor is None or not self._select_seq(anchor.seq, quiet=True):
+                self._cursor = 0
+            return
         self._display_drop(extra, dropped)
         if anchor is None or not self._select_seq(anchor.seq, quiet=True):
             self._cursor = 0
@@ -2094,19 +2129,269 @@ class TimelineLens(Vertical):
             if j == end - 1:
                 self._tail_fold = None
             j += 1
-        return out
+        return self._fold_repeats(out)
 
     def _build_display(self) -> None:
-        """The display entries from ``_vis`` (bursts and folded sections)."""
+        """The display entries from ``_vis`` (bursts, repeats, sections)."""
         self._folds = {}
         self._open_members = set()
+        self._member_folds = {}
         self._tail_fold = None
         self._view = self._groups(0, len(self._vis))
 
+    # -- repeats: identical consecutive display rows ---------------------------------
+
+    def _repeat_key(self, v: int, full: bool = True) -> tuple | None:
+        """What display entry ``v`` reads like, to fold identical neighbours
+        (None: it never repeats). A closed burst: its app, size, kind and
+        folder counts; a plain file row: its app, kind and summary; a
+        repeat: its members' key. ``full=False`` leaves a burst's counts out
+        (a cheap first test).
+        """
+        rows = self._rows
+        if v >= 0:
+            row = rows[v]
+            if row.n or row.seq in self._open_members or not self._burstable(v):
+                return None
+            return ("row", row.pkg, row.kind, row.summary)
+        fold = self._folds.get(rows[~v].seq)
+        if fold is None:
+            return None
+        if fold.kind == "repeat" and fold.key is not None:
+            key = fold.key
+            return key if full or key[0] == "row" else key[:3]
+        if fold.kind != "burst" or fold.open:
+            return None
+        if not full:
+            return ("burst", fold.pkg, fold.n)
+        stats = self._fold_stats(fold)
+        return ("burst", fold.pkg, fold.n, _counts(stats["a"]), _counts(stats["b"]))
+
+    def _fold_repeats(self, out: list[int]) -> list[int]:
+        """Fold each run of two or more consecutive display entries in
+        ``out`` that read the same into one ``repeat`` entry.
+        """
+        key_of = self._repeat_key
+        rows, folds = self._rows, self._folds
+        merged: list[int] = []
+        x, n = 0, len(out)
+        while x < n:
+            v = out[x]
+            cheap = key_of(v, False)
+            y = x + 1
+            key: tuple | None = None
+            if cheap is not None:
+                while y < n and key_of(out[y], False) == cheap:
+                    if key is None:
+                        key = key_of(v)
+                    if key_of(out[y]) != key:
+                        break
+                    y += 1
+            if y - x < 2 or key is None:
+                merged.append(v)
+                x += 1
+                continue
+            last = out[y - 1]
+            last_seq = folds[rows[~last].seq].last if last < 0 else rows[last].seq
+            for m in out[x:y]:
+                if m < 0:
+                    folds.pop(rows[~m].seq, None)
+            merged.extend(self._make_repeat(_unhead(v), y - x, key, last_seq))
+            x = y
+        return merged
+
+    def _make_repeat(self, first: int, times: int, key: tuple, last: int) -> list[int]:
+        """Register the repeat whose first row is row index ``first`` (its
+        last row seq ``last``) and return its display entries: its header,
+        and its members' first rows while it is open.
+        """
+        rows, vis = self._rows, self._vis
+        head = rows[first].seq
+        unit = 1 if key[0] == "row" else key[2]
+        fold = _Fold(
+            "repeat",
+            head,
+            last,
+            times * unit,
+            pkg=rows[first].pkg,
+            open=head in self._open_repeats,
+            times=times,
+            unit=unit,
+            key=key,
+        )
+        self._folds[head] = fold
+        if vis and rows[vis[-1]].seq == last:
+            self._tail_fold = fold
+        if not fold.open:
+            return [~first]
+        lo = self._vis_pos(head)
+        if lo is None:
+            return [~first]
+        members = vis[lo : lo + times * unit : unit]
+        for k, m in enumerate(members):
+            seq = rows[m].seq
+            self._open_members.add(seq)
+            self._member_folds[seq] = (
+                self._unit_burst(lo + k * unit, key) if unit > 1 else None
+            )
+        return [~first, *members]
+
+    def _unit_burst(self, j: int, key: tuple, register: bool = False) -> _Fold:
+        """A closed burst of one repeat member (its ``unit`` rows from
+        ``_vis[j]``), counted from the repeat's key.
+        """
+        rows, vis = self._rows, self._vis
+        unit = key[2]
+        last = rows[vis[j + unit - 1]].seq
+        fold = _Fold(
+            "burst",
+            rows[vis[j]].seq,
+            last,
+            unit,
+            pkg=key[1],
+            stats=_key_stats(key),
+            stats_n=unit,
+            stats_last=last,
+        )
+        if register:
+            self._folds[fold.head] = fold
+        return fold
+
+    def _forget(self, entries: list[int]) -> None:
+        """Drop the folds and opened members of display ``entries``."""
+        rows = self._rows
+        for v in entries:
+            if v >= 0:
+                seq = rows[v].seq
+                self._open_members.discard(seq)
+                self._member_folds.pop(seq, None)
+            else:
+                self._folds.pop(rows[~v].seq, None)
+
+    def _group_head(self, d: int, start: bool) -> int | None:
+        """Display index of the header (or plain row) of the group that
+        starts (``start``) or ends at entry ``d``, when that group may
+        repeat (a closed burst, a plain file row, a repeat); else None.
+        """
+        view, rows = self._view, self._rows
+        v = view[d]
+        if v < 0:
+            fold = self._folds.get(rows[~v].seq)
+            if fold is None or (fold.open and fold.kind != "repeat"):
+                return None
+            if not start and fold.open:
+                return None  # its members follow
+            return d
+        seq = rows[v].seq
+        if seq not in self._open_members:
+            return d
+        if start or seq not in self._member_folds:
+            return None
+        while d > 0 and view[d] >= 0:  # an opened repeat: back to its header
+            d -= 1
+        return d if view[d] < 0 else None
+
+    def _merge_at(self, d: int) -> None:
+        """Fold the display groups that meet at entry ``d`` into one repeat
+        when they read the same (a live line, a late line or the cap just
+        changed one of them).
+        """
+        view, rows = self._view, self._rows
+        if d <= 0 or d >= len(view):
+            return
+        right = self._group_head(d, True)
+        left = self._group_head(d - 1, False) if right is not None else None
+        if left is None or right is None:
+            return
+        key_of = self._repeat_key
+        cheap = key_of(view[left], False)
+        if cheap is None or cheap != key_of(view[right], False):
+            return
+        key = key_of(view[left])
+        if key is None or key != key_of(view[right]):
+            return
+        times = 0
+        last = rows[_unhead(view[right])].seq
+        end = right + 1
+        for g in (left, right):
+            v = view[g]
+            fold = self._folds.get(rows[~v].seq) if v < 0 else None
+            times += fold.times if fold is not None and fold.kind == "repeat" else 1
+            if g == right and fold is not None:
+                last = fold.last
+                if fold.open:
+                    end += fold.times
+        first = _unhead(view[left])
+        self._forget(view[left:end])
+        view[left:end] = self._make_repeat(first, times, key, last)
+
     def _display_append(self, i: int) -> None:
         """Row ``i`` was appended to ``_vis`` (the newest row): extend the
-        burst or the open folded section at the end, else add a display row.
+        burst or the open folded section at the end, else add a display row;
+        then fold it into the repeat before it when it reads the same.
         """
+        tail = self._tail_fold
+        if tail is not None and tail.kind == "repeat":
+            last = self._by_seq.get(tail.last)
+            row = self._rows[i]
+            if (
+                last is not None
+                and self._burstable(i)
+                and row.pkg == tail.pkg
+                and row.t - last.t <= BURST_GAP_S
+            ):
+                self._split_tail_repeat(tail)  # its last member grows
+            else:
+                self._tail_fold = None
+        self._append_group(i)
+        view = self._view
+        if view and not (
+            view[-1] >= 0 and self._rows[view[-1]].seq in self._open_members
+        ):
+            self._merge_at(len(view) - 1)
+
+    def _split_tail_repeat(self, rep: _Fold) -> None:
+        """The newest row joins the last member of the repeat at the end:
+        take that member out again (a burst or a row of its own, then the
+        tail), so the row can join it.
+        """
+        view, vis, rows = self._view, self._vis, self._rows
+        lo, hi = self._vis_pos(rep.head), self._vis_pos(rep.last)
+        d = len(view) - (1 + rep.times if rep.open else 1)
+        if lo is None or hi is None or d < 0 or view[d] != ~vis[lo] or not rep.key:
+            self._build_display()  # not where it should be: regroup it all
+            return
+        key, unit = rep.key, rep.unit
+        start = hi - unit + 1
+        self._forget(view[d:])
+        if rep.times > 2:
+            entries = self._make_repeat(
+                vis[lo], rep.times - 1, key, rows[vis[start - 1]].seq
+            )
+        else:
+            entries = self._unit_entries(lo, key)
+        entries += self._unit_entries(start, key)
+        view[d:] = entries
+        self._tail_fold = self._folds.get(rows[vis[start]].seq) if unit > 1 else None
+
+    def _unit_entries(self, j: int, key: tuple) -> list[int]:
+        """Display entries of one repeat member on its own (from ``_vis[j]``):
+        a plain row, or its burst (registered; opened while in
+        ``_open_bursts``).
+        """
+        vis = self._vis
+        if key[0] == "row":
+            return [vis[j]]
+        fold = self._unit_burst(j, key, register=True)
+        if fold.head not in self._open_bursts:
+            return [~vis[j]]
+        fold.open = True
+        members = vis[j : j + fold.n]
+        self._open_members.update(self._rows[m].seq for m in members)
+        return [~vis[j], *members]
+
+    def _append_group(self, i: int) -> None:
+        """``_display_append`` without repeats: the burst, section or row."""
         view = self._view
         row = self._rows[i]
         fold = self._tail_fold
@@ -2237,7 +2522,8 @@ class TimelineLens(Vertical):
             if fold is not None and (
                 fold.kind == "section"
                 or (
-                    self._burstable(pos)
+                    fold.kind == "burst"
+                    and self._burstable(pos)
                     and (pos + 1 >= len(rows) or self._burstable(pos + 1))
                     and row.pkg == fold.pkg
                     and row.t - rows[vis[before]].t <= BURST_GAP_S
@@ -2246,6 +2532,9 @@ class TimelineLens(Vertical):
             ):
                 fold.n += 1
                 fold.stats = None
+                if fold.kind == "burst":  # it may now read like a neighbour
+                    self._merge_at(lo[0] + 1)
+                    self._merge_at(lo[0])
                 return
         hi = (
             self._group_span(after)
@@ -2255,13 +2544,12 @@ class TimelineLens(Vertical):
         if lo is None or hi is None or lo[0] > hi[1] or lo[2] > hi[3]:
             self._build_display()
             return
-        rows = self._rows
-        for v in view[lo[0] : hi[1]]:
-            if v >= 0:
-                self._open_members.discard(rows[v].seq)
-            else:
-                self._folds.pop(rows[~v].seq, None)
-        view[lo[0] : hi[1]] = self._groups(lo[2], hi[3])
+        self._forget(view[lo[0] : hi[1]])
+        entries = self._groups(lo[2], hi[3])
+        view[lo[0] : hi[1]] = entries
+        # The regrouped part may now read like the group on either side.
+        self._merge_at(lo[0] + len(entries))
+        self._merge_at(lo[0])
 
     def _display_drop(self, extra: int, dropped: list[Row]) -> None:
         """The cap dropped the oldest ``extra`` rows: shift the display and
@@ -2269,6 +2557,11 @@ class TimelineLens(Vertical):
         """
         view = self._view
         d0 = bisect.bisect_left(view, extra, key=_unhead)
+        member_folds = self._member_folds
+        cut_member = d0 > 0 and view[d0 - 1] >= 0
+        cut_member = cut_member and dropped[view[d0 - 1]].seq in member_folds
+        for r in dropped:
+            member_folds.pop(r.seq, None)
         cut: _Fold | None = None
         if d0 > 0 and view[d0 - 1] < 0:
             fold = self._folds.get(dropped[~view[d0 - 1]].seq)
@@ -2280,17 +2573,24 @@ class TimelineLens(Vertical):
         rest = [v - extra if v >= 0 else v + extra for v in view[d0:]]
         if cut is None:
             self._view = rest
+            tail = self._tail_fold
+            if tail is not None and tail.last not in self._by_seq:
+                self._tail_fold = None  # it was dropped whole
             if rest and rest[0] >= 0 and self._rows[rest[0]].seq in self._open_members:
                 self._build_display()  # an opened burst lost its header row
+            elif cut_member:
+                self._build_display()  # a cut member of an opened repeat
             return
         end = self._vis_pos(cut.last)
         if end is None:
             self._view = rest
             self._build_display()
             return
-        if cut.kind == "burst" and not cut.open:
+        first_seq = self._rows[self._vis[0]].seq
+        if cut.kind == "burst" and not cut.open and first_seq not in self._open_bursts:
             # Its surviving rows still follow one another: the burst just
-            # starts later (no regrouping of a burst of 100k rows).
+            # starts later (no regrouping of a burst of 100k rows). (Its new
+            # first row may head a burst opened earlier: then regroup it.)
             first = self._vis[0]
             if end >= 1:
                 fold = _Fold("burst", self._rows[first].seq, cut.last, end + 1, cut.pkg)
@@ -2302,15 +2602,43 @@ class TimelineLens(Vertical):
                 if self._tail_fold is cut:
                     self._tail_fold = None
                 self._view = [first, *rest]
+            self._merge_at(1)  # shorter now: it may read like the next group
             return
-        if cut.open:
-            rest = rest[end + 1 :]
-        self._view = self._groups(0, end + 1) + rest
+        if cut.kind == "repeat" and not cut.open and cut.key and cut.unit:
+            # Its whole members still read the same: only the cut one (its
+            # last rows) is grouped again (no regrouping of a long repeat).
+            key, unit = cut.key, cut.unit
+            part = (end + 1) % unit
+            whole = (end + 1) // unit
+            entries = self._groups(0, part) if part else []
+            cut_at = len(entries)
+            if whole >= 2:
+                entries += self._make_repeat(self._vis[part], whole, key, cut.last)
+            elif whole == 1:
+                entries += self._unit_entries(part, key)
+                if self._tail_fold is cut:
+                    first = self._rows[self._vis[part]].seq
+                    self._tail_fold = self._folds.get(first) if unit > 1 else None
+            self._view = entries + rest
+            self._merge_at(len(entries))
+            self._merge_at(cut_at)
+            return
+        # The cut fold's surviving entries (an opened burst's or repeat's).
+        k = bisect.bisect_right(rest, self._vis[end], key=_unhead)
+        self._forget(rest[:k])
+        entries = self._groups(0, end + 1)
+        self._view = entries + rest[k:]
+        self._merge_at(len(entries))
 
     def _fold_stats(self, fold: _Fold) -> dict[str, dict[str, int]]:
         """Counts behind a fold's row text (per kind + folder, or per type);
-        counted once and then only for the rows appended since.
+        counted once and then only for the rows appended since. A repeat:
+        one member's counts (its key holds them).
         """
+        if fold.kind == "repeat":
+            if fold.stats is None:
+                fold.stats = _key_stats(fold.key)
+            return fold.stats
         lo = self._vis_pos(fold.head)
         hi = self._vis_pos(fold.last)
         if lo is None or hi is None:
@@ -2351,11 +2679,21 @@ class TimelineLens(Vertical):
     def _fold_text(self, fold: _Fold) -> str:
         """The folded row's text after its ``file`` type word (``org.x · 214
         changes (88 modify, 61 create, 65 other) in cache2, databases``); the
-        app is left out while it is the only one in view.
+        app is left out while it is the only one in view. A repeat reads
+        like one member and then says how often and over how long (``3
+        changes (2 modify, 1 create) in glean_data · 4 times over 11 s``).
         """
         stats = self._fold_stats(fold)
         ranked = sorted(stats.get("a", {}).items(), key=lambda kv: (-kv[1], kv[0]))
-        if fold.kind == "burst":
+        repeat = fold.kind == "repeat"
+        if repeat and fold.unit == 1:  # identical rows: the row, how often
+            row = self._by_seq.get(fold.head)
+            text = ""
+            if row is not None:
+                word = type_word(row.src, row.kind)
+                text = row_summary(row.src, row.kind, self._shown_summary(row), word)
+            return text + self._times_text(fold)
+        if fold.kind == "burst" or repeat:
             kinds = ", ".join(f"{n:,} {kind}" for kind, n in ranked[:3])
             rest = sum(n for _kind, n in ranked[3:])
             if rest:
@@ -2365,9 +2703,11 @@ class TimelineLens(Vertical):
             text = ""
             if fold.pkg and self._names_apps():
                 text += f"{fold.pkg} · "
-            text += f"{fold.n:,} changes ({kinds})"
+            text += f"{fold.unit if repeat else fold.n:,} changes ({kinds})"
             if where:
                 text += f" in {where}"
+            if repeat:
+                return text + self._times_text(fold)
             head, last = self._by_seq.get(fold.head), self._by_seq.get(fold.last)
             if head is not None and last is not None and last.t - head.t >= 10:
                 text += f" · over {_span_text(last.t - head.t)}"
@@ -2399,6 +2739,13 @@ class TimelineLens(Vertical):
         text = f"{word} {fold.number}{name} · {dur} · {lines}"
         return text + (f" ({types})" if types else "")
 
+    def _times_text(self, fold: _Fold) -> str:
+        """`` · 4 times over 11 s`` (a repeat; `` · Enter folds`` while open)."""
+        head, last = self._by_seq.get(fold.head), self._by_seq.get(fold.last)
+        span = last.t - head.t if head is not None and last is not None else 0.0
+        text = f" · {fold.times:,} times over {_span_text(span)}"
+        return text + (" · Enter folds" if fold.open else "")
+
     def _names_apps(self) -> bool:
         """Rows name their app: more than one app is in view."""
         return self.app_pick is None and len(self._pkg_counts) > 1
@@ -2411,18 +2758,23 @@ class TimelineLens(Vertical):
         return d if d < len(self._view) and self._view[d] == ~pos else None
 
     def toggle_fold(self, fold: _Fold) -> None:
-        """Open / close a burst; unfold a folded section."""
-        if fold.kind == "burst":
+        """Open / close a burst or a repeat; unfold a folded section. (An
+        opened burst never belongs to a repeat: opening one of a repeat's
+        bursts shows it on its own between the rest.)
+        """
+        opened = {"burst": self._open_bursts, "repeat": self._open_repeats}
+        if fold.kind in opened:
             if fold.open:
-                self._open_bursts.discard(fold.head)
+                opened[fold.kind].discard(fold.head)
             else:
-                self._open_bursts.add(fold.head)
+                opened[fold.kind].add(fold.head)
         else:
             self._folded_sections.discard(fold.number)
         self._build_display()
-        if fold.kind == "burst":
+        d = None
+        if fold.kind in opened:
             d = self._header_index(self._folds.get(fold.head) or fold)
-        else:
+        if d is None:
             d = self._view_index(fold.head)
         if d is not None:
             self._cursor = d
@@ -2443,6 +2795,17 @@ class TimelineLens(Vertical):
             self._cursor = d
         self._fold_changed()
         return True
+
+    def _expand_repeat(self, fold: _Fold, seq: int) -> None:
+        """Show row ``seq`` of a repeat: open the burst it lies in (then on
+        its own), or the repeat when its members are rows.
+        """
+        lo, at = self._vis_pos(fold.head), self._vis_pos(seq)
+        if fold.unit > 1 and lo is not None and at is not None:
+            member = lo + (at - lo) // fold.unit * fold.unit
+            self._open_bursts.add(self._rows[self._vis[member]].seq)
+        else:
+            self._open_repeats.add(fold.head)
 
     def _by_seq_key(self, key: tuple[float, int]) -> Row | None:
         return self._by_seq.get(key[1])
@@ -2482,8 +2845,12 @@ class TimelineLens(Vertical):
         v = view[d]
         if v == pos or v == ~pos:
             return d
-        if v < 0:
-            fold = self._folds.get(self._rows[~v].seq)
+        fold: _Fold | None = None
+        if v >= 0:  # a burst an opened repeat shows (its first row)
+            fold = self._member_folds.get(self._rows[v].seq)
+        if v < 0 or fold is not None:
+            if fold is None:
+                fold = self._folds.get(self._rows[~v].seq)
             last = self._row_pos(fold.last) if fold is not None else None
             if last is not None and last >= pos:
                 j = bisect.bisect_left(self._vis, pos)
@@ -2507,11 +2874,14 @@ class TimelineLens(Vertical):
         if idx is None:
             return False
         v = self._view[idx]
-        if expand and v < 0:
-            fold = self._folds.get(self._rows[~v].seq)
+        if expand:
+            seq_v = self._rows[_unhead(v)].seq
+            fold = self._folds.get(seq_v) if v < 0 else self._member_folds.get(seq_v)
             if fold is not None and not (fold.kind == "section" and fold.head == seq):
                 if fold.kind == "burst":
                     self._open_bursts.add(fold.head)
+                elif fold.kind == "repeat":
+                    self._expand_repeat(fold, seq)
                 else:
                     self._folded_sections.discard(fold.number)
                 self._build_display()
@@ -2546,7 +2916,7 @@ class TimelineLens(Vertical):
             if fold is None:
                 return Strip.blank(width)
             cache_key = (
-                "fold",
+                fold.kind,
                 fold.head,
                 fold.n,
                 fold.open,
@@ -2559,20 +2929,25 @@ class TimelineLens(Vertical):
             )
         else:
             row = self._rows[v]
-            revealed = row.seq == self._revealed
-            cache_key = (
-                row.seq,
-                width,
-                selected,
-                revealed,
-                vi,
-                self._bars(),
-                self._anchor(vi),
-            )
+            fold = self._member_folds.get(row.seq)
+            if fold is not None:  # a burst an opened repeat shows
+                cache_key = ("member", row.seq, width, selected, vi, self._bars())
+                cache_key += (self._names_apps(), self._anchor(vi))
+            else:
+                revealed = row.seq == self._revealed
+                cache_key = (
+                    row.seq,
+                    width,
+                    selected,
+                    revealed,
+                    vi,
+                    self._bars(),
+                    self._anchor(vi),
+                )
         strip = self._strips.get(cache_key)
         if strip is None:
-            if v < 0:
-                strip = self._render_fold(vi, fold, width, selected)
+            if fold is not None:
+                strip = self._render_fold(vi, fold, width, selected, v >= 0)
             else:
                 strip = self._render_row(vi, width, selected)
             self._strips[cache_key] = strip
@@ -2615,9 +2990,11 @@ class TimelineLens(Vertical):
         if vi <= 0:
             return None
         v = self._view[vi - 1]
-        if v >= 0:
+        fold = self._member_folds.get(self._rows[v].seq) if v >= 0 else None
+        if v >= 0 and fold is None:
             return self._rows[v].t
-        fold = self._folds.get(self._rows[~v].seq)
+        if fold is None:
+            fold = self._folds.get(self._rows[~v].seq)
         last = self._by_seq.get(fold.last) if fold is not None else None
         if last is not None and not fold.open:
             return last.t
@@ -2886,7 +3263,10 @@ class TimelineLens(Vertical):
         segments.append(Segment(_fit(text, max(0, width - used)), st(_ST[style_name])))
         return Strip(segments).adjust_cell_length(width, bg)
 
-    def _render_fold(self, vi: int, fold: _Fold, width: int, selected: bool) -> Strip:
+    def _render_fold(
+        self, vi: int, fold: _Fold, width: int, selected: bool, member: bool = False
+    ) -> Strip:
+        """A folded row (``member``: a burst an opened repeat shows)."""
         head = self._by_seq.get(fold.head)
         if head is None:
             return Strip.blank(width)
@@ -2900,14 +3280,14 @@ class TimelineLens(Vertical):
 
         bars = self._bars()
         segments = self._lead(
-            vi, head.t, bars, self._depth_at(head.t), bg, fold.kind == "burst", False
+            vi, head.t, bars, self._depth_at(head.t), bg, fold.kind != "section", False
         )
         used = bars + 1 + 13
         anchor = self._anchor(vi)
         if width >= 80:
             segments += self._delta_cell(vi, head.t, anchor, st(_ST["delta"]), bg)
             used += 7
-        text = self._fold_text(fold)
+        text = ("  " if member else "") + self._fold_text(fold)
         if fold.kind == "section":
             span = self._spans.get(fold.number or -1)
             indent = "  " * (span[2] if span else 0)
@@ -3034,6 +3414,10 @@ class TimelineLens(Vertical):
                 return
         else:
             row = self._rows[v]
+            member = self._member_folds.get(row.seq)
+            if member is not None:
+                self.toggle_fold(member)
+                return
             number = (row.data or {}).get("number")
             if row.sep == "label" and row.kind == "start" and isinstance(number, int):
                 if self.fold_section(number):

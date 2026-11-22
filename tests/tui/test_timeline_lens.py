@@ -55,8 +55,13 @@ def _chips(lens) -> str:
 
 
 def _lines(n: int, start: float, step: float = 2.5) -> list[dict]:
-    """``n`` files lines ``step`` s apart (more than ``BURST_GAP_S``: no fold)."""
-    return [make_line(i + 1, start + i * step) for i in range(n)]
+    """``n`` distinct files lines ``step`` s apart (more than ``BURST_GAP_S``
+    and each its own path: no burst, no repeat).
+    """
+    return [
+        make_line(i + 1, start + i * step, summary=f"MODIFY databases/f{i} · main")
+        for i in range(n)
+    ]
 
 
 class _LensHarness(App):
@@ -2085,6 +2090,159 @@ async def test_folds_patched_live_match_a_full_rebuild(install_fakes) -> None:
         lens._rebuild_view(keep=False)
         assert patched == lens._view, opened
         assert counts == lens._type_counts
+
+
+def _glean_burst(seq: int, t: float, pkg: str = "org.mozilla.firefox") -> list:
+    """One three-line burst like Firefox's telemetry writes every few s."""
+    return [
+        make_line(
+            seq + k,
+            t + k * 0.1,
+            "files",
+            kind,
+            summary=f"{kind.upper()} glean_data/events{k} · main",
+            pkg=pkg,
+        )
+        for k, kind in enumerate(("create", "modify", "rename"))
+    ]
+
+
+async def test_identical_bursts_fold_into_one_row_that_opens_and_grows_live(
+    install_fakes,
+) -> None:
+    """Bursts that read the same fold into one row saying how often and over
+    how long; Enter opens it into its bursts (one of those opens on its
+    own), Enter folds it back; a live burst like them joins it.
+    """
+    t0 = NOW - 900
+    lines = [make_line(1, t0, "input", "tap", summary="tap Save", actor="user")]
+    for k, gap in enumerate((1, 2.7, 4.7, 3.4)):  # starts 10.8 s apart in all
+        t0 += gap
+        lines += _glean_burst(2 + 3 * k, t0)
+    fakes = install_fakes(lines)
+    app = _LensHarness()
+    async with app.run_test(size=(170, 30)) as pilot:
+        lens = await _loaded_lens(pilot, app)
+        assert [r.seq for r in lens.display_rows] == [1, 2]
+        assert len(lens.visible_rows) == 13  # the rows keep every line
+        text = _row_text(lens, 1)
+        assert re.search(
+            r"file +3 changes \(1 create, 1 modify, 1 rename\) in glean_data"
+            r" · 4 times over 11 s$",
+            text.rstrip(),
+        ), text
+        # Enter opens it into its four bursts, each read like one.
+        lens._cursor = 1
+        assert lens.inspect_selected() is None
+        assert [r.seq for r in lens.display_rows] == [1, 2, 2, 5, 8, 11]
+        assert "Enter folds" in _row_text(lens, 1)
+        assert re.search(r"file +  3 changes \(1 create", _row_text(lens, 3))
+        # Enter on one of them opens that burst on its own between the rest.
+        lens._cursor = 3
+        assert lens.inspect_selected() is None
+        assert [r.seq for r in lens.display_rows] == [1, 2, 5, 5, 6, 7, 8]
+        assert "· 2 times over" in _row_text(lens, 6)  # the two after it
+        lens._cursor = 2
+        assert lens.inspect_selected() is None  # that burst closes again
+        assert [r.seq for r in lens.display_rows] == [1, 2, 2, 5, 8, 11]
+        lens._cursor = 1
+        assert lens.inspect_selected() is None  # Enter folds the repeat back
+        assert [r.seq for r in lens.display_rows] == [1, 2]
+        # A live burst like them joins the row once it reads the same...
+        lens.action_newest()
+        t_live = t0 + 3.0
+        for k, kind in enumerate(("create", "modify", "rename")):
+            fakes.service.emit(
+                "files",
+                kind,
+                summary=f"{kind.upper()} glean_data/events{k} · main",
+                pkg="org.mozilla.firefox",
+                t=t_live + k * 0.1,
+            )
+        lens._poll()
+        lens.release_pending(now=time.time() + 1)
+        await until(pilot, lambda: len(lens.visible_rows) == 16)
+        assert [r.seq for r in lens.display_rows] == [1, 2]
+        assert "· 5 times over 14 s" in _row_text(lens, 1)
+        assert lens.cursor_fold is not None
+        assert lens.cursor_fold.last == 16
+        # ... and leaves it again when it grows past them.
+        fakes.service.emit(
+            "files",
+            "modify",
+            summary="MODIFY x · main",
+            pkg="org.mozilla.firefox",
+            t=t_live + 0.5,
+        )
+        lens._poll()
+        lens.release_pending(now=time.time() + 1)
+        await until(pilot, lambda: len(lens.visible_rows) == 17)
+        assert [r.seq for r in lens.display_rows] == [1, 2, 14]
+        assert "· 4 times over 11 s" in _row_text(lens, 1)
+        assert re.search(r"file +4 changes", _row_text(lens, 2))
+
+
+def test_repeats_patched_live_late_and_capped_match_a_full_rebuild(
+    monkeypatch,
+) -> None:
+    """Seeded runs of alike bursts and rows with live and late lines, the
+    cap and opened repeats: the patched folds equal a full rebuild's.
+    """
+    import random
+
+    import sandroid.tui.widgets.timeline_lens as tl
+
+    def folds(lens) -> list:
+        return [
+            (f.kind, f.head, f.last, f.n, f.times, f.open)
+            for f in (lens._folds.get(lens._rows[~v].seq) for v in lens._view if v < 0)
+            if f is not None
+        ]
+
+    repeats = 0
+    for trial in range(80):
+        rnd = random.Random(1000 + trial)  # noqa: S311 -- a seeded test mix
+        t, rows = NOW - 50_000, []
+        while len(rows) < rnd.randint(30, 120):
+            t += rnd.choice([2.5, 3.0, 4.0])
+            pkg = rnd.choice(["org.x", "org.x", "org.x", "com.y"])
+            if rnd.random() < 0.1:
+                rows.append(make_line(0, t, "net", "flow", pkg=pkg))
+                continue
+            size = rnd.choice([1, 2, 2, 3])
+            for k in range(size):
+                kind = ("create", "modify", "rename")[k % 3]
+                rows.append(make_line(0, t + k * 0.3, "files", kind, pkg=pkg))
+        rows = [row_from_line({**line, "seq": n + 1}, n) for n, line in enumerate(rows)]
+        lens = TimelineLens()
+        split = rnd.randint(1, len(rows))
+        lens._apply_rows(rows[:split], 0)
+        lens._open_repeats = {
+            f.head
+            for f in lens._folds.values()
+            if f.kind == "repeat" and rnd.random() < 0.5
+        }
+        lens._build_display()
+        lens._follow = rnd.random() < 0.5
+        monkeypatch.setattr(tl, "ROW_CAP", rnd.choice([10**9, max(5, len(rows) // 2)]))
+        rest = rows[split:]
+        while rest:
+            k = rnd.randint(1, 4)
+            lens.insert_rows(rest[:k])
+            rest = rest[k:]
+        seq = len(rows)
+        for _ in range(rnd.randint(0, 6)):
+            seq += 1
+            anchor = rnd.choice(lens.rows)
+            late_t = anchor.t + rnd.choice([-0.2, 0.1, 1.0])
+            src = rnd.choice(["files", "files", "net"])
+            late = make_line(seq, late_t, src, "modify", pkg=anchor.pkg)
+            lens.insert_rows([row_from_line(late, seq)])
+        patched = (list(lens._view), folds(lens))
+        repeats += any(f[0] == "repeat" for f in patched[1])
+        lens._rebuild_view(keep=False)
+        assert patched == (lens._view, folds(lens)), trial
+    assert repeats > 40  # the mix does fold
 
 
 def _section_lines() -> list[dict]:
