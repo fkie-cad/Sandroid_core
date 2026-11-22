@@ -547,6 +547,10 @@ class PathActivity:
     moved_to: str | None = None
     #: A directory (mkdir seen, or files below it).
     is_dir: bool = False
+    #: Not a file on the device's storage: a pipe, socket, anonymous inode
+    #: or kernel file the monitor named with "Only files" off. Never
+    #: pulled or watched.
+    pseudo: bool = False
     #: Per mark segment (0 = before the first mark): see ``FileActivity``.
     segments: dict[int, SegmentStats] = field(default_factory=dict)
     #: How many changes (bursts of writes) the file had, and the newest
@@ -856,6 +860,9 @@ class FileActivity:
                     self.thread_pids[event.tid] = event.pid
             row.add(event, segment)
             touched.add(key)
+            if getattr(item, "pseudo", False):
+                row.pseudo = True
+                continue  # no file: nothing to pull (auto-pull) or watch
             if (
                 category in self.WRITE_CATEGORIES
                 and event.label != "CREATE DIR"

@@ -79,7 +79,7 @@ import re
 import shlex
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
 
 from .adb import Adb
@@ -727,6 +727,7 @@ class KprobeTracer:
         newtask = f"{inst}/{cls._NEWTASK_EVENT}/enable"
         steps.append(f"[ -e {newtask} ] && echo 0 > {newtask}")
         steps.append(f"[ -e {inst}/set_event_pid ] && echo > {inst}/set_event_pid")
+        steps.extend(cls._self_exclusion_clear_steps(inst))
         steps.append(f"[ -d {inst} ] && rmdir {inst} 2>/dev/null")
         # Remove our probes from the GLOBAL kprobe_events, but only the ones
         # actually registered -- a ``-:name`` for an absent probe errors too.
@@ -809,7 +810,7 @@ class KprobeTracer:
         for name, field in cls._PATH_FILTER_FIELDS.items():
             expr = " || ".join(f'{field} ~ "{g}"' for g in globs)
             steps.append(f"echo {cls._dq(expr)} > {inst}/events/kprobes/{name}/filter")
-        return steps + cls._write_filter_steps(tracefs, paths)
+        return steps + cls._vw_steps(tracefs, paths)
 
     @classmethod
     def _seed_pid_tree(cls, tracefs: str, pid: int) -> None:
@@ -892,7 +893,11 @@ class KprobeTracer:
         cls.last_seeded = cls._seed_pids(tracefs, list(pids))
         cls._exit_pids = []
         cls._remember_exit_pids(list(cls.last_seeded))
-        steps = cls._path_filter_steps(tracefs, path) if path else []
+        steps = (
+            cls._path_filter_steps(tracefs, path)
+            if path
+            else cls._vw_steps(tracefs, None)
+        )
         return cls._finish_session(
             tracefs, probe_names, steps + cls._newtask_steps(tracefs)
         )
@@ -1134,14 +1139,20 @@ class KprobeTracer:
         One adb round-trip for everything before the stream.
         """
         inst = cls._instance_dir(tracefs)
-        cls._shell_steps(
+        exclude = not cls._files_only
+        out = cls._shell_steps(
             [
                 *(steps or []),
+                *(cls._self_exclusion_steps(inst) if exclude else []),
                 *cls._enable_steps(tracefs, probe_names),
                 f"echo 1 > {inst}/tracing_on",
             ]
         )
-        cmd = cls._build_adb_cmd("shell", "cat", f"{inst}/trace_pipe")
+        cls.notrace_missing = exclude and bool(_marker(out, "NONOTRACE"))
+        if exclude and not cls.notrace_missing:
+            cmd = cls._build_adb_cmd("shell", stream_script(inst))
+        else:
+            cmd = cls._build_adb_cmd("shell", "cat", f"{inst}/trace_pipe")
         return cls._start_process(cmd)
 
     @classmethod
@@ -1165,7 +1176,11 @@ class KprobeTracer:
         probe_names = cls._active_probes("pid")
         cls._begin_session(tracefs, probe_names)
         cls._seed_pid_tree(tracefs, pid)
-        steps = cls._path_filter_steps(tracefs, path) if path else []
+        steps = (
+            cls._path_filter_steps(tracefs, path)
+            if path
+            else cls._vw_steps(tracefs, None)
+        )
         return cls._finish_session(
             tracefs, probe_names, steps + cls._newtask_steps(tracefs)
         )
@@ -1253,6 +1268,7 @@ class KprobeTracer:
             newtask = f"{inst}/{cls._NEWTASK_EVENT}/enable"
             steps.append(f"[ -e {newtask} ] && echo 0 > {newtask}")
             steps.append(f"[ -e {inst}/set_event_pid ] && echo > {inst}/set_event_pid")
+            steps.extend(cls._self_exclusion_clear_steps(inst))
             if cls._orig_buffer_kb:
                 steps.append(
                     f"[ -e {inst}/buffer_size_kb ] "
@@ -1280,6 +1296,9 @@ class KprobeTracer:
             cls._orig_buffer_kb = None
             cls._orig_cmdlines = None
             cls._write_scope = None
+            cls._files_only = True
+            cls._files_devs = []
+            cls.notrace_missing = False
             cls.last_seeded = {}
             cls._exit_pids = []
 
@@ -1291,7 +1310,69 @@ class KprobeTracer:
     #: filter adds the in-kernel write filter from it. Cleared on teardown.
     _write_scope: WriteScope | None = None
 
+    #: "Only files" for the next session (:meth:`configure_session`): the
+    #: write probes keep only writes to the device's storage filesystems
+    #: (:attr:`_files_devs`). Off: no write filter at all, and Sandroid's own
+    #: trace reader and adbd are left out instead (``set_event_notrace_pid``).
+    _files_only: bool = True
+    #: The storage filesystems' ``dev`` (:func:`files_only_devs`), read with
+    #: the write scope's mount table. Cleared on teardown.
+    _files_devs: list[int] = []
+    #: True when "Only files" was off and this kernel has no
+    #: ``set_event_notrace_pid`` (the reader could not be left out).
+    notrace_missing: bool = False
+
     _SCOPE_SEP = "--sandroid-scope--"
+
+    @classmethod
+    def configure_session(cls, files_only: bool = True) -> None:
+        """Set "Only files" for the next ``run_by_*`` (see :attr:`_files_only`)."""
+        cls._files_only = bool(files_only)
+        cls._files_devs = []
+        cls.notrace_missing = False
+
+    @classmethod
+    def _vw_steps(cls, tracefs: str, paths: str | list[str] | None) -> list[str]:
+        """The vw/diw filter of a session: none with "Only files" off; else
+        the targets' write scope when one narrows the paths, else the
+        storage filesystems (:func:`files_only_filter`).
+        """
+        if not cls._files_only:
+            return []
+        steps = cls._write_filter_steps(tracefs, paths) if paths else []
+        if steps:
+            return steps
+        expr = files_only_filter(cls._files_devs)
+        if not expr:
+            return []
+        inst = cls._instance_dir(tracefs)
+        return [
+            f"echo {cls._dq(expr)} > {inst}/events/kprobes/{name}/filter"
+            for name in ("vw", "diw")
+        ]
+
+    @staticmethod
+    def _self_exclusion_steps(inst: str) -> list[str]:
+        """With "Only files" off, children of left-out tasks are left out too
+        (``event-fork``), and an old kernel without ``set_event_notrace_pid``
+        says so (``NONOTRACE``). The reader and adbd's threads themselves
+        are added by the stream command (:func:`stream_script`), after the
+        threads relaying the stream exist.
+        """
+        notrace = f"{inst}/set_event_notrace_pid"
+        return [
+            f"echo 1 > {inst}/options/event-fork",
+            f'[ -e {notrace} ] || echo "NONOTRACE 1"',
+        ]
+
+    @staticmethod
+    def _self_exclusion_clear_steps(inst: str) -> list[str]:
+        notrace = f"{inst}/set_event_notrace_pid"
+        fork = f"{inst}/options/event-fork"
+        return [
+            f"[ -e {notrace} ] && echo > {notrace}",
+            f"[ -e {fork} ] && echo 0 > {fork}",
+        ]
 
     @classmethod
     def resolve_write_scope(cls, paths: str | list[str] | None) -> WriteScope | None:
@@ -1306,10 +1387,15 @@ class KprobeTracer:
         write probes stay unfiltered).
         """
         cls._write_scope = None
+        cls._files_devs = []
         pairs = scope_aliases(paths)
         if not pairs:
             return None
-        quoted = " ".join(shlex.quote(alias) for alias, _ in pairs)
+        # /sdcard too: its filesystem is one of "Only files"' storage.
+        aliases = [alias for alias, _ in pairs]
+        if "/sdcard" not in aliases:
+            aliases.append("/sdcard")
+        quoted = " ".join(shlex.quote(alias) for alias in aliases)
         cmd = (
             "awk '{print $3, $4, $5}' /proc/1/mountinfo 2>/dev/null; "
             f"echo {cls._SCOPE_SEP}; "
@@ -1330,7 +1416,9 @@ class KprobeTracer:
             alias, bar, resolved = line.strip().partition("|")
             if bar and resolved.startswith("/"):
                 real[alias] = resolved
-        scope = build_write_scope(pairs, mounts, real)
+        devs = files_only_devs(mounts, real.get("/sdcard"))
+        scope = replace(build_write_scope(pairs, mounts, real), files_devs=tuple(devs))
+        cls._files_devs = devs
         cls._write_scope = scope
         return scope
 
@@ -1389,6 +1477,8 @@ class WriteScope:
     #: filter is only installed then).
     complete: bool = True
     mounts: tuple[tuple[int, str, str], ...] = dc_field(default=(), compare=False)
+    #: The storage filesystems' ``dev`` (:func:`files_only_devs`).
+    files_devs: tuple[int, ...] = dc_field(default=(), compare=False)
 
 
 def kernel_dev(major_minor: str) -> int | None:
@@ -1618,6 +1708,170 @@ def write_filter(scope: WriteScope, max_clauses: int = 16) -> str | None:
     if not clauses or len(clauses) > max_clauses:
         return None
     return " || ".join(clauses)
+
+
+# =============================================================================
+# "Only files" and "Whole device" (pure, unit-tested)
+# =============================================================================
+
+#: The Monitor's "Whole device" scope: Path mode over the device's writable
+#: storage (shared storage is ``/data/media/0`` below ``/data`` too, but apps
+#: reach it through its FUSE mount).
+WHOLE_DEVICE_PATHS: tuple[str, ...] = ("/data", "/sdcard")
+
+#: Mount points of the writable, persistent filesystems "Only files" keeps
+#: (plus the one ``/sdcard`` resolves to). A mount point a device lacks is
+#: skipped.
+FILES_ONLY_MOUNTS: tuple[str, ...] = (
+    "/data",
+    "/metadata",
+    "/cache",
+    "/mnt/vendor/persist",
+)
+
+
+def files_only_devs(
+    mounts: list[tuple[int, str, str]] | tuple[tuple[int, str, str], ...],
+    sdcard_real: str | None = None,
+) -> list[int]:
+    """The ``dev`` of each storage filesystem (``/data``, ``/metadata``, ...,
+    and the one ``sdcard_real`` -- ``readlink -f /sdcard`` -- lies on).
+
+    ``mounts`` is :func:`parse_mounts`' list; a mount point mounted twice
+    counts with its last (visible) mount.
+    """
+    devs: list[int] = []
+
+    def add(dev: int) -> None:
+        if dev not in devs:
+            devs.append(dev)
+
+    for point in FILES_ONLY_MOUNTS:
+        found = [m for m in mounts if m[2] == point]
+        if found:
+            add(found[-1][0])
+    if sdcard_real and sdcard_real.startswith("/"):
+        mount = _mount_of(sdcard_real, list(mounts))
+        if mount is not None:
+            add(mount[0])
+    return devs
+
+
+def files_only_filter(devs: list[int] | tuple[int, ...]) -> str | None:
+    """The in-kernel vw/diw filter that keeps writes to ``devs`` only
+    (``"dev == A || dev == B"``; ``None`` without a dev).
+    """
+    if not devs:
+        return None
+    return " || ".join(f"dev == {int(d)}" for d in devs)
+
+
+def stream_script(inst: str) -> str:
+    """The trace stream's device command with "Only files" off.
+
+    The shell first leaves itself out (``$$``; ``exec`` keeps the pid for
+    ``cat``) and every adbd thread -- after adbd started the threads that
+    relay this stream -- then becomes the ``cat`` of ``trace_pipe``.
+    Without it the reader records its own output (measured: 86,000
+    events/s on an idle device). ``event-fork`` (set beforehand) leaves out
+    what these tasks start later.
+    """
+    notrace = f"{inst}/set_event_notrace_pid"
+    return (
+        f"echo $$ >> {notrace}; "
+        "for p in $(pidof adbd); do for t in /proc/$p/task/*; do "
+        f"echo ${{t##*/}} >> {notrace}; done; done; "
+        f"exec cat {inst}/trace_pipe"
+    )
+
+
+#: ``n0`` of a socket's dentry: its protocol (``sk_prot_creator->name``).
+SOCKET_PROTOCOLS = frozenset(
+    {
+        "UNIX",
+        "UNIX-STREAM",
+        "TCP",
+        "TCPv6",
+        "UDP",
+        "UDPv6",
+        "UDP-Lite",
+        "UDPLITEv6",
+        "RAW",
+        "RAWv6",
+        "PING",
+        "PINGv6",
+        "NETLINK",
+        "PACKET",
+        "KEY",
+        "VSOCK",
+        "L2TP/IP",
+        "L2TP/IPv6",
+        "XDP",
+    }
+)
+
+#: Row keys of writes that are not to a file (see :func:`name_other_write`).
+PIPE_KEY = "/pipe"
+SOCKET_KEY_PREFIX = "/socket:"
+ANON_KEY_PREFIX = "/anon:"
+
+
+def is_other_write_key(path: str) -> bool:
+    """A row key :func:`name_other_write` made for a pipe, socket or
+    anonymous inode (never a file on the device).
+    """
+    return path == PIPE_KEY or path.startswith((SOCKET_KEY_PREFIX, ANON_KEY_PREFIX))
+
+
+def name_other_write(
+    names: list[str] | None,
+    dev: int | None,
+    mounts: list[tuple[int, str, str]] | tuple[tuple[int, str, str], ...],
+    files_devs: list[int] | tuple[int, ...],
+) -> str | None:
+    """Name a write that is not to a watched file ("Only files" off).
+
+    * a complete chain on a mounted, non-storage filesystem: its mount point
+      + the chain (``/proc/123/oom_score_adj``, ``/dev/...``, ``/sys/...``);
+    * an unmounted pseudo filesystem's dentry, which is its own parent (all
+      names alike): ``/pipe`` (empty name), ``/socket:<PROTOCOL>``, else
+      ``/anon:<name>`` (``/anon:[eventfd]``).
+
+    ``None`` for a write to the device's storage (``files_devs``: a real
+    file outside the scope) and for anything it can't place. The probes
+    read no inode number, so pipes and sockets are named by kind only.
+    """
+    if not names:
+        return None
+    if dev is not None and dev in files_devs:
+        return None
+    comps: list[str] = []
+    complete = False
+    for name in names:
+        if name == "/":
+            complete = True
+            break
+        if not name or "/" in name:
+            break
+        comps.append(name)
+    on_dev = [m for m in mounts if dev is not None and m[0] == dev]
+    if on_dev:
+        if not complete or not comps:
+            return None
+        fs_path = "/" + "/".join(reversed(comps))
+        fits = [m for m in on_dev if _under(fs_path, m[1])]
+        if not fits:
+            return None
+        _dev, root, point = min(fits, key=lambda m: (len(m[2]), m[2]))
+        return canonical_device_path(_join(point, _rel(fs_path, root)))
+    first = names[0]
+    if complete or any(name != first for name in names):
+        return None  # a real file on a filesystem the mount table lacks
+    if first == "":
+        return PIPE_KEY
+    if first in SOCKET_PROTOCOLS:
+        return SOCKET_KEY_PREFIX + first
+    return ANON_KEY_PREFIX + first.replace("/", "_")
 
 
 def _extract_field_values(trace: str, field: str) -> list[str]:

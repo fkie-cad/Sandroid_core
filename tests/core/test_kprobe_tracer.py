@@ -37,12 +37,14 @@ def _clean_kprobe_state():
     KprobeTracer._orig_buffer_kb = None
     KprobeTracer._orig_cmdlines = None
     KprobeTracer._write_scope = None
+    KprobeTracer.configure_session(True)
     yield
     KprobeTracer._kprobe_cache.clear()
     KprobeTracer._tracefs = None
     KprobeTracer._orig_buffer_kb = None
     KprobeTracer._orig_cmdlines = None
     KprobeTracer._write_scope = None
+    KprobeTracer.configure_session(True)
 
 
 @pytest.fixture(autouse=True)
@@ -607,7 +609,9 @@ def test_run_by_path_installs_probe_set_and_path_filter(monkeypatch):
     # event-fork (both are pid-mode-only). The only set_event_pid touch is the
     # self-clean's clearing write.
     assert not any("ls /proc/" in c for c in fake.commands)
-    assert "options/event-fork" not in joined
+    assert not any(
+        "echo 1 > " in c and "options/event-fork" in c for c in fake.commands
+    )
 
 
 def test_run_by_path_streams_the_instance_trace_pipe(monkeypatch):
@@ -741,7 +745,9 @@ def test_run_capture_all_has_no_pid_or_path_filter(monkeypatch):
     joined = "\n".join(fake.commands)
     # No pid seeding (no /proc/<pid>/task enumeration) and no per-mode filter.
     assert not any("ls /proc/" in c for c in fake.commands)
-    assert "options/event-fork" not in joined
+    assert not any(
+        "echo 1 > " in c and "options/event-fork" in c for c in fake.commands
+    )
     assert "/filter" not in joined
     assert captured["stream_cmd"][-1].endswith("/sandroid_mon/trace_pipe")
 
@@ -1590,3 +1596,234 @@ def test_task_newtask_lines_tell_threads_from_processes():
     fork = "pid=20500 comm=Binder 2 clone_flags=1200011 oom_score_adj=-1000"
     assert parse_task_newtask(fork) == (20500, False)
     assert parse_task_newtask("pid=1 comm=x") is None
+
+
+# =============================================================================
+# "Only files" for every scope, and "Whole device"
+# =============================================================================
+
+#: The recorded mounts plus the kernel filesystems "Only files" leaves out.
+ALL_MOUNTS = (
+    RECORDED_MOUNTS + "0:5 / /dev\n0:21 / /proc\n0:22 / /sys\n254:47 / /metadata\n"
+)
+PROC_DEV = 21
+META_DEV = (254 << 20) | 47
+INST = "/sys/kernel/tracing/instances/sandroid_mon"
+
+
+def test_files_only_devs_are_the_storage_filesystems():
+    from sandroid.core.kprobe_tracer import files_only_devs, parse_mounts
+
+    mounts = parse_mounts(ALL_MOUNTS)
+    # /data, /metadata, then the FUSE filesystem /sdcard resolves to; never
+    # /proc, /sys, /dev or the root.
+    assert files_only_devs(mounts, "/storage/emulated/0") == [
+        DATA_DEV,
+        META_DEV,
+        FUSE_DEV,
+    ]
+    assert files_only_devs(mounts, None) == [DATA_DEV, META_DEV]
+    # /sdcard unresolved, or on /data already: no duplicate.
+    assert files_only_devs(mounts, "/data/media/0") == [DATA_DEV, META_DEV]
+    assert files_only_devs([], "/storage/emulated/0") == []
+
+
+def test_files_only_filter_expression():
+    from sandroid.core.kprobe_tracer import files_only_filter
+
+    assert files_only_filter([DATA_DEV, FUSE_DEV]) == (
+        f"dev == {DATA_DEV} || dev == {FUSE_DEV}"
+    )
+    assert files_only_filter([]) is None
+
+
+def test_resolve_write_scope_also_reads_the_storage_devs_in_the_same_call(
+    monkeypatch,
+):
+    """One mountinfo read serves the write scope and "Only files"."""
+    out = (
+        ALL_MOUNTS
+        + "--sandroid-scope--\n"
+        + f"{FF}|{FF}\n"
+        + "/sdcard|/storage/emulated/0\n"
+    )
+    fake, _captured, _ = _capture_run(
+        monkeypatch, extra_rules=[(lambda c: "mountinfo" in c, (out, ""))]
+    )
+    scope = KprobeTracer.resolve_write_scope(FF)
+    assert sum("mountinfo" in c for c in fake.commands) == 1
+    assert "/sdcard" in fake.commands[-1]  # its real path is read too
+    assert scope.files_devs == (DATA_DEV, META_DEV, FUSE_DEV)
+    assert KprobeTracer._files_devs == [DATA_DEV, META_DEV, FUSE_DEV]
+    assert (PROC_DEV, "/", "/proc") in scope.mounts
+    KprobeTracer.teardown()
+    assert KprobeTracer._files_devs == []
+
+
+def _vw_filters(fake) -> list[str]:
+    return [c for c in fake.commands if "kprobes/vw/filter" in c]
+
+
+def test_app_mode_without_a_narrowing_path_filters_writes_to_storage(monkeypatch):
+    """App mode used to send every socket/pipe/eventfd write to the buffer."""
+    fake, _captured, _ = _capture_run(monkeypatch)
+    KprobeTracer.configure_session(True)
+    KprobeTracer._files_devs = [DATA_DEV, FUSE_DEV]
+    KprobeTracer.run_by_app([], None)
+    (cmd,) = _vw_filters(fake)
+    assert f"dev == {DATA_DEV} || dev == {FUSE_DEV}" in cmd
+    assert any("kprobes/diw/filter" in c for c in fake.commands)
+
+
+def test_a_narrowing_scope_wins_over_the_storage_filter(monkeypatch):
+    fake, _captured, _ = _capture_run(monkeypatch)
+    KprobeTracer.configure_session(True)
+    KprobeTracer._files_devs = [DATA_DEV]
+    KprobeTracer._write_scope = _ff_scope()
+    KprobeTracer.run_by_app([], FF)
+    (cmd,) = _vw_filters(fake)
+    assert RECORDED_FF_FILTER in cmd
+
+
+def test_only_files_off_drops_the_write_filter_and_leaves_out_the_reader(
+    monkeypatch,
+):
+    """Off: no vw/diw filter; event-fork on, and the stream adds its own
+    shell and every adbd thread to set_event_notrace_pid before ``exec
+    cat`` (adbd's relaying threads exist by then).
+    """
+    fake, captured, _ = _capture_run(monkeypatch)
+    KprobeTracer.configure_session(False)
+    KprobeTracer._files_devs = [DATA_DEV]
+    KprobeTracer._write_scope = _ff_scope()
+    KprobeTracer.run_by_app([], FF)
+    assert _vw_filters(fake) == []
+    assert not any("kprobes/diw/filter" in c for c in fake.commands)
+    # The path globs (opens, metadata) still scope App mode.
+    assert any("kprobes/dfo/filter" in c for c in fake.commands)
+    assert f"shell echo 1 > {INST}/options/event-fork" in fake.commands
+    stream = captured["stream_cmd"]
+    assert stream[-2] == "shell"
+    script = stream[-1]
+    assert script.startswith(f"echo $$ >> {INST}/set_event_notrace_pid; ")
+    assert "for p in $(pidof adbd); do for t in /proc/$p/task/*;" in script
+    assert script.endswith(f"exec cat {INST}/trace_pipe")
+    assert KprobeTracer.notrace_missing is False
+
+
+def test_only_files_off_on_a_kernel_without_notrace_says_so(monkeypatch):
+    fake, captured, _ = _capture_run(
+        monkeypatch,
+        extra_rules=[(lambda c: "NONOTRACE" in c, ("NONOTRACE 1", ""))],
+    )
+    KprobeTracer.configure_session(False)
+    KprobeTracer.run_by_path(["/data", "/sdcard"])
+    assert KprobeTracer.notrace_missing is True
+    assert captured["stream_cmd"][-3:] == ["shell", "cat", f"{INST}/trace_pipe"]
+
+
+def test_only_files_on_streams_the_plain_reader(monkeypatch):
+    fake, captured, _ = _capture_run(monkeypatch)
+    KprobeTracer.configure_session(True)
+    KprobeTracer.run_by_path(["/data", "/sdcard"])
+    assert captured["stream_cmd"][-3:] == ["shell", "cat", f"{INST}/trace_pipe"]
+    assert not any("NONOTRACE" in c for c in fake.commands)
+    assert not any("echo 1 > " in c and "event-fork" in c for c in fake.commands)
+
+
+def test_stream_script_command():
+    from sandroid.core.kprobe_tracer import stream_script
+
+    assert stream_script("/t/instances/x") == (
+        "echo $$ >> /t/instances/x/set_event_notrace_pid; "
+        "for p in $(pidof adbd); do for t in /proc/$p/task/*; do "
+        "echo ${t##*/} >> /t/instances/x/set_event_notrace_pid; done; done; "
+        "exec cat /t/instances/x/trace_pipe"
+    )
+
+
+def test_self_clean_and_teardown_clear_notrace_and_event_fork(monkeypatch):
+    fake, _captured, _ = _capture_run(monkeypatch)
+    KprobeTracer.run_by_path("/data/x")
+    clean = "\n".join(fake.commands)
+    assert f"echo > {INST}/set_event_notrace_pid" in clean
+    assert f"echo 0 > {INST}/options/event-fork" in clean
+    KprobeTracer.configure_session(False)
+    fake.commands.clear()
+    KprobeTracer.teardown()
+    down = "\n".join(fake.commands)
+    assert f"echo > {INST}/set_event_notrace_pid" in down
+    assert f"echo 0 > {INST}/options/event-fork" in down
+    assert KprobeTracer._files_only is True
+
+
+def test_whole_device_names_writes_on_data_and_shared_storage():
+    """Whole device = Path mode over /data + /sdcard with the write scope:
+    a write through a file opened before the start is named, the lower
+    filesystem of shared storage is /sdcard, the filter is per filesystem.
+    """
+    from sandroid.core.kprobe_tracer import (
+        WHOLE_DEVICE_PATHS,
+        build_write_scope,
+        parse_mounts,
+        resolve_chain,
+        scope_aliases,
+        write_filter,
+    )
+
+    scope = build_write_scope(
+        scope_aliases(list(WHOLE_DEVICE_PATHS)),
+        parse_mounts(ALL_MOUNTS),
+        {"/sdcard": "/storage/emulated/0"},
+    )
+    db = ["x.db", "databases", "com.a", "data", "/", "/", "/", "/"]
+    assert resolve_chain(db, DATA_DEV, scope) == "/data/data/com.a/databases/x.db"
+    pic = ["p.jpg", "DCIM", "0", "media", "/", "/", "/", "/"]
+    assert resolve_chain(pic, DATA_DEV, scope) == "/sdcard/DCIM/p.jpg"
+    expr = write_filter(scope)
+    assert f"dev == {DATA_DEV}" in expr
+    assert f"dev == {FUSE_DEV}" in expr
+
+
+def test_name_other_write_pipes_sockets_anon_and_kernel_files():
+    from sandroid.core.kprobe_tracer import (
+        is_other_write_key,
+        name_other_write,
+        parse_mounts,
+    )
+
+    mounts = parse_mounts(ALL_MOUNTS)
+    files = [DATA_DEV, FUSE_DEV]
+    # Pseudo filesystems: the dentry is its own parent (all names alike).
+    assert name_other_write([""] * 8, 12, mounts, files) == "/pipe"
+    assert name_other_write(["UNIX"] * 8, 9, mounts, files) == "/socket:UNIX"
+    assert name_other_write(["TCPv6"] * 8, 9, mounts, files) == "/socket:TCPv6"
+    eventfd = name_other_write(["[eventfd]"] * 8, 14, mounts, files)
+    assert eventfd == "/anon:[eventfd]"
+    # A mounted kernel filesystem: its mount point + the chain.
+    oom = ["oom_score_adj", "1234", "/", "/", "/", "/", "/", "/"]
+    assert name_other_write(oom, PROC_DEV, mounts, files) == "/proc/1234/oom_score_adj"
+    # A storage file outside the scope is never named (narrowing stays).
+    db = ["x.db", "databases", "com.b", "data", "/", "/", "/", "/"]
+    assert name_other_write(db, DATA_DEV, mounts, files) is None
+    # Can't be placed: a cut chain on a mounted filesystem, a real file on
+    # a filesystem the table lacks, nothing at all.
+    deep = [f"d{i}" for i in range(8)]
+    assert name_other_write(deep, PROC_DEV, mounts, files) is None
+    assert name_other_write(["a", "b", "/"] + ["/"] * 5, 777, mounts, files) is None
+    assert name_other_write(None, 1, mounts, files) is None
+    for key in ("/pipe", "/socket:UDP", "/anon:[eventfd]"):
+        assert is_other_write_key(key)
+    assert not is_other_write_key("/proc/1/stat")
+    assert not is_other_write_key("/pipes/x")
+
+
+def test_list_path_maps_shared_storages_lower_filesystem():
+    from sandroid.core.adb_utils import list_path
+
+    assert list_path("/data/media/0/DCIM/p.jpg") == "/sdcard/DCIM/p.jpg"
+    assert list_path("/data/media/0") == "/sdcard"
+    assert list_path("/storage/emulated/0/x/") == "/sdcard/x"
+    assert list_path("/data/user/0/com.a/f") == "/data/data/com.a/f"
+    assert list_path("/data/media/10/x") == "/data/media/10/x"
+    assert list_path("/data/media/01") == "/data/media/01"

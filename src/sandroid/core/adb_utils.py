@@ -285,6 +285,27 @@ def canonical_device_path(path: str) -> str:
     return p
 
 
+#: Shared storage's lower filesystem: ``/sdcard`` is a FUSE view of
+#: ``/data/media/0`` (MediaProvider and the "Whole device" views reach it
+#: directly).
+_SHARED_STORAGE_LOWER = "/data/media/0"
+
+
+def list_path(path: str) -> str:
+    """:func:`canonical_device_path`, with shared storage's lower filesystem
+    as ``/sdcard`` (``/data/media/0/x`` -> ``/sdcard/x``).
+
+    The one form whole-device views key paths by (the monitor's "Whole
+    device" scope, whole-device file lists), so a file written through
+    either name is one row.
+    """
+    p = canonical_device_path(path)
+    lower = _SHARED_STORAGE_LOWER
+    if p == lower or p.startswith(lower + "/"):
+        return "/sdcard" + p[len(lower) :]
+    return p
+
+
 def device_path_aliases(path: str) -> list[str]:
     """Every path string that reaches ``path`` (canonical form first)."""
     canonical = canonical_device_path(path)

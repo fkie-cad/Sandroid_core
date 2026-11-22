@@ -15,7 +15,7 @@ from textual.widgets import (
 )
 
 from sandroid.config import get_config
-from sandroid.core.kprobe_tracer import KprobeTracer
+from sandroid.core.kprobe_tracer import WHOLE_DEVICE_PATHS, KprobeTracer
 from sandroid.services import get_spotlight_service
 from sandroid.tui.controllers.monitor_controller import MonitorConfig
 from sandroid.tui.modals.base import ForensicModal, KeyHintFooter
@@ -44,8 +44,11 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
     Features:
     - Choose between App mode (the app's processes; with "follow" every
       process of the app, also ones that start or restart later -- so it
-      can start before the app runs) and Path mode (every process writing
-      under the paths)
+      can start before the app runs), Path mode (every process writing
+      under the paths) and Whole device (every process, /data and shared
+      storage; kprobe only)
+    - "Only files" (kprobe, App and Whole device): leave out writes to
+      sockets, pipes, /proc, /sys and /dev
     - Shows current spotlight app info
     - Auto-fills path from spotlight app data directory
     - Validates inputs before starting
@@ -61,7 +64,7 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
     # PID to choose): Enter must not start a PID-mode monitor by accident.
     AUTO_FOCUS = "#mode-select"
 
-    #: The mode picked last time ("pid"/"path"), for the next open.
+    #: The mode picked last time ("pid"/"path"/"device"), for the next open.
     _last_mode: str | None = None
     #: The paths started with last time and the app they were for: the
     #: next open for the same app lists them again (extra Path entries).
@@ -238,6 +241,24 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
         width: 100%;
     }
 
+    MonitorConfigModal #files-only {
+        background: transparent;
+        border: none;
+        padding: 0 1;
+        height: auto;
+    }
+
+    MonitorConfigModal #files-only:focus {
+        background: $panel;
+    }
+
+    MonitorConfigModal #files-only-hint, MonitorConfigModal #device-hint,
+    MonitorConfigModal #device-unavailable {
+        height: auto;
+        width: 100%;
+        padding: 0 1;
+    }
+
     MonitorConfigModal #error-label {
         color: $error;
         height: auto;
@@ -312,6 +333,21 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
         self._has_mode_choice = bool(self._spotlight_pid) or bool(
             self._get_package_name() and self._can_follow
         )
+        # Whole device and "Only files" need the kprobe backend (not known
+        # to be unavailable: a never-probed device is probed at start).
+        self._kprobe_possible = self._can_follow
+        # The mode choice is shown when there is more than Path to offer:
+        # an app, or Whole device (kprobe). App mode itself only with
+        # ``_has_mode_choice``.
+        self._show_modes = self._kprobe_possible or bool(self._get_package_name())
+        self._files_only_default = self._files_only_setting()
+
+    @staticmethod
+    def _files_only_setting() -> bool:
+        try:
+            return bool(getattr(get_config().tui, "monitor_files_only", True))
+        except Exception:
+            return True
 
     @staticmethod
     def _follow_setting() -> bool:
@@ -333,6 +369,8 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
 
     def _app_label(self, follow: bool) -> str:
         pkg = self._get_package_name()
+        if not pkg:
+            return "App · no app selected"
         if follow:
             return f"App · {pkg} (all processes, follows restarts)"
         pid = f"PID {self._spotlight_pid}" if self._spotlight_pid else "not running"
@@ -442,21 +480,39 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
             # Mode selection
             with Vertical(id="mode-section"):
                 yield Label("Monitoring Mode:", id="mode-label")
-                # Only show RadioSet if we have both options available: a
-                # running app, or (following) an app that may start later.
-                if self._has_mode_choice:
-                    by_path = MonitorConfigModal._last_mode == "path"
+                # The RadioSet when there is more than Path to offer: an app
+                # (running, or followed until it starts) or Whole device.
+                if self._show_modes:
+                    mode = self._initial_mode()
                     with RadioSet(id="mode-select", classes="no-compact"):
                         yield _StateRadio(
                             self._app_label(self._follow_default),
                             id="mode-pid",
-                            value=not by_path,
+                            value=mode == "pid",
+                            disabled=not self._has_mode_choice,
                         )
                         yield _StateRadio(
                             "Path · every process writing under the paths below",
                             id="mode-path",
-                            value=by_path,
+                            value=mode == "path",
                         )
+                        yield _StateRadio(
+                            "Whole device · every process, /data and shared storage",
+                            id="mode-device",
+                            value=mode == "device",
+                            disabled=not self._kprobe_possible,
+                        )
+                    if not self._kprobe_possible:
+                        yield Label(
+                            "[dim]Whole device needs the kprobe monitor.[/dim]",
+                            id="device-unavailable",
+                        )
+                    yield Label(
+                        "[dim]Android writes all the time, so the whole device "
+                        "view is noisy.[/dim]",
+                        id="device-hint",
+                        classes="hidden",
+                    )
                     if self._can_follow:
                         yield _StateCheckbox(
                             "Follow the app: every process, also new and "
@@ -476,6 +532,12 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
                         "[dim]●[/dim] Monitor by Path [dim](only option - no app running)[/dim]",
                         id="mode-info",
                     )
+                yield _StateCheckbox(
+                    "Only files: leave out sockets, pipes, /proc, /sys, /dev",
+                    value=self._files_only_default,
+                    id="files-only",
+                )
+                yield Label("", id="files-only-hint")
 
             # Path input(s). kprobe supports multiple target paths via an
             # add/remove row list; fsmon stays single-path.
@@ -534,13 +596,61 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
             return list(last)
         return [self._default_path]
 
+    def _initial_mode(self) -> str:
+        """The mode to open on: the last one, if it can be used now."""
+        last = MonitorConfigModal._last_mode
+        if last == "device":
+            # Whole device can't run on fsmon: Path, the nearest scope.
+            return "device" if self._kprobe_possible else "path"
+        if last == "path" or not self._has_mode_choice:
+            return "path"
+        return "pid"
+
     def _sync_follow(self, mode_id: str | None) -> None:
-        """The "Follow the app" option is for App mode: dimmed in Path mode."""
+        """Dim what the chosen mode doesn't use: "Follow the app" outside App
+        mode, the path rows in Whole device, "Only files" in Path mode.
+        """
+        device = mode_id == "mode-device"
         try:
-            follow = self.query_one("#follow-app", Checkbox)
+            self.query_one("#follow-app", Checkbox).disabled = mode_id != "mode-pid"
+        except Exception:
+            pass
+        for widget in self.query(".path-input, .path-remove, #path-add"):
+            widget.disabled = device
+        try:
+            self.query_one("#device-hint").set_class(not device, "hidden")
+        except Exception:
+            pass
+        try:
+            files_only = self.query_one("#files-only", Checkbox)
         except Exception:
             return
-        follow.disabled = mode_id == "mode-path"
+        files_only.disabled = not self._kprobe_possible or mode_id not in (
+            "mode-pid",
+            "mode-device",
+        )
+        self._sync_files_only_hint()
+
+    def _sync_files_only_hint(self) -> None:
+        """One dim line under "Only files": why it is off, or what off does."""
+        try:
+            box = self.query_one("#files-only", Checkbox)
+            hint = self.query_one("#files-only-hint", Label)
+        except Exception:
+            return
+        if not self._kprobe_possible:
+            text = "Only files needs the kprobe monitor; fsmon sees files only."
+        elif box.disabled:
+            text = "Path mode watches files under the paths only."
+        elif not box.value:
+            text = (
+                "Sandroid leaves out its own trace reader and adb, so adb "
+                "pushes and pulls are not shown."
+            )
+        else:
+            text = ""
+        hint.update(f"[dim]{text}[/dim]" if text else "")
+        hint.set_class(not text, "hidden")
 
     def on_mount(self) -> None:
         """Focus appropriate widget on mount."""
@@ -556,6 +666,7 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
             radio_set.focus()
         except Exception:
             # No RadioSet (path-only mode), focus the first path input instead
+            self._sync_follow("mode-path")
             try:
                 path_input = self.query(".path-input").first(Input)
                 path_input.focus()
@@ -587,7 +698,7 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
             return
 
         # Only handle RadioSet keys if the mode choice (RadioSet) exists
-        if self._has_mode_choice:
+        if self._show_modes:
             key = event.key.lower() if event.key else ""
             focused = self.app.focused
 
@@ -646,6 +757,11 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
                     "[dim]App mode: the app's events, narrowed to paths under "
                     f"this prefix.{aliases}[/dim]"
                 )
+            elif event.pressed.id == "mode-device":
+                path_hint.update(
+                    "[dim]Whole device: every process's events under /data "
+                    "and shared storage; the paths are not used.[/dim]"
+                )
             else:
                 path_hint.update(
                     "[dim]Path mode: every process's events under this "
@@ -656,6 +772,9 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
         """Follow toggled: the App choice says what it will watch."""
+        if event.checkbox.id == "files-only":
+            self._sync_files_only_hint()
+            return
         if event.checkbox.id != "follow-app":
             return
         try:
@@ -664,6 +783,12 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
             )
         except Exception:
             pass
+
+    def _files_only_selected(self) -> bool:
+        try:
+            return bool(self.query_one("#files-only", Checkbox).value)
+        except Exception:
+            return self._files_only_default
 
     def _follow_selected(self) -> bool:
         if not self._can_follow:
@@ -778,15 +903,19 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
     def _get_selected_mode(self) -> str:
         """Get the selected monitoring mode."""
         # Without the mode choice only path mode is possible
-        if not self._has_mode_choice:
+        if not self._show_modes:
             return "path"
 
         try:
             radio_set = self.query_one("#mode-select", RadioSet)
-            if radio_set.pressed_button and radio_set.pressed_button.id == "mode-pid":
-                return "pid"
+            pressed = radio_set.pressed_button
+            pressed_id = pressed.id if pressed is not None else None
         except Exception:
-            pass
+            return "path"
+        if pressed_id == "mode-pid" and self._has_mode_choice:
+            return "pid"
+        if pressed_id == "mode-device" and self._kprobe_possible:
+            return "device"
         return "path"
 
     def _collect_paths(self) -> list[str]:
@@ -808,6 +937,8 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
             Tuple of (valid, error_message)
         """
         try:
+            if self._get_selected_mode() == "device":
+                return True, ""  # the paths are not used
             paths = self._collect_paths()
 
             if not paths:
@@ -844,11 +975,27 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
         self._hide_error()
 
         try:
-            paths = self._collect_paths()
-
             mode = self._get_selected_mode()
-            if self._has_mode_choice:
+            if self._show_modes:
                 MonitorConfigModal._last_mode = mode
+
+            if mode == "device":
+                # Path mode over the device's writable storage; the typed
+                # paths stay as they were for the next App / Path start.
+                config = MonitorConfig(
+                    cancelled=False,
+                    mode="path",
+                    target_path=WHOLE_DEVICE_PATHS[0],
+                    target_paths=list(WHOLE_DEVICE_PATHS),
+                    target_pid=None,
+                    app_name=self._get_app_name(),
+                    files_only=self._files_only_selected(),
+                    whole_device=True,
+                )
+                self._dismiss_with_refresh(config)
+                return
+
+            paths = self._collect_paths()
             MonitorConfigModal._last_paths = list(paths)
             MonitorConfigModal._last_app = self._get_package_name()
 
@@ -860,6 +1007,8 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
                 target_pid=self._spotlight_pid if mode == "pid" else None,
                 app_name=self._get_app_name(),
                 follow=mode == "pid" and self._follow_selected(),
+                # Path mode watches files under its paths either way.
+                files_only=self._files_only_selected() if mode == "pid" else True,
             )
 
             self._dismiss_with_refresh(config)

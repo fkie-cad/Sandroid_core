@@ -1865,6 +1865,8 @@ def test_get_status_when_not_running_is_all_empty():
         "target_paths": [],
         "target_pid": None,
         "app_name": None,
+        "whole_device": False,
+        "files_only": None,
     }
 
 
@@ -1902,6 +1904,8 @@ def test_get_status_reads_running_config():
         "target_paths": ["/data/data/com.example/"],
         "target_pid": 4321,
         "app_name": "com.example.app",
+        "whole_device": False,
+        "files_only": True,
     }
 
 
@@ -3284,9 +3288,230 @@ def test_monitor_start_and_end_lines(monkeypatch):
         "app": "com.x",
         "paths": ["/data/data/com.x"],
         "follow": False,
+        "whole_device": False,
+        "files_only": True,
     }
     assert wrapper.timeline_serial == "emu-9"
     assert end["kind"] == "end"
     assert end["data"] == {"exit_code": 1, "intentional": False}
     assert end["level"] == "warn"
     assert end["dev"] == "emu-9"
+
+
+# =============================================================================
+# "Only files" for every scope, "Whole device"
+# =============================================================================
+
+_PROC_LINE = (
+    " ActivityManager-600   [001] d.... 16650.1: vw: (vfs_write+0x0/0x2e4) "
+    'file=0xffffff8011112222 count=4 dev=21 n0="oom_score_adj" n1="1234" '
+    'n2="/" n3="/" n4="/" n5="/" n6="/" n7="/"'
+)
+_OTHER_APP_LINE = _REC_WAL.replace('n2="org.mozilla.firefox"', 'n2="com.other"')
+
+
+def _off_translator(files_only: bool) -> KprobeStreamTranslator:
+    """App mode on Firefox, the device's mounts incl. /proc (dev 0:21)."""
+    from dataclasses import replace as _replace
+
+    from sandroid.core.kprobe_tracer import (
+        build_write_scope,
+        parse_mounts,
+        scope_aliases,
+    )
+
+    t = KprobeStreamTranslator()
+    t.reset(
+        MonitorConfig(
+            mode="pid",
+            target_path=_FF,
+            target_paths=[_FF],
+            app_name="org.mozilla.firefox",
+            follow=True,
+            files_only=files_only,
+        )
+    )
+    mounts = parse_mounts(_RECORDED_MOUNTS + "0:21 / /proc\n")
+    scope = build_write_scope(scope_aliases(_FF), mounts, {})
+    t.set_write_scope(_replace(scope, files_devs=(_DATA_DEV, 80)))
+    return t
+
+
+def test_only_files_off_names_pipes_sockets_and_kernel_files():
+    """Off: the writes the app makes to no file show, by the kernel's own
+    name, marked as no file; a storage file outside the app's folders
+    still doesn't (the path narrows App mode).
+    """
+    t = _off_translator(files_only=False)
+    rows = [
+        (i.path, i.pseudo, i.label)
+        for line in (_REC_SOCKET, _REC_EVENTFD, _PROC_LINE, _OTHER_APP_LINE)
+        for i in t.feed(line)
+    ]
+    assert rows == [
+        ("/socket:UNIX", True, "MODIFY"),
+        ("/pipe", True, "MODIFY"),
+        ("/proc/1234/oom_score_adj", True, "MODIFY"),
+    ]
+    (wal,) = t.feed(_REC_WAL)
+    assert (wal.path, wal.pseudo) == (f"{_FF}/files/places.sqlite-wal", False)
+    # On (the default): only files.
+    on = _off_translator(files_only=True)
+    for line in (_REC_SOCKET, _REC_EVENTFD, _PROC_LINE, _OTHER_APP_LINE):
+        assert on.feed(line) == []
+
+
+def test_only_files_is_always_on_in_path_mode():
+    from sandroid.tui.controllers.monitor_controller import files_only_in_effect
+
+    assert files_only_in_effect(MonitorConfig(mode="path", files_only=False))
+    assert not files_only_in_effect(MonitorConfig(mode="pid", files_only=False))
+    assert not files_only_in_effect(
+        MonitorConfig(mode="path", whole_device=True, files_only=False)
+    )
+    assert files_only_in_effect(MonitorConfig(mode="pid"))
+
+
+def test_whole_device_keys_shared_storages_lower_filesystem_as_sdcard():
+    t = KprobeStreamTranslator()
+    t.reset(
+        MonitorConfig(
+            mode="path",
+            target_path="/data",
+            target_paths=["/data", "/sdcard"],
+            whole_device=True,
+        )
+    )
+    (item,) = t.feed(_kp("openat2", 5, 'fname="/data/media/0/DCIM/a.jpg" flags=0x0'))
+    assert item.path == "/sdcard/DCIM/a.jpg"
+    # Other modes keep the path as given.
+    other = KprobeStreamTranslator()
+    other.reset(MonitorConfig(mode="path", target_path="/data/media/0"))
+    (item,) = other.feed(
+        _kp("openat2", 5, 'fname="/data/media/0/DCIM/a.jpg" flags=0x0')
+    )
+    assert item.path == "/data/media/0/DCIM/a.jpg"
+
+
+def test_kprobe_setup_whole_device_is_path_mode_over_the_storage(monkeypatch):
+    """Never the PID branch; the tracer gets "Only files" before tracing."""
+    by_path: list = []
+    monkeypatch.setattr(
+        KprobeTracer,
+        "run_by_path",
+        classmethod(lambda cls, path: by_path.append(path) or object()),
+    )
+
+    def _no_pid(cls, pid, path=None):
+        raise AssertionError("Whole device never traces a PID")
+
+    monkeypatch.setattr(KprobeTracer, "run_by_pid", classmethod(_no_pid))
+    sessions: list[bool] = []
+    monkeypatch.setattr(
+        KprobeTracer,
+        "configure_session",
+        classmethod(lambda cls, files_only=True: sessions.append(files_only)),
+    )
+    controller = _make_controller()
+    monkeypatch.setattr(controller, "_write_scope", lambda paths: None)
+    config = MonitorConfig(
+        mode="path",
+        target_path="/data",
+        target_paths=["/data", "/sdcard"],
+        target_pid=999,  # never used
+        app_name="com.x",
+        whole_device=True,
+        files_only=False,
+    )
+    _process, translator, desc = controller._kprobe_setup(config)
+    assert by_path == [["/data", "/sdcard"]]
+    assert sessions == [False]
+    assert desc == "whole device (kprobe) · also pipes, sockets and kernel files"
+    assert translator._files_only is False
+    # Plain Path mode: "Only files" stays on whatever the config says.
+    by_path.clear()
+    controller._kprobe_setup(
+        MonitorConfig(mode="path", target_path="/data/x", files_only=False)
+    )
+    assert sessions == [False, True]
+
+
+def test_whole_device_never_falls_back_to_fsmon(monkeypatch):
+    """No kprobe (this file's default) or fsmon configured: refused
+    with a reason, nothing started; the AI tool's start reports it.
+    """
+    fsmon_calls: list = []
+    monkeypatch.setattr(
+        FSMon,
+        "check_and_install_fsmon",
+        classmethod(lambda cls: fsmon_calls.append("install")),
+    )
+    monkeypatch.setattr(
+        FSMon,
+        "run_fsmon_by_path",
+        classmethod(lambda cls, path: fsmon_calls.append(path) or object()),
+    )
+    warnings: list[str] = []
+    fallbacks: list[str] = []
+    controller = _make_controller(
+        log_warning=warnings.append, on_backend_fallback=fallbacks.append
+    )
+    config = MonitorConfig(
+        mode="path",
+        target_path="/data",
+        target_paths=["/data", "/sdcard"],
+        whole_device=True,
+    )
+    assert controller._start_monitor(config) is False
+    assert fsmon_calls == []
+    assert fallbacks == []  # no "using fsmon instead" notice
+    assert any("Whole device needs the kprobe monitor" in w for w in warnings)
+    assert get_task_service().get_task("monitor") is None
+    assert controller._start_pending is False
+
+    result = controller.start_with_config(
+        MonitorConfig(
+            mode="path",
+            target_path="/data",
+            target_paths=["/data", "/sdcard"],
+            whole_device=True,
+            backend="fsmon",
+        )
+    )
+    assert result["success"] is False
+    assert "kprobe" in result["message"]
+    assert fsmon_calls == []
+
+
+def test_the_caption_names_the_whole_device_scope():
+    watch = MonitorWatch(
+        MonitorConfig(
+            mode="path",
+            target_path="/data",
+            target_paths=["/data", "/sdcard"],
+            whole_device=True,
+        ),
+        "kprobe",
+        device=_FakeDevice(),
+    )
+    _title, parts = watch.caption()
+    assert parts[0] == "Whole device · every process"
+
+
+def test_pipe_and_socket_writes_are_no_files_timeline_lines(monkeypatch):
+    from sandroid.core import timeline
+    from sandroid.tui.utils import MonitorProcessWrapper
+
+    controller = _make_controller()
+    monkeypatch.setattr(controller, "_get_buffer_interval", lambda: 0.0)
+    wrapper = MonitorProcessWrapper(
+        _LinesProc([_REC_SOCKET + "\n", _REC_WAL + "\n"]),
+        MonitorConfig(mode="pid", app_name="org.mozilla.firefox", follow=True),
+        translator=_off_translator(files_only=False),
+    )
+    with timeline.capture() as lines:
+        items = _read_items(controller, wrapper)
+        timeline.get_timeline().labels.point("boundary")
+    assert [i.path for i in items] == ["/socket:UNIX", f"{_FF}/files/places.sqlite-wal"]
+    paths = [line["data"].get("path") for line in lines if line["src"] == "files"]
+    assert "/socket:UNIX" not in paths

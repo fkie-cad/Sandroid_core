@@ -40,14 +40,34 @@ from sandroid.ai.arbiter import ResourceId
 from sandroid.ai.errors import ToolExecutionError
 from sandroid.ai.tools.registry import RiskTier, sandroid_tool
 
-#: Valid ``mode`` values for ``start_file_monitor``. Note "all" has no direct
-#: equivalent on ``MonitorConfig`` itself (which only ever knows "pid"/"path"
-#: -- see ``tui/modals/monitor_modal.py``'s own two-option RadioSet): it is a
-#: convenience alias this tool layer maps onto path-mode with the dataclass's
-#: own broad default (``target_path="/data/"``, no ``target_paths``
-#: narrowing), for a caller that just wants "watch everything" without first
-#: having to pick a specific pid or path.
+#: Valid ``mode`` values for ``start_file_monitor``. "all" is the monitor
+#: dialog's "Whole device" scope: Path mode over ``WHOLE_DEVICE_PATHS``
+#: (``/data`` and shared storage) with ``whole_device=True`` -- kprobe only,
+#: never an fsmon fallback.
 _VALID_MODES = ("pid", "path", "all")
+
+
+def _files_only_default() -> bool:
+    """``tui.monitor_files_only`` (the dialog's default for "Only files")."""
+    try:
+        from sandroid.config import get_config
+
+        return bool(getattr(get_config().tui, "monitor_files_only", True))
+    except Exception:
+        return True
+
+
+def _kprobe_unavailable() -> bool:
+    """The fsmon backend is configured, or kprobe is known to be absent."""
+    try:
+        from sandroid.config import get_config
+        from sandroid.core.kprobe_tracer import KprobeTracer
+
+        if getattr(get_config().tui, "monitor_backend", "kprobe") == "fsmon":
+            return True
+        return KprobeTracer.cached_availability() is False
+    except Exception:
+        return False
 
 
 def _require_monitor_controller() -> Any:
@@ -100,6 +120,7 @@ def _build_monitor_config(
             target_paths=list(paths) if paths else [],
             target_pid=int(pid),
             app_name=app_name or "",
+            files_only=_files_only_default(),
         )
 
     if mode == "path":
@@ -114,13 +135,17 @@ def _build_monitor_config(
             app_name=app_name or "",
         )
 
-    # mode == "all": the dataclass's own broad default -- see _VALID_MODES.
+    # mode == "all": Whole device -- see _VALID_MODES.
+    from sandroid.core.kprobe_tracer import WHOLE_DEVICE_PATHS
+
     return MonitorConfig(
         mode="path",
-        target_path="/data/",
-        target_paths=[],
+        target_path=WHOLE_DEVICE_PATHS[0],
+        target_paths=list(WHOLE_DEVICE_PATHS),
         target_pid=None,
         app_name=app_name or "",
+        files_only=_files_only_default(),
+        whole_device=True,
     )
 
 
@@ -128,8 +153,10 @@ def _build_monitor_config(
     name="start_file_monitor",
     description=(
         "Start the filesystem monitor (kprobe, falling back to fsmon), "
-        "scoped to a PID, one or more paths, or 'all' (everything under "
-        "/data/). Exactly one of the mode-specific arguments applies: "
+        "scoped to a PID, one or more paths, or 'all' (Whole device: every "
+        "process's writes under /data and shared storage; kprobe only, "
+        "noisy -- Android writes all the time). Exactly one of the "
+        "mode-specific arguments applies: "
         "mode='pid' needs 'pid'; mode='path' needs 'path' and/or 'paths'; "
         "mode='all' needs neither. The kprobe backend resolves "
         "asynchronously -- a 'pending' true result means the concrete "
@@ -141,7 +168,7 @@ def _build_monitor_config(
         "properties": {
             "mode": {
                 "type": "string",
-                "description": "One of: pid, path, all.",
+                "description": "One of: pid, path, all (whole device).",
             },
             "path": {
                 "type": "string",
@@ -202,6 +229,11 @@ def start_file_monitor(
     """
     controller = _require_monitor_controller()
     config = _build_monitor_config(mode, path, paths, pid, app_name)
+    if config.whole_device and _kprobe_unavailable():
+        raise ToolExecutionError(
+            "Whole device (mode='all') needs the kprobe monitor, which is "
+            "not available here -- not started. Use mode='pid' or 'path'."
+        )
     return controller.start_with_config(config)
 
 
@@ -252,7 +284,8 @@ def get_file_monitor_status() -> dict[str, Any]:
     Returns:
         ``{"running": bool, "backend": str | None, "mode": str | None,
         "target_path": str | None, "target_paths": list[str],
-        "target_pid": int | None, "app_name": str | None}``.
+        "target_pid": int | None, "app_name": str | None, "whole_device":
+        bool, "files_only": bool | None}``.
     """
     controller = _require_monitor_controller()
     return controller.get_status()

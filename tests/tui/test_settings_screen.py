@@ -839,6 +839,25 @@ async def test_follow_the_app_switch_defaults_on_and_stages_the_key(
         assert screen._pending["tui.monitor_follow_app"] is False
 
 
+@pytest.mark.asyncio
+async def test_only_files_switch_defaults_on_and_stages_the_key(monkeypatch) -> None:
+    """``tui.monitor_files_only`` (default on) has a switch in the Monitor tab."""
+    from textual.widgets import Switch
+
+    monkeypatch.setattr(KprobeTracer, "cached_availability", lambda: True)
+    config = SandroidConfig()
+    assert config.tui.monitor_files_only is True
+    app = _MonitorSettingsHarness(config)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        screen = app.screen
+        switch = screen.query_one("#setting-tui--monitor_files_only", Switch)
+        assert switch.value is True
+        switch.value = False
+        await pilot.pause()
+        assert screen._pending["tui.monitor_files_only"] is False
+
+
 # -- N6-B3 / N6-V12: bounds, red field errors, focus, tabs, fit --------------
 
 

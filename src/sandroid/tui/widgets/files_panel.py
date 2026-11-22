@@ -3650,12 +3650,27 @@ class FilesPanel(Widget):
         )
         return True
 
+    def _not_a_file_hint(self, row: _Row) -> bool:
+        """``w``/``u``/``v`` on a pipe, socket or kernel file (the monitor's
+        "Only files" off): say there is no file to act on.
+        """
+        act = row.activity
+        if act is None or not act.pseudo:
+            return False
+        self.app.notify(
+            "Not a file on the device's storage (a pipe, socket or kernel "
+            "file): nothing to pull, watch or look at.",
+            severity="warning",
+            timeout=4,
+        )
+        return True
+
     def action_toggle_watch(self) -> None:
         row = self.current_row()
         if row is None:
             self.app.notify("No file selected.", severity="warning")
             return
-        if self._group_row_hint(row):
+        if self._group_row_hint(row) or self._not_a_file_hint(row):
             return
         wl = self.watchlist
         if row.watched is not None and row.watched != row.key and not row.pattern:
@@ -3682,7 +3697,7 @@ class FilesPanel(Widget):
         if row is None:
             self.app.notify("No file selected.", severity="warning")
             return
-        if self._group_row_hint(row):
+        if self._group_row_hint(row) or self._not_a_file_hint(row):
             return
         wl = self.watchlist
         if row.pattern:
@@ -3731,7 +3746,7 @@ class FilesPanel(Widget):
         if row is None:
             self.app.notify("No file selected.", severity="warning")
             return
-        if self._group_row_hint(row):
+        if self._group_row_hint(row) or self._not_a_file_hint(row):
             return
         if row.pattern:
             self.app.notify(

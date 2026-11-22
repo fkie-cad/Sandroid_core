@@ -561,6 +561,20 @@ class SettingsScreen(ModalScreen[SandroidConfig | None]):
             classes="setting-help",
         )
 
+        # App / Whole device: only writes to files (kprobe).
+        with Horizontal(classes="setting-row"):
+            yield Label("Only files:", classes="setting-label")
+            yield from self._switch_with_state(
+                config.tui.monitor_files_only, "setting-tui--monitor_files_only"
+            )
+        yield Static(
+            "[dim]App and Whole device modes leave out writes to sockets, "
+            "pipes, /proc, /sys and /dev (kprobe); off shows them, and adb "
+            "pushes and pulls are left out. Default for the monitor dialog's "
+            "checkbox.[/dim]",
+            classes="setting-help",
+        )
+
         # Monitor per-category event visibility (Always / Only in verbose / Never)
         for category in _MONITOR_VISIBILITY_CATEGORIES:
             with Horizontal(classes="setting-row"):

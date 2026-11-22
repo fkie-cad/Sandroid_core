@@ -759,9 +759,9 @@ class ThemeConfig(BaseModel):
         return v.lower()
 
 
-#: OS paths the Files lens hides by default (never the app's own data;
-#: ``/data/local/tmp/`` is deliberately not one -- malware drops files there).
-FILES_OS_PREFIXES: tuple[str, ...] = (
+#: OS paths the Files lens hides by default (toggleable in ``R``, all shown
+#: with ``N``).
+FILES_OS_HIDE: tuple[str, ...] = (
     "/proc/",
     "/sys/",
     "/dev/",
@@ -769,11 +769,21 @@ FILES_OS_PREFIXES: tuple[str, ...] = (
     "/apex/",
     "/vendor/",
     "/product/",
+)
+
+#: Android's own folders under /data: grouped by default (one collapsed row
+#: per folder, Enter opens it), not hidden -- a whole-device view must show
+#: that something changed there. Never the app's own data;
+#: ``/data/local/tmp/`` is deliberately not one -- malware drops files there.
+FILES_OS_GROUP: tuple[str, ...] = (
     "/data/dalvik-cache/",
     "/data/misc/",
     "/data/system/",
     "/data/app/",
 )
+
+#: Every OS prefix with a default rule (hidden or grouped).
+FILES_OS_PREFIXES: tuple[str, ...] = FILES_OS_HIDE + FILES_OS_GROUP
 
 #: Rule kinds/actions of ``tui.files_noise_rules``.
 FILES_RULE_KINDS: tuple[str, ...] = ("prefix", "segment", "suffix", "glob")
@@ -781,11 +791,17 @@ FILES_RULE_ACTIONS: tuple[str, ...] = ("hide", "group")
 
 
 def default_files_noise_rules() -> list[dict]:
-    """Default ``tui.files_noise_rules``: hide OS paths, group cache folders."""
+    """Default ``tui.files_noise_rules``: hide OS paths, group Android's
+    folders under /data and cache folders.
+    """
     rules: list[dict] = [
         {"action": "hide", "kind": "prefix", "pattern": p, "enabled": True}
-        for p in FILES_OS_PREFIXES
+        for p in FILES_OS_HIDE
     ]
+    rules.extend(
+        {"action": "group", "kind": "prefix", "pattern": p, "enabled": True}
+        for p in FILES_OS_GROUP
+    )
     for segment in ("cache", "code_cache"):
         rules.append(
             {"action": "group", "kind": "segment", "pattern": segment, "enabled": True}
@@ -797,6 +813,34 @@ def _files_rule_ident(rule: dict) -> tuple:
     return (rule.get("action", "hide"), rule.get("kind"), rule.get("pattern"))
 
 
+#: Defaults of older releases, now shipped differently: the old rule's
+#: identity -> the identity of the default that replaced it.
+_FILES_RETIRED_RULES: dict[tuple, tuple] = {
+    ("hide", "prefix", p): ("group", "prefix", p) for p in FILES_OS_GROUP
+}
+
+
+def _migrate_files_noise_rules(stored: list[dict]) -> tuple[list[dict], set[tuple]]:
+    """Old releases' defaults in a stored list -> ``(the list without
+    them, the new defaults to turn off)``.
+
+    The rule was the default (on): dropped, so the new default applies. It
+    was turned off (the user wanted to see those files): dropped, and the
+    default that replaced it is off too -- unless the stored list says
+    otherwise about that one. Every other stored rule stays the user's.
+    """
+    kept: list[dict] = []
+    off: set[tuple] = set()
+    for rule in stored:
+        new = _FILES_RETIRED_RULES.get(_files_rule_ident(rule))
+        if new is None:
+            kept.append(rule)
+        elif not bool(rule.get("enabled", True)):
+            off.add(new)
+    off -= {_files_rule_ident(r) for r in kept}
+    return kept, off
+
+
 def merge_files_noise_rules(stored: list[dict] | None) -> list[dict]:
     """The rules in effect: the shipped defaults, then the user's own.
 
@@ -804,17 +848,22 @@ def merge_files_noise_rules(stored: list[dict] | None) -> list[dict]:
     :func:`files_noise_rules_overrides`): a stored rule equal to a default
     sets that default's on/off state; every other stored rule is added
     after the defaults, in its order. An old config that stored the whole
-    list (defaults included) reads the same way.
+    list (defaults included) reads the same way. Defaults an older release
+    shipped differently are migrated (see :func:`_migrate_files_noise_rules`).
     """
     defaults = default_files_noise_rules()
-    by_ident = {_files_rule_ident(r): r for r in stored or []}
+    stored, off = _migrate_files_noise_rules(list(stored or []))
+    by_ident = {_files_rule_ident(r): r for r in stored}
     out: list[dict] = []
     for rule in defaults:
-        mine = by_ident.pop(_files_rule_ident(rule), None)
+        ident = _files_rule_ident(rule)
+        mine = by_ident.pop(ident, None)
         if mine is not None:
             rule = {**rule, "enabled": bool(mine.get("enabled", True))}
+        elif ident in off:
+            rule = {**rule, "enabled": False}
         out.append(rule)
-    out.extend(dict(r) for r in stored or [] if _files_rule_ident(r) in by_ident)
+    out.extend(dict(r) for r in stored if _files_rule_ident(r) in by_ident)
     return out
 
 
@@ -990,6 +1039,14 @@ class TUIConfig(BaseModel):
         "backend). Off: only the PID running at start and its children; the "
         "Files lens says 'monitor blind' once it is gone. Default for the "
         "checkbox in the monitor dialog.",
+    )
+    monitor_files_only: bool = Field(
+        default=True,
+        description="File monitor (kprobe), App and Whole device modes: "
+        "'Only files' -- keep only writes to the device's storage, leave out "
+        "sockets, pipes, /proc, /sys and /dev. Off shows those too (Sandroid's "
+        "own trace reader and adb are left out, so adb pushes and pulls are "
+        "not shown). Default for the checkbox in the monitor dialog.",
     )
     files_noise_rules: list[dict] = Field(
         default_factory=default_files_noise_rules,

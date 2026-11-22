@@ -38,12 +38,13 @@ from typing import Any
 
 from rich.markup import escape
 
-from sandroid.core.adb_utils import canonical_device_path
+from sandroid.core.adb_utils import canonical_device_path, list_path
 from sandroid.core.kprobe_tracer import (
     FMODE_CREATED,
     WriteScope,
     chain_names,
     guess_write_scope,
+    name_other_write,
     parse_task_newtask,
     resolve_chain,
 )
@@ -81,6 +82,26 @@ class MonitorConfig:
     # (target_pid None). Default from ``tui.monitor_follow_app`` via the
     # dialog; False keeps the old "this PID + its children" scope.
     follow: bool = False
+    # "Only files" (kprobe, App and Whole device): the write probes keep only
+    # writes to the device's storage filesystems. Off: pipes, sockets, /proc,
+    # /sys and /dev writes show too (Sandroid's own reader and adbd are left
+    # out). Path mode always watches files under its paths only. Default from
+    # ``tui.monitor_files_only`` via the dialog.
+    files_only: bool = True
+    # "Whole device" (kprobe only): Path mode over ``WHOLE_DEVICE_PATHS``
+    # (``mode == "path"``, never a target PID). Never falls back to fsmon.
+    whole_device: bool = False
+
+
+def files_only_in_effect(config: Any) -> bool:
+    """Whether the session filters writes to files ("Only files").
+
+    Only App and Whole device sessions can turn it off; Path mode watches
+    files under its paths either way.
+    """
+    if getattr(config, "whole_device", False) or getattr(config, "mode", "") == "pid":
+        return bool(getattr(config, "files_only", True))
+    return True
 
 
 # Regex to strip ANSI escape sequences and carriage returns from PTY output.
@@ -412,6 +433,10 @@ class FileSystemMonitorItem(MonitorItem):
     pid: int | None = field(default=None, compare=False)
     #: The writing thread's id (kprobe; None for fsmon).
     tid: int | None = field(default=None, compare=False)
+    #: Not a file on the device's storage ("Only files" off): a pipe,
+    #: socket, anonymous inode or kernel file (/proc, /sys, /dev). Such a
+    #: row can't be pulled or watched.
+    pseudo: bool = field(default=False, compare=False)
 
 
 def build_monitor_item(
@@ -651,6 +676,11 @@ class KprobeStreamTranslator:
         #: What dentry chains are matched against (a guess from the targets'
         #: path components until the session's resolved scope arrives).
         self._scope: WriteScope | None = guess_write_scope(targets) if targets else None
+        #: "Only files" off: writes to no watched file are named
+        #: (``kprobe_tracer.name_other_write``) instead of dropped.
+        self._files_only = config is None or files_only_in_effect(config)
+        #: Whole device: shared storage's lower filesystem is /sdcard.
+        self._whole_device = bool(getattr(config, "whole_device", False))
         #: tid -> the app process it belongs to ("main", "tab_17", ...), from
         #: the session's MonitorWatch (None: no app scope).
         self._labels: Callable[[int], str | None] | None = None
@@ -749,12 +779,29 @@ class KprobeStreamTranslator:
             return f"pid {pid} · {comm}"
         return comm
 
+    def _other_write(self, fields: dict[str, str]) -> str | None:
+        """The name of a write to no watched file ("Only files" off)."""
+        scope = self._scope
+        dev_raw = fields.get("dev")
+        dev = int(dev_raw) if dev_raw and dev_raw.isdigit() else None
+        return name_other_write(
+            chain_names(fields),
+            dev,
+            scope.mounts if scope is not None else (),
+            scope.files_devs if scope is not None else (),
+        )
+
     def _item(
-        self, fse_token: str, path: str, new_path: str | None = None
+        self,
+        fse_token: str,
+        path: str,
+        new_path: str | None = None,
+        pseudo: bool = False,
     ) -> FileSystemMonitorItem:
-        path = canonical_device_path(path)
+        canon = list_path if self._whole_device else canonical_device_path
+        path = canon(path)
         if new_path is not None:
-            new_path = canonical_device_path(new_path)
+            new_path = canon(new_path)
         meta = MONITOR_EVENT_INFO.get(fse_token)
         label = meta.label if meta is not None else fse_token
         color = meta.color if meta is not None else None
@@ -780,6 +827,7 @@ class KprobeStreamTranslator:
             tid=self._tid,
             path=path,
             new_path=new_path,
+            pseudo=pseudo,
         )
 
     def feed(self, line: str) -> list[FileSystemMonitorItem]:
@@ -876,7 +924,12 @@ class KprobeStreamTranslator:
                     # Not under a target (a socket, pipe, another app's
                     # file), or deeper than the chain reaches and opened
                     # before the monitor started (or a dropped control line).
-                    return []
+                    # "Only files" off names the pipes, sockets and kernel
+                    # files (never a storage file outside the scope).
+                    other = None if self._files_only else self._other_write(fields)
+                    if other is None:
+                        return []
+                    return [self._item("FSE_CONTENT_MODIFIED", other, pseudo=True)]
                 path = canonical_device_path(entry[0])
             self._note(path)
             return [self._item("FSE_CONTENT_MODIFIED", path)]
@@ -1904,6 +1957,8 @@ class MonitorWatch:
                     n_un = len(self.unfollowed)
                     plural = "es" if n_un != 1 else ""
                     parts.append(f"{n_un} app process{plural} not followed")
+        elif getattr(config, "whole_device", False):
+            parts.append("Whole device · every process")
         else:
             paths = list(getattr(config, "target_paths", None) or [])
             first = paths[0] if paths else getattr(config, "target_path", "")
@@ -2071,6 +2126,9 @@ class MonitorController:
         # False during that window. Guards against a second 'o' press (or resume)
         # opening the config modal / starting a concurrent session mid-preflight.
         self._start_pending = False
+        #: Why the last start was refused (a Whole device session on fsmon;
+        #: None: not refused). Reported by :meth:`start_with_config`.
+        self.last_refusal: str | None = None
         #: A stop is running off the UI thread (see :meth:`stop`): no new
         #: start until the device is cleaned up.
         self._stop_pending = False
@@ -2169,6 +2227,8 @@ class MonitorController:
                 "target_paths": [],
                 "target_pid": None,
                 "app_name": None,
+                "whole_device": False,
+                "files_only": None,
             }
         return {
             "running": running,
@@ -2178,6 +2238,8 @@ class MonitorController:
             "target_paths": list(config.target_paths),
             "target_pid": config.target_pid,
             "app_name": config.app_name,
+            "whole_device": bool(getattr(config, "whole_device", False)),
+            "files_only": files_only_in_effect(config),
         }
 
     def get_recent_events(
@@ -2287,13 +2349,16 @@ class MonitorController:
             config.target_pid if config.mode == "pid" else config.target_path
         )
         if not launched:
-            return {
+            result = {
                 "success": False,
                 "backend": None,
                 "mode": config.mode,
                 "target": fallback_target,
                 "pending": False,
             }
+            if self.last_refusal:
+                result["message"] = self.last_refusal
+            return result
 
         task = self._get_task_service().get_task("monitor")
         resolved_config = getattr(getattr(task, "instance", None), "config", None)
@@ -2431,6 +2496,7 @@ class MonitorController:
         self._load_done_at = None
         self._resume_after_load = None
         self._start_pending = True
+        self.last_refusal = None
 
         pref = self._resolve_backend_pref(config)
 
@@ -2495,12 +2561,31 @@ class MonitorController:
         self._run_off_thread(_preflight_worker)
         return result["ok"]
 
+    #: Why a Whole device session can't run on fsmon (log + AI tool).
+    WHOLE_DEVICE_NEEDS_KPROBE = (
+        "Whole device needs the kprobe monitor, which this device can't use "
+        "— not started. Pick App or Path instead."
+    )
+
+    def _refuse_whole_device(self) -> bool:
+        """A Whole device session never falls back to fsmon: say so."""
+        self.last_refusal = self.WHOLE_DEVICE_NEEDS_KPROBE
+        self._log_warning(self.WHOLE_DEVICE_NEEDS_KPROBE)
+        _timeline_monitor(
+            "refused",
+            "monitor · whole device needs kprobe",
+            level="warning",
+            dev=_timeline_serial(),
+        )
+        return False
+
     def _fall_back_to_fsmon(self, config: MonitorConfig, pref: str) -> bool:
         """Main-thread continuation when the kprobe backend is unavailable.
 
         Surfaces a reason-carrying notice (distinct from the fsmon pid->path
         notice, which may ALSO fire afterwards inside ``_launch_fsmon`` in auto
-        mode) then launches fsmon.
+        mode) then launches fsmon. A Whole device session is refused instead
+        (fsmon can't watch the whole device).
 
         With ``tui.monitor_backend`` now defaulting to ``"kprobe"``, the resolved
         ``pref`` is ``"kprobe"`` for nearly every session, so it can no longer
@@ -2510,6 +2595,8 @@ class MonitorController:
         sentinel means it merely landed on the default. Only the explicit case
         says "kprobe backend was requested".
         """
+        if getattr(config, "whole_device", False):
+            return self._refuse_whole_device()
         if getattr(config, "backend", None) == "kprobe":
             reason = (
                 "kprobe backend was requested but this device's kernel lacks "
@@ -2570,6 +2657,8 @@ class MonitorController:
                 "app": getattr(config, "app_name", "") or None,
                 "paths": paths,
                 "follow": bool(getattr(config, "follow", False)),
+                "whole_device": bool(getattr(config, "whole_device", False)),
+                "files_only": files_only_in_effect(config),
             },
             dev=serial,
             pkg=getattr(config, "app_name", "") or None,
@@ -2605,6 +2694,8 @@ class MonitorController:
         from sandroid.core.fsmon import FSMon
         from sandroid.tui.utils import MonitorProcessWrapper
 
+        if getattr(config, "whole_device", False):
+            return self._refuse_whole_device()
         config.backend = "fsmon"
         self._log_info("Installing/checking monitor binary...")
 
@@ -2651,12 +2742,13 @@ class MonitorController:
                         f"path {config.target_path} "
                         "(PID mode unavailable — no fanotify on this device)"
                     )
-                    config = MonitorConfig(
+                    config = replace(
+                        config,
                         mode="path",
-                        target_path=config.target_path,
+                        target_paths=[],
                         target_pid=None,
-                        app_name=config.app_name,
                         backend="fsmon",
+                        follow=False,
                     )
                     if self._on_pid_mode_fallback:
                         try:
@@ -2672,12 +2764,13 @@ class MonitorController:
                     # App mode before the app runs needs kprobe (follow);
                     # fsmon watches the path instead -- say so everywhere.
                     mode_desc += " (app not running; fsmon can't follow it)"
-                    config = MonitorConfig(
+                    config = replace(
+                        config,
                         mode="path",
-                        target_path=config.target_path,
+                        target_paths=[],
                         target_pid=None,
-                        app_name=config.app_name,
                         backend="fsmon",
+                        follow=False,
                     )
 
             watch = self._make_watch(config, "fsmon")
@@ -2715,6 +2808,8 @@ class MonitorController:
         from sandroid.core.kprobe_tracer import KprobeTracer
 
         config.backend = "kprobe"
+        files_only = files_only_in_effect(config)
+        KprobeTracer.configure_session(files_only)
 
         # kprobe is the multi-path backend: forward the canonical
         # ``target_paths`` list when it is set (its OR-filter matches every
@@ -2735,7 +2830,13 @@ class MonitorController:
                 logger.debug("monitor write-scope read failed", exc_info=True)
 
         watch = self._make_watch(config, "kprobe")
-        if watch.follow:
+        if getattr(config, "whole_device", False):
+            # Path mode over the device's writable storage, WITH the write
+            # scope (names writes through files opened before the start);
+            # never a target PID.
+            process = KprobeTracer.run_by_path(paths)
+            mode_desc = "whole device (kprobe)"
+        elif watch.follow:
             # App scope: every process of the app, seeded now and followed
             # (new/restarted ones are added as they start). The table is read
             # again after the rename watch is up, so a process that started
@@ -2771,12 +2872,21 @@ class MonitorController:
         # Surface the extra paths in the mode description (the primary path is
         # already shown above); only when there is genuinely more than one.
         extra = len(config.target_paths) - 1
-        if extra > 0:
+        if extra > 0 and not getattr(config, "whole_device", False):
             mode_desc += f" (+{extra} path{'s' if extra != 1 else ''})"
+        if not files_only:
+            mode_desc += " · also pipes, sockets and kernel files"
 
         if process is None:
             watch.stop()
             return None
+        if not files_only and KprobeTracer.notrace_missing:
+            self._watch_note(
+                "This kernel can't leave out Sandroid's own trace reader: "
+                "the monitor also records its own traffic.",
+                "warning",
+                datetime.now(),
+            )
 
         # One long-lived translator per session, reset now; the reader thread
         # runs it AHEAD of its ring buffer (see _start_output_reader).
@@ -2944,16 +3054,19 @@ class MonitorController:
                 for item in translator.feed(line_str):
                     item = replace(item, timestamp=now)
                     # The session timeline: before the lossy deque below.
-                    file_event(
-                        item.label,
-                        item.path or _item_path(item),
-                        now,
-                        "kprobe",
-                        item.new_path,
-                        item.process,
-                        item.pid,
-                        item.tid,
-                    )
+                    # Pipes, sockets and kernel files ("Only files" off)
+                    # are no file events.
+                    if not item.pseudo:
+                        file_event(
+                            item.label,
+                            item.path or _item_path(item),
+                            now,
+                            "kprobe",
+                            item.new_path,
+                            item.process,
+                            item.pid,
+                            item.tid,
+                        )
                     item_buffer.append(item)
                     try:
                         monitor_process_wrapper.record_event(
@@ -3374,15 +3487,7 @@ class MonitorController:
         ):
             # Following the app: no PID to re-resolve -- the session seeds
             # whatever of the app runs now and follows the rest.
-            resolved = MonitorConfig(
-                mode="pid",
-                target_path=config.target_path,
-                target_paths=config.target_paths,
-                target_pid=None,
-                app_name=config.app_name,
-                backend=config.backend,
-                follow=True,
-            )
+            resolved = replace(config, target_pid=None, follow=True)
         elif config.mode == "pid":
             new_pid = None
             if config.app_name:
@@ -3397,30 +3502,16 @@ class MonitorController:
                     new_pid = None
 
             if new_pid:
-                resolved = MonitorConfig(
-                    mode="pid",
-                    target_path=config.target_path,
-                    target_paths=config.target_paths,
-                    target_pid=new_pid,
-                    app_name=config.app_name,
-                    # Preserve the resolved backend so resume doesn't reset it
-                    # (or re-run the kprobe preflight for an fsmon session).
-                    backend=config.backend,
-                )
+                # Keeps the resolved backend (no reset, no second kprobe
+                # preflight for an fsmon session) and "Only files".
+                resolved = replace(config, target_pid=new_pid, follow=False)
             elif config.target_path:
                 self._log_warning(
                     f"{config.app_name or 'Target app'} is no longer running — "
                     f"resuming in path mode ({config.target_path}) instead of "
                     "PID mode."
                 )
-                resolved = MonitorConfig(
-                    mode="path",
-                    target_path=config.target_path,
-                    target_paths=config.target_paths,
-                    target_pid=None,
-                    app_name=config.app_name,
-                    backend=config.backend,
-                )
+                resolved = replace(config, mode="path", target_pid=None, follow=False)
             else:
                 self._log_warning(
                     f"Could not resume monitoring: {config.app_name or 'the target app'} "

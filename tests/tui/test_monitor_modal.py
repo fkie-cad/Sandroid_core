@@ -440,15 +440,164 @@ async def test_follow_default_comes_from_the_setting(monkeypatch) -> None:
 async def test_fsmon_offers_no_follow_and_no_app_mode_without_a_pid(
     monkeypatch,
 ) -> None:
+    """fsmon, app not running: App and Whole device are shown disabled (with
+    the reason for Whole device); Path is the mode.
+    """
+    from textual.widgets import Checkbox, Label, RadioButton
+
     monkeypatch.setattr(monitor_modal, "get_spotlight_service", _AppNotRunningSpotlight)
     _patch_backend(monkeypatch, "fsmon", availability=None)
     app = _ModalHarness()
     async with app.run_test() as pilot:
         await pilot.pause()
         modal = app.screen
-        assert len(modal.query("#mode-select")) == 0
         assert len(modal.query("#follow-app")) == 0
+        assert modal.query_one("#mode-pid", RadioButton).disabled
+        assert modal.query_one("#mode-device", RadioButton).disabled
+        assert modal.query_one("#mode-path", RadioButton).value is True
+        assert "needs the kprobe monitor" in str(
+            modal.query_one("#device-unavailable", Label).render()
+        )
+        assert modal.query_one("#files-only", Checkbox).disabled
         assert modal._get_selected_mode() == "path"
+
+
+@pytest.mark.asyncio
+async def test_fsmon_without_an_app_is_path_only(monkeypatch) -> None:
+    _patch_backend(monkeypatch, "fsmon", availability=None)
+    app = _ModalHarness()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        modal = app.screen
+        assert len(modal.query("#mode-select")) == 0
+        assert modal._get_selected_mode() == "path"
+
+
+# -- Whole device, Only files ------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_whole_device_is_offered_without_an_app_on_kprobe(monkeypatch) -> None:
+    """kprobe, no app: the mode choice shows (Whole device); App is shown
+    disabled without the "App · None" label.
+    """
+    from textual.widgets import Checkbox, RadioButton
+
+    _patch_backend(monkeypatch, "kprobe", availability=None)  # never probed
+    app = _ModalHarness()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        modal = app.screen
+        pid = modal.query_one("#mode-pid", RadioButton)
+        assert pid.disabled
+        assert str(pid.label) == "App · no app selected"
+        device = modal.query_one("#mode-device", RadioButton)
+        assert not device.disabled
+        assert modal._get_selected_mode() == "path"
+        # Path mode: "Only files" is not offered (it changes nothing there).
+        assert modal.query_one("#files-only", Checkbox).disabled
+        assert "Path mode watches files under the paths only" in str(
+            modal.query_one("#files-only-hint").render()
+        )
+        device.value = True
+        await pilot.pause()
+        assert modal._get_selected_mode() == "device"
+        assert not modal.query_one("#files-only", Checkbox).disabled
+        assert not modal.query_one("#device-hint").has_class("hidden")
+        assert all(i.disabled for i in modal.query(".path-input"))
+        # The path rows are not used: an empty one doesn't block the start.
+        modal.query_one(".path-input", Input).value = ""
+        assert modal._validate() == (True, "")
+
+
+@pytest.mark.asyncio
+async def test_whole_device_start_builds_the_config(monkeypatch) -> None:
+    from textual.widgets import Checkbox, RadioButton
+
+    monkeypatch.setattr(monitor_modal, "get_spotlight_service", _PidSpotlight)
+    monkeypatch.setattr(MonitorConfigModal, "_last_paths", ["/data/data/x/files"])
+    monkeypatch.setattr(MonitorConfigModal, "_last_app", "org.wikipedia")
+    _patch_backend(monkeypatch, "kprobe", availability=True)
+    app = _ModalHarness()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        modal = app.screen
+        modal.query_one("#mode-device", RadioButton).value = True
+        await pilot.pause()
+        box = modal.query_one("#files-only", Checkbox)
+        assert box.value is True  # the setting's default
+        box.value = False
+        await pilot.pause()
+        assert "adb pushes and pulls are not shown" in str(
+            modal.query_one("#files-only-hint").render()
+        )
+        captured: dict = {}
+        modal._dismiss_with_refresh = lambda result: captured.update(result=result)
+        modal._start()
+    config = captured["result"]
+    assert config.whole_device is True
+    assert config.mode == "path"
+    assert config.target_paths == ["/data", "/sdcard"]
+    assert config.target_path == "/data"
+    assert config.target_pid is None
+    assert config.files_only is False
+    assert config.follow is False
+    assert MonitorConfigModal._last_mode == "device"
+    # The typed paths stay for the next App / Path start.
+    assert MonitorConfigModal._last_paths == ["/data/data/x/files"]
+
+    app = _ModalHarness()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert app.screen._get_selected_mode() == "device"
+
+
+@pytest.mark.asyncio
+async def test_last_whole_device_on_fsmon_opens_on_path(monkeypatch) -> None:
+    monkeypatch.setattr(monitor_modal, "get_spotlight_service", _PidSpotlight)
+    monkeypatch.setattr(MonitorConfigModal, "_last_mode", "device")
+    _patch_backend(monkeypatch, "fsmon", availability=None)
+    app = _ModalHarness()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        modal = app.screen
+        assert modal._get_selected_mode() == "path"
+        assert modal.query_one("#mode-path").value is True
+
+
+@pytest.mark.asyncio
+async def test_only_files_reaches_app_mode_and_never_path_mode(monkeypatch) -> None:
+    from textual.widgets import Checkbox
+
+    monkeypatch.setattr(monitor_modal, "get_spotlight_service", _PidSpotlight)
+    cfg = _make_config(backend="kprobe")
+    cfg.tui.monitor_files_only = False
+    monkeypatch.setattr(monitor_modal, "get_config", lambda: cfg)
+    monkeypatch.setattr(
+        monitor_modal.KprobeTracer, "cached_availability", classmethod(lambda c: True)
+    )
+    app = _ModalHarness()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        modal = app.screen
+        box = modal.query_one("#files-only", Checkbox)
+        assert box.value is False  # tui.monitor_files_only
+        assert not box.disabled  # App mode
+        captured: dict = {}
+        modal._dismiss_with_refresh = lambda result: captured.update(result=result)
+        modal._start()
+        assert (captured["result"].mode, captured["result"].files_only) == (
+            "pid",
+            False,
+        )
+        modal.query_one("#mode-path").value = True
+        await pilot.pause()
+        assert box.disabled
+        modal._start()
+        assert (captured["result"].mode, captured["result"].files_only) == (
+            "path",
+            True,
+        )
 
 
 @pytest.mark.asyncio

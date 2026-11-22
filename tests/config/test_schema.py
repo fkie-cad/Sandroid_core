@@ -124,3 +124,84 @@ class TestLegacyMonitorKeyBackfill:
         )
 
         assert config.monitor_max_lines == 777
+
+
+class TestFilesNoiseRulesMigration:
+    """Android's /data folders moved from "hide" to "group" (one collapsed
+    row per folder). A stored config is migrated rule by rule.
+    """
+
+    MISC_HIDE = {"action": "hide", "kind": "prefix", "pattern": "/data/misc/"}
+    MISC_GROUP = {"action": "group", "kind": "prefix", "pattern": "/data/misc/"}
+
+    @staticmethod
+    def _state(rules, rule):
+        ident = (rule["action"], rule["kind"], rule["pattern"])
+        found = [r for r in rules if (r["action"], r["kind"], r["pattern"]) == ident]
+        return found[0]["enabled"] if found else None
+
+    def test_the_defaults_group_android_folders_and_hide_os_paths(self):
+        from sandroid.config.schema import FILES_OS_PREFIXES, default_files_noise_rules
+
+        rules = default_files_noise_rules()
+        assert self._state(rules, self.MISC_GROUP) is True
+        assert self._state(rules, self.MISC_HIDE) is None
+        assert self._state(
+            rules, {"action": "hide", "kind": "prefix", "pattern": "/proc/"}
+        )
+        # The union stays exported (the Files lens imports it).
+        assert "/data/misc/" in FILES_OS_PREFIXES
+        assert "/proc/" in FILES_OS_PREFIXES
+
+    def test_never_edited_gets_the_new_default(self):
+        from sandroid.config.schema import (
+            default_files_noise_rules,
+            merge_files_noise_rules,
+        )
+
+        assert merge_files_noise_rules([]) == default_files_noise_rules()
+        assert merge_files_noise_rules(None) == default_files_noise_rules()
+
+    def test_an_old_full_list_with_the_hide_rule_on_gets_the_new_default(self):
+        from sandroid.config.schema import (
+            default_files_noise_rules,
+            merge_files_noise_rules,
+        )
+
+        old = [{**self.MISC_HIDE, "enabled": True}]
+        merged = merge_files_noise_rules(old)
+        assert merged == default_files_noise_rules()
+        assert self._state(merged, self.MISC_HIDE) is None
+
+    def test_a_hide_rule_turned_off_turns_the_group_rule_off(self):
+        """The user wanted to see those files one by one: still so."""
+        from sandroid.config.schema import (
+            files_noise_rules_overrides,
+            merge_files_noise_rules,
+        )
+
+        merged = merge_files_noise_rules([{**self.MISC_HIDE, "enabled": False}])
+        assert self._state(merged, self.MISC_GROUP) is False
+        assert self._state(merged, self.MISC_HIDE) is None
+        other = {"action": "group", "kind": "prefix", "pattern": "/data/app/"}
+        assert self._state(merged, other) is True
+        # Saved again, it is stored in the new form.
+        assert files_noise_rules_overrides(merged) == [
+            {**self.MISC_GROUP, "enabled": False}
+        ]
+
+    def test_the_users_own_rules_stay_theirs(self):
+        from sandroid.config.schema import merge_files_noise_rules
+
+        mine = {"action": "hide", "kind": "prefix", "pattern": "/data/misc/keys/"}
+        own_group = {**self.MISC_GROUP, "enabled": True}
+        merged = merge_files_noise_rules(
+            [{**self.MISC_HIDE, "enabled": False}, own_group, {**mine, "enabled": True}]
+        )
+        # An explicit rule about the new default wins over the migration.
+        assert self._state(merged, self.MISC_GROUP) is True
+        assert merged[-1] == {**mine, "enabled": True}
+
+    def test_the_setting_for_only_files_defaults_on(self):
+        assert TUIConfig().monitor_files_only is True
+        assert TUIConfig(monitor_files_only=False).monitor_files_only is False

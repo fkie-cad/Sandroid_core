@@ -49,7 +49,7 @@ PREFS = f"{ROOT}/shared_prefs/consent.xml"
 DB = f"{ROOT}/databases/app.db"
 CACHE = f"{ROOT}/cache/okhttp/journal"
 AAID = f"{ROOT}/files/aaid.txt"
-MISC = "/data/misc/keystore/x"
+MISC = "/vendor/etc/keystore/x"  # an OS path hidden by default
 T0 = datetime(2026, 11, 17, 10, 40, 0)
 
 
@@ -293,7 +293,7 @@ def test_the_cap_drops_rule_hidden_then_open_only_then_the_oldest_shown() -> Non
     model = FileActivity({"noise": "verbose"}, max_paths=50, auto_group_min=0)
     shown = [f"{ROOT}/d{i}/f.txt" for i in range(40)]  # oldest, no siblings
     opened = [f"{ROOT}/o{i}/f.txt" for i in range(10)]
-    os_paths = [f"/data/misc/m{i}/x" for i in range(10)]  # newest, rule-hidden
+    os_paths = [f"/system/m{i}/x" for i in range(10)]  # newest, rule-hidden
     for i, path in enumerate(shown):
         _ingest_one(model, _fse("FSE_CONTENT_MODIFIED", path), i)
     for i, path in enumerate(opened):
@@ -318,10 +318,10 @@ def test_the_cap_drops_rule_hidden_then_open_only_then_the_oldest_shown() -> Non
 
 def test_the_cap_never_drops_watched_or_highlighted_rows() -> None:
     model = FileActivity({"noise": "verbose"}, max_paths=50, auto_group_min=0)
-    keep = {f"{ROOT}/d0/f.txt", "/data/misc/kept/x", f"{ROOT}/o0/open.txt"}
+    keep = {f"{ROOT}/d0/f.txt", "/system/kept/x", f"{ROOT}/o0/open.txt"}
     model.protected = lambda key: key in keep
     _ingest_one(model, _fse("FSE_CONTENT_MODIFIED", f"{ROOT}/d0/f.txt"), 0)
-    _ingest_one(model, _fse("FSE_CONTENT_MODIFIED", "/data/misc/kept/x"), 0)
+    _ingest_one(model, _fse("FSE_CONTENT_MODIFIED", "/system/kept/x"), 0)
     _ingest_one(model, _fse("FSE_OPEN", f"{ROOT}/o0/open.txt"), 0)
     for i in range(1, 80):
         _ingest_one(model, _fse("FSE_CONTENT_MODIFIED", f"{ROOT}/d{i}/f.txt"), i)
@@ -1981,11 +1981,15 @@ def test_noise_rules_are_validated_and_saved_in_the_config() -> None:
     defaults = TUIConfig().files_noise_rules
     assert {r["pattern"] for r in defaults if r["action"] == "hide"} >= {
         "/proc/",
-        "/data/dalvik-cache/",
-        "/data/app/",
+        "/sys/",
+        "/dev/",
     }
     assert "/data/local/tmp/" not in {r["pattern"] for r in defaults}
     assert [r["pattern"] for r in defaults if r["action"] == "group"] == [
+        "/data/dalvik-cache/",
+        "/data/misc/",
+        "/data/system/",
+        "/data/app/",
         "cache",
         "code_cache",
     ]
@@ -4153,3 +4157,68 @@ async def test_a_group_summary_counts_its_files_changes(monkeypatch) -> None:
         line = next(ln for ln in summary.splitlines() if ln.startswith("changes"))
         assert line.split(None, 1)[1].strip() == "4 (4 events)"
         await pilot.pause()
+
+
+# -- "Only files" off: pipes, sockets and kernel files are no files ------------
+
+
+def _pseudo(path: str):
+    from dataclasses import replace as _replace
+
+    (item,) = _items(_fse("FSE_CONTENT_MODIFIED", path))
+    return _replace(item, path=path, pseudo=True)
+
+
+def test_pseudo_rows_are_never_auto_pulled() -> None:
+    model = FileActivity(auto_group_min=0)
+    model.ingest([_pseudo("/socket:UNIX"), _pseudo("/pipe")], now=T0)
+    assert model.paths["/socket:UNIX"].pseudo
+    assert model.paths["/pipe"].pseudo
+    assert model.writes == []  # nothing for the watchlist's auto-pull
+    model.ingest(_items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=T0)
+    assert not model.paths[PREFS].pseudo
+    assert [w[0] for w in model.writes] == [PREFS]
+
+
+@pytest.mark.asyncio
+async def test_a_pipe_or_socket_row_cannot_be_pulled_watched_or_looked_at(
+    monkeypatch,
+) -> None:
+    app = _Harness()
+    async with app.run_test() as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.ingest([_pseudo("/socket:UNIX")], now=T0)
+        await pilot.pause()
+        assert _keys(panel) == ["/socket:UNIX"]
+        notes: list[str] = []
+        monkeypatch.setattr(app, "notify", lambda msg, **kw: notes.append(msg))
+        panel.table.focus()
+        for key in ("w", "u", "v"):
+            await pilot.press(key)
+            await pilot.pause()
+        assert len(notes) == 3
+        assert all("Not a file on the device's storage" in n for n in notes)
+        assert not panel.watchlist.rows
+
+
+def test_android_data_folders_are_grouped_not_hidden() -> None:
+    """A whole-device view shows that something changed under /data/misc,
+    as one collapsed row per folder; /proc stays hidden.
+    """
+    model = FileActivity(auto_group_min=0)
+    model.ingest(
+        _items(
+            _fse("FSE_CONTENT_MODIFIED", "/data/misc/wifi/a.conf"),
+            _fse("FSE_CONTENT_MODIFIED", "/data/misc/keystore/b"),
+            _fse("FSE_CONTENT_MODIFIED", "/data/system/c.xml"),
+            _fse("FSE_CONTENT_MODIFIED", "/proc/1/stat"),
+        ),
+        now=T0,
+    )
+    rules = model.rules
+    assert rules.group_of("/data/misc/wifi/a.conf") == "/data/misc"
+    assert rules.group_of("/data/misc/keystore/b") == "/data/misc"
+    assert rules.group_of("/data/system/c.xml") == "/data/system"
+    assert rules.hidden_by("/data/misc/wifi/a.conf") is None
+    assert rules.hidden_by("/proc/1/stat") is not None
+    assert not is_noise_path("/data/misc/wifi/a.conf")

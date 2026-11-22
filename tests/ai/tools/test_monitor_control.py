@@ -153,17 +153,65 @@ def test_start_file_monitor_path_mode_multiple_paths(monkeypatch):
     assert config.target_paths == ["/a/", "/b/"]
 
 
-def test_start_file_monitor_all_mode_uses_broad_default(monkeypatch):
+def test_start_file_monitor_all_mode_is_the_whole_device_scope(monkeypatch):
+    """mode='all' is the dialog's Whole device: Path mode over /data and
+    shared storage, never a PID; "Only files" from the setting.
+    """
     fake = _FakeMonitorController()
     monkeypatch.setattr(controller_registry, "get_monitor_controller", lambda: fake)
+    monkeypatch.setattr(monitor_control, "_kprobe_unavailable", lambda: False)
+    monkeypatch.setattr(monitor_control, "_files_only_default", lambda: False)
 
     monitor_control.start_file_monitor(mode="all")
 
     (config,) = fake.start_with_config_calls
     assert config.mode == "path"
-    assert config.target_path == "/data/"
-    assert config.target_paths == []
+    assert config.whole_device is True
+    assert config.target_path == "/data"
+    assert config.target_paths == ["/data", "/sdcard"]
     assert config.target_pid is None
+    assert config.files_only is False
+
+
+def test_start_file_monitor_all_mode_is_refused_without_kprobe(monkeypatch):
+    """Whole device never falls back to fsmon: the tool says so, nothing
+    starts.
+    """
+    fake = _FakeMonitorController()
+    monkeypatch.setattr(controller_registry, "get_monitor_controller", lambda: fake)
+    monkeypatch.setattr(monitor_control, "_kprobe_unavailable", lambda: True)
+
+    with pytest.raises(ToolExecutionError, match="needs the kprobe monitor"):
+        monitor_control.start_file_monitor(mode="all")
+    assert fake.start_with_config_calls == []
+    # Path mode still starts (fsmon can watch a path).
+    monitor_control.start_file_monitor(mode="path", path="/data/")
+    assert len(fake.start_with_config_calls) == 1
+
+
+def test_kprobe_unavailable_reads_the_backend_and_the_verdict(monkeypatch):
+    from types import SimpleNamespace
+
+    import sandroid.config as config_module
+    from sandroid.core.kprobe_tracer import KprobeTracer
+
+    cfg = SimpleNamespace(tui=SimpleNamespace(monitor_backend="fsmon"))
+    monkeypatch.setattr(config_module, "get_config", lambda: cfg)
+    monkeypatch.setattr(
+        KprobeTracer, "cached_availability", classmethod(lambda c: True)
+    )
+    assert monitor_control._kprobe_unavailable() is True
+    cfg.tui.monitor_backend = "kprobe"
+    assert monitor_control._kprobe_unavailable() is False
+    monkeypatch.setattr(
+        KprobeTracer, "cached_availability", classmethod(lambda c: False)
+    )
+    assert monitor_control._kprobe_unavailable() is True
+    # Never probed: the start probes (and refuses on its own if it must).
+    monkeypatch.setattr(
+        KprobeTracer, "cached_availability", classmethod(lambda c: None)
+    )
+    assert monitor_control._kprobe_unavailable() is False
 
 
 # =============================================================================
