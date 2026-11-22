@@ -396,6 +396,7 @@ def _fake_device(monkeypatch, tmp_path, files: dict):
     monkeypatch.setattr(FileExtractionService, "pull_file", pull)
     monkeypatch.setattr(WatchlistView, "_device_facts", staticmethod(lambda p: {}))
     monkeypatch.setattr(WatchlistView, "_device_clock", staticmethod(lambda: None))
+    monkeypatch.setattr(WatchlistView, "_device_is_dir", staticmethod(lambda p: False))
     monkeypatch.setattr(WatchlistView, "missing_folder", lambda self, p: None)
     return pulls
 
@@ -493,11 +494,13 @@ async def test_v_on_a_watched_file_shows_its_newest_version(tmp_path, monkeypatc
 
 async def test_shift_v_looks_at_a_typed_path(tmp_path, monkeypatch):
     from sandroid.tui.app import SandroidTUI
+    from sandroid.tui.modals.db_browser_modal import DbBrowserModal
 
     prefs = tmp_path / "device" / "prefs.xml"
     prefs.parent.mkdir(parents=True)
     prefs.write_text(PREFS_NEW, encoding="utf-8")
-    _fake_device(monkeypatch, tmp_path, {PREFS: lambda: prefs})
+    db = make_places(tmp_path / "device" / "places.sqlite", 2)
+    _fake_device(monkeypatch, tmp_path, {PREFS: lambda: prefs, PLACES: lambda: db})
     app = SandroidTUI()
     async with app.run_test(size=(160, 45)) as pilot:
         ms = await boot(app, pilot)
@@ -510,10 +513,14 @@ async def test_shift_v_looks_at_a_typed_path(tmp_path, monkeypatch):
         await settle(pilot)
         field = panel.query_one("#files-input")
         assert field.mode == "look"
-        field.value = f"/data/data/{PKG}/shared_prefs/*"
-        await pilot.press("enter")
-        await settle(pilot)
-        assert field.has_class("-shown")  # a pattern is refused
+        for refused in (
+            f"/data/data/{PKG}/shared_prefs/*",  # a pattern
+            f"/data/data/{PKG}/../files/x.db",  # a .. part
+        ):
+            field.value = refused
+            await pilot.press("enter")
+            await settle(pilot)
+            assert field.has_class("-shown"), refused
         field.value = PREFS
         await pilot.press("enter")
         await until(pilot, lambda: store.quicklook_file(PREFS) is not None)
@@ -525,6 +532,21 @@ async def test_shift_v_looks_at_a_typed_path(tmp_path, monkeypatch):
         text = _sections_text(ms.inspector_content.tabs[2][1], width=90)
         assert "advertising_id" in text
         assert not panel.watchlist.is_watched(PREFS)
+
+        # A database that is not in the list: z still browses it.
+        await pilot.press("V")
+        await settle(pilot)
+        field.value = PLACES
+        await pilot.press("enter")
+        await until(pilot, lambda: store.quicklook_file(PLACES) is not None)
+        await until(pilot, lambda: not panel.watchlist.is_looking(PLACES))
+        await settle(pilot)
+        assert ms.inspector_content.key == ("files", "live", PLACES)
+        await pilot.press("z")
+        await until(pilot, lambda: isinstance(app.screen, DbBrowserModal))
+        await until(pilot, lambda: app.screen._table is not None)
+        await pilot.press("escape")
+        await until(pilot, lambda: app.screen is ms)
 
 
 async def test_the_database_browser(tmp_path, monkeypatch):
@@ -574,6 +596,10 @@ async def test_the_database_browser(tmp_path, monkeypatch):
         await settle(pilot)
         field = browser.query_one("#dbb-input", Input)
         assert field.has_class("-shown")
+        await pilot.press("question_mark")  # typed, never the Help
+        await settle(pilot)
+        assert app.screen is browser
+        assert field.value.endswith("?")
         field.value = "DuckDuckGo"
         await pilot.press("enter")
         await until(pilot, lambda: browser._searching is None and browser._hits)

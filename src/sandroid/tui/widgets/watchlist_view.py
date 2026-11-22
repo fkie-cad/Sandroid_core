@@ -256,7 +256,9 @@ def timeline_pull(
             "ok": ok,
         }
         ref = None
-        if version is not None:
+        # A quick-look copy is replaced by the next look: no ref (its sha256
+        # would read as a mismatch later); ``data`` keeps the hashes.
+        if version is not None and not look:
             doc = version / "diff.json"
             if not doc.is_file():
                 doc = version / "acquisition.json"
@@ -861,6 +863,12 @@ class WatchlistView(Widget):
         """
         fx = get_file_extraction_service()
         basename = os.path.basename(path.rstrip("/")) or "pulled_file"
+        if self._device_is_dir(path):
+            # adb pull would copy the whole tree (V /sdcard) and replace the
+            # quick-look copies of every file inside it.
+            error = "a folder, not a file"
+            timeline_pull(path, "quicklook", ok=False, error=error)
+            return error
         companions = [f"{path}{s}" for s in SQLITE_COMPANIONS]
         device = self._device_facts([path, *companions])
         clock = self._device_clock()
@@ -954,6 +962,23 @@ class WatchlistView(Widget):
             logger.debug("Watchlist: device stat/sha256sum failed", exc_info=True)
             return {}
         return parse_device_facts(stdout if isinstance(stdout, str) else "")
+
+    @staticmethod
+    def _device_is_dir(path: str) -> bool:
+        """``path`` is a folder on the device (one adb call; ``False`` when
+        it cannot be told).
+        """
+        script = f"[ -d {shlex.quote(path)} ] && echo SDROID_IS_DIR"
+        try:
+            from sandroid.core.adb_utils import quiet_adb_warnings
+
+            with quiet_adb_warnings():
+                stdout, _stderr = WatchlistView._adb().send_adb_command(
+                    device_shell_command(script)
+                )
+        except Exception:
+            return False
+        return "SDROID_IS_DIR" in (stdout if isinstance(stdout, str) else "")
 
     @staticmethod
     def _device_clock() -> dict | None:

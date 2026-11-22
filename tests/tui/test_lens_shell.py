@@ -692,7 +692,8 @@ async def test_layout_degrades_gracefully(width) -> None:
 
 
 def test_filter_keys_are_consistent_across_lenses() -> None:
-    """``N`` = show hidden noise (Network + Files), ``v`` = review (Runs only).
+    """``N`` = show hidden noise (Network + Files); ``v`` = review in Runs and
+    quick look in Files (nowhere else among these lenses).
 
     The Network lens's app-only filter has a key no other lens and no global
     binding uses.
@@ -714,8 +715,12 @@ def test_filter_keys_are_consistent_across_lenses() -> None:
         "runs": keys(DiffsView),
     }
     assert lenses["network"]["N"] == lenses["files"]["N"] == "toggle_noise"
-    assert [lens for lens, bound in lenses.items() if "v" in bound] == ["runs"]
+    assert [lens for lens, bound in lenses.items() if "v" in bound] == [
+        "files",
+        "runs",
+    ]
     assert lenses["runs"]["v"] == "review_run"
+    assert lenses["files"]["v"] == "quick_look"
     app_only = [k for k, a in lenses["network"].items() if a == "toggle_app_only"]
     assert app_only == ["T"]
     others = set(keys(SandroidTUI)) | set(keys(MainScreen))

@@ -210,10 +210,18 @@ def files_root() -> Path:
     return session_results_dir() / "files"
 
 
+def _store_parts(path: str) -> list[str]:
+    """Folder parts of ``path`` under a store root: the owner and the app
+    path, neither able to climb out (an owner ``..`` from a typed
+    ``/data/data/../x`` becomes ``_..``).
+    """
+    owner, relative = owner_and_relative(path)
+    return [*_safe_parts(owner), *_safe_parts(relative)]
+
+
 def row_dir(path: str) -> Path:
     """The folder holding every pulled version of ``path`` (created)."""
-    owner, relative = owner_and_relative(path)
-    directory = files_root().joinpath(owner, *_safe_parts(relative))
+    directory = files_root().joinpath(*_store_parts(path))
     directory.mkdir(parents=True, exist_ok=True)
     return directory
 
@@ -234,8 +242,7 @@ def _version_number(version: Path) -> int | None:
 
 def version_dirs(path: str) -> list[Path]:
     """Every pulled version of ``path``, oldest first (``vNNN_HH-MM-SS/``)."""
-    owner, relative = owner_and_relative(path)
-    root = files_root().joinpath(owner, *_safe_parts(relative))
+    root = files_root().joinpath(*_store_parts(path))
     if not root.is_dir():
         return []
     found = [
@@ -306,8 +313,7 @@ def version_checks(path: str) -> list[dict]:
     """The "checked, no change" records of ``path`` (``checks.jsonl``), oldest
     first; unreadable lines are skipped.
     """
-    owner, relative = owner_and_relative(path)
-    file = files_root().joinpath(owner, *_safe_parts(relative), _CHECKS_FILE)
+    file = files_root().joinpath(*_store_parts(path), _CHECKS_FILE)
     return read_jsonl(file)
 
 
@@ -413,8 +419,7 @@ def quicklook_root() -> Path:
 
 def quicklook_dir(path: str) -> Path:
     """The folder of ``path``'s quick-look copy (not created)."""
-    owner, relative = owner_and_relative(path)
-    return quicklook_root().joinpath(owner, *_safe_parts(relative))
+    return quicklook_root().joinpath(*_store_parts(path))
 
 
 def quicklook_record(path: str) -> dict | None:
@@ -463,6 +468,8 @@ def keep_quicklook(path: str, staging: Path, record: dict) -> Path:
     """Write ``record`` into ``staging`` and make it ``path``'s quick-look
     copy, replacing the previous one. Returns the copy's folder.
     """
+    if version_file(staging, path).is_dir():
+        raise ValueError(f"{path} is a folder, not a file")
     _atomic_write_json(staging / _RECORD_FILE, record)
     directory = quicklook_dir(path)
     if directory.exists():

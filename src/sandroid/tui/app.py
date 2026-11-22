@@ -789,7 +789,8 @@ class SandroidTUI(App):
                 and not focus_takes_text(self.focused)
             )
         if action == "show_help":
-            return not getattr(self.focused, "takes_text", False)
+            # ``?`` is typed into a text field (a search for ``a?id=``).
+            return not focus_takes_text(self.focused)
         if action in _MAIN_SCREEN_ONLY:
             # Label / Tracking keys: only with the main screen on top (a
             # modal or the help owns the keyboard).

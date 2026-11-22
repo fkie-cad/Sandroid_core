@@ -299,6 +299,9 @@ class DbBrowserModal(ForensicModal[str | None]):
         self._input_mode = "search"
         self._syncing_list = False
         self._error = ""
+        self._closed = False
+        #: The running query (a newer one makes an older result stale).
+        self._query_token: object | None = None
 
     # -- layout ----------------------------------------------------------------
 
@@ -331,9 +334,11 @@ class DbBrowserModal(ForensicModal[str | None]):
 
     def on_mount(self) -> None:
         super().on_mount()
-        self.run_worker(self._open, thread=True, name="db_browser_open")
+        app = self.app  # the worker thread has no app context of its own
+        self.run_worker(lambda: self._open(app), thread=True, name="db_browser_open")
 
     def on_unmount(self) -> None:
+        self._closed = True
         if self._searching is not None:
             self._searching.set()
         if self._browser is not None:
@@ -342,18 +347,30 @@ class DbBrowserModal(ForensicModal[str | None]):
 
     # -- opening ---------------------------------------------------------------
 
-    def _open(self) -> None:
-        """Worker: copy and open the database, then show the first table."""
+    def _open(self, app) -> None:
+        """Worker: copy and open the database, then show the first table.
+
+        Closed meanwhile (a big copy): the copy is deleted right here.
+        """
         try:
             browser = fi.SqliteBrowser(self._file)
         except Exception as exc:
             logger.debug("db browser: open failed", exc_info=True)
-            self.app.call_from_thread(self._show_error, f"Could not open it: {exc}")
+            try:
+                app.call_from_thread(self._show_error, f"Could not open it: {exc}")
+            except Exception:
+                pass
             return
-        self.app.call_from_thread(self._opened, browser)
+        if self._closed:
+            browser.close()
+            return
+        try:
+            app.call_from_thread(self._opened, browser)
+        except Exception:
+            browser.close()
 
     def _opened(self, browser: fi.SqliteBrowser) -> None:
-        if not self.is_attached:
+        if self._closed or not self.is_attached:
             browser.close()
             return
         self._browser = browser
@@ -438,6 +455,7 @@ class DbBrowserModal(ForensicModal[str | None]):
             return
         self._view = "table"
         self._query = None
+        self._query_token = None  # a query still running no longer takes over
         self.set_class(False, "-schema")
         self._table = name
         self._offset = max(0, offset)
@@ -669,18 +687,27 @@ class DbBrowserModal(ForensicModal[str | None]):
         self._update_head()
         browser = self._browser
 
+        app = self.app
+
         def work() -> None:
-            hits, capped = browser.search(needle, cancel)
+            try:
+                hits, capped = browser.search(needle, cancel)
+            except Exception:
+                logger.debug("db browser: search failed", exc_info=True)
+                hits, capped = [], False
             if not cancel.is_set():
-                self.app.call_from_thread(self._search_done, cancel, hits, capped)
+                try:
+                    app.call_from_thread(self._search_done, cancel, hits, capped)
+                except Exception:
+                    pass  # closed meanwhile
 
         self.run_worker(work, thread=True, name="db_browser_search", exclusive=False)
 
     def _search_done(
         self, token: threading.Event, hits: list[fi.SearchHit], capped: bool
     ) -> None:
-        if token is not self._searching:
-            return  # an older search, replaced meanwhile
+        if token is not self._searching or self._closed:
+            return  # an older search, replaced meanwhile, or the browser closed
         self._searching = None
         self._hits = hits
         self._hits_capped = capped
@@ -746,19 +773,26 @@ class DbBrowserModal(ForensicModal[str | None]):
             return
         self._last_sql = sql
         browser = self._browser
+        app = self.app
+        token = object()
+        self._query_token = token
         self.query_one("#dbb-head", Static).update(
             Text("Running the query…", style=_c("muted"))
         )
 
         def work() -> None:
             result = browser.query(sql)
-            self.app.call_from_thread(self._query_done, result)
+            try:
+                app.call_from_thread(self._query_done, result, token)
+            except Exception:
+                pass  # closed meanwhile
 
         self.run_worker(work, thread=True, name="db_browser_query", exclusive=False)
 
-    def _query_done(self, result: fi.QueryResult) -> None:
-        if not self.is_attached:
-            return
+    def _query_done(self, result: fi.QueryResult, token: object = None) -> None:
+        if self._closed or not self.is_attached or token is not self._query_token:
+            return  # closed, or a newer query (or a table) replaced it
+        self._query_token = None
         self._view = "query"
         self._query = result
         self.set_class(False, "-schema")

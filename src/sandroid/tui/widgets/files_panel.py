@@ -3438,16 +3438,32 @@ class FilesPanel(Widget):
         self.open_input("look")
 
     def _look_at_versions(self, row: _Row) -> None:
-        """A watched file: the newest version (a first pull if there is
-        none yet).
+        """A watched file: its newest version, nothing pulled (without a
+        version yet the Content tab says ``u`` pulls one).
         """
         if file_inspect.load_versions(row.key):
             file_inspect.state_for(row.key).selected = None
-        else:
-            wl = self._watchlist_or_none()
-            if wl is not None and row.key in wl.rows and not wl.is_pulling(row.key):
-                wl.pull([row.key])
         self._open_content(row)
+
+    def _inspected_row(self) -> _Row | None:
+        """The file row the open Inspector shows, also one that is not in
+        the list (``V`` on a path the monitor never saw); ``None`` when the
+        Inspector shows something else or the row under the cursor.
+        """
+        ms = self._main_screen()
+        if ms is None or not getattr(ms, "inspector_is_open", False):
+            return None
+        key = getattr(ms.inspector_content, "key", None)
+        if not (isinstance(key, tuple) and len(key) == 3 and key[0] == "files"):
+            return None
+        if key[1] != (self._scope or "live"):
+            return None
+        current = self.current_row()
+        if current is not None and current.key == key[2]:
+            return current
+        if any(r.key == key[2] for r in self._rows):
+            return None  # a listed row: the cursor decides, as before
+        return self._row_for(key[2])
 
     def _start_quick_look(self, path: str, row: _Row) -> None:
         key = row.key
@@ -3676,7 +3692,7 @@ class FilesPanel(Widget):
         self.refresh_rows()
 
     def action_zoom(self) -> None:
-        row = self.current_row()
+        row = self._inspected_row() or self.current_row()
         if row is not None and self._zoom_inspected(row):
             return
         diff: Any = None
@@ -3814,6 +3830,9 @@ class FilesPanel(Widget):
         """Enter in the ``V`` field: one file path, then a quick look."""
         if not path or path.endswith("/") or any(c in path for c in "*?"):
             self._input_message("Type one file path (no folder, no * pattern).")
+            return
+        if any(part in (".", "..") for part in path.split("/")):
+            self._input_message("Type the path without . or .. parts.")
             return
         problem = watch_path_problem(path)
         if problem is not None:

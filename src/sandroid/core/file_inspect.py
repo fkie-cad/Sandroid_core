@@ -1997,7 +1997,11 @@ class SqliteBrowser:
             result.error = "Type a SELECT statement."
             return result
         deadline = time.monotonic() + timeout
-        con = self._connect()
+        try:
+            con = self._connect()
+        except sqlite3.Error as exc:
+            result.error = f"The local copy is gone: {exc}"
+            return result
         con.set_authorizer(_query_authorizer)
         con.set_progress_handler(
             lambda: 1 if time.monotonic() > deadline else 0, 10_000

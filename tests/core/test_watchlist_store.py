@@ -438,6 +438,24 @@ class TestQuickLook:
         assert not staging.exists()
         assert watchlist_store.quicklook_file(self.PATH).read_text() == "one"
 
+    def test_dot_dot_never_climbs_out(self):
+        for path in ("/data/data/../files/com.app/databases/a.db", "/data/data/.."):
+            for directory in (
+                watchlist_store.quicklook_dir(path),
+                watchlist_store.row_dir(path),
+            ):
+                assert ".." not in directory.parts
+        root = watchlist_store.files_root()
+        assert watchlist_store.row_dir("/data/data/../x").is_relative_to(root)
+
+    def test_a_pulled_folder_is_not_kept(self):
+        self._keep("one")
+        staging = watchlist_store.quicklook_staging(self.PATH)
+        (staging / "app.db").mkdir()
+        with pytest.raises(ValueError, match="folder"):
+            watchlist_store.keep_quicklook(self.PATH, staging, {})
+        assert watchlist_store.quicklook_file(self.PATH).read_text() == "one"
+
     def test_no_copy_yet(self):
         assert watchlist_store.quicklook_file(self.PATH) is None
         assert watchlist_store.quicklook_record(self.PATH) is None

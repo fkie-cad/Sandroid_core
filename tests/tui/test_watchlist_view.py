@@ -50,6 +50,7 @@ def _no_device_hash(monkeypatch):
     content patches its own fake ``pull_file`` over this one).
     """
     monkeypatch.setattr(WatchlistView, "_device_facts", staticmethod(lambda p: {}))
+    monkeypatch.setattr(WatchlistView, "_device_is_dir", staticmethod(lambda p: False))
     monkeypatch.setattr(FileExtractionService, "pull_file", _fake_pull_file({}))
 
 
@@ -837,6 +838,19 @@ async def test_a_quick_look_is_one_copy_never_a_version(
         assert done[2][1]  # the error
         assert watchlist_store.quicklook_file(PATH_A).read_text() == "second\n"
 
+        # A folder is refused before anything is pulled (V /sdcard would
+        # copy the whole tree and replace the copies of the files inside).
+        tree = "/data/data/com.app"
+        monkeypatch.setattr(
+            WatchlistView, "_device_is_dir", staticmethod(lambda p: p == tree)
+        )
+        content[tree] = "a tree"
+        view.quick_look(tree, lambda p, e: done.append((p, e)))
+        await until(pilot, lambda: len(done) == 4)
+        assert done[3][1] == "a folder, not a file"
+        assert watchlist_store.quicklook_file(tree) is None
+        assert watchlist_store.quicklook_file(PATH_A).read_text() == "second\n"
+
         assert view.rows == {}
         assert watchlist_store.version_dirs(PATH_A) == []
         assert not get_forensic_service().get_spotlight_files()
@@ -847,8 +861,10 @@ async def test_a_quick_look_is_one_copy_never_a_version(
     )
     assert service.flush(3.0)
     lines = [x for x in service.tail().lines if x["src"] == "files"]
-    ok1, ok2, failed = lines
+    ok1, _ok2, failed, _folder = lines
     assert ok1["summary"] == "quick look config_a (one copy, not a version)"
     assert (ok1["kind"], ok1["actor"], ok1["data"]["version"]) == ("pull", "user", None)
-    assert ok1["ref"]["path"] == "quicklook/com.app/config_a/acquisition.json"
+    # No ref: the next look replaces the copy (its sha256 would mismatch).
+    assert ok1.get("ref") is None
+    assert ok1["data"]["set_sha256"]
     assert failed["data"]["ok"] is False
