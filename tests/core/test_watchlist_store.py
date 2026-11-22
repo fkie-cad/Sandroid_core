@@ -392,3 +392,53 @@ class TestEvidenceRecords:
         )
         (mark,) = watchlist_store.read_jsonl(file)
         assert mark["new"] == 1
+
+
+class TestQuickLook:
+    """``v``: one copy per file beside the versions, replaced every time."""
+
+    PATH = "/data/user/0/com.app/databases/app.db"
+
+    def _keep(self, content: str, wal: str | None = None):
+        staging = watchlist_store.quicklook_staging(self.PATH)
+        (staging / "app.db").write_text(content)
+        if wal is not None:
+            (staging / "app.db-wal").write_text(wal)
+        record = {"pulled_at": "2026-11-22T10:42:07+01:00", "trigger": "quicklook"}
+        return watchlist_store.keep_quicklook(self.PATH, staging, record)
+
+    def test_the_copy_lives_beside_the_versions_never_among_them(self, tmp_path):
+        directory = self._keep("one")
+        root = watchlist_store.files_root()
+        assert directory == root.with_name("quicklook") / "com.app/databases/app.db"
+        assert not directory.is_relative_to(root)
+        assert watchlist_store.version_dirs(self.PATH) == []
+        assert not watchlist_store.has_baseline(self.PATH)
+        assert watchlist_store.quicklook_file(self.PATH).read_text() == "one"
+        assert watchlist_store.quicklook_record(self.PATH)["trigger"] == "quicklook"
+        assert watchlist_store.quicklook_time(self.PATH) == watchlist_store.local_naive(
+            datetime.fromisoformat("2026-11-22T10:42:07+01:00")
+        )
+
+    def test_the_next_look_replaces_the_copy_and_its_companions(self):
+        self._keep("one", wal="old wal")
+        self._keep("two")
+        directory = watchlist_store.quicklook_dir(self.PATH)
+        assert sorted(p.name for p in directory.iterdir()) == [
+            "acquisition.json",
+            "app.db",
+        ]
+        assert watchlist_store.quicklook_file(self.PATH).read_text() == "two"
+
+    def test_a_failed_pull_keeps_the_previous_copy(self):
+        self._keep("one")
+        staging = watchlist_store.quicklook_staging(self.PATH)
+        (staging / "app.db").write_text("half")
+        watchlist_store.discard_quicklook_staging(self.PATH)
+        assert not staging.exists()
+        assert watchlist_store.quicklook_file(self.PATH).read_text() == "one"
+
+    def test_no_copy_yet(self):
+        assert watchlist_store.quicklook_file(self.PATH) is None
+        assert watchlist_store.quicklook_record(self.PATH) is None
+        assert watchlist_store.quicklook_time(self.PATH) is None

@@ -42,6 +42,8 @@ import shutil
 import sqlite3
 import struct
 import tempfile
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from logging import getLogger
@@ -1743,20 +1745,305 @@ def preview_file(
     return preview
 
 
+# ---------------------------------------------------------------------------
+# SQLite browser (the zoom view's table browser)
+# ---------------------------------------------------------------------------
+
+#: Rows per page of the database browser.
+BROWSE_PAGE_ROWS = 500
+#: Search stops after this many matching cells.
+SEARCH_MAX_HITS = 5_000
+#: A query result keeps at most this many rows.
+QUERY_MAX_ROWS = 1_000
+#: A query is stopped after this many seconds.
+QUERY_TIMEOUT_S = 5.0
+
+#: Pragmas a query may read (with an argument, like ``table_info(t)``).
+_READ_PRAGMAS = frozenset(
+    {
+        "table_info", "table_xinfo", "table_list", "index_list", "index_info",
+        "index_xinfo", "foreign_key_list", "integrity_check", "quick_check",
+        "function_list", "collation_list",
+    }
+)  # fmt: skip
+#: Pragmas a query may read only without a value (``PRAGMA user_version``).
+_VALUE_PRAGMAS = frozenset(
+    {
+        "user_version", "schema_version", "application_id", "page_size",
+        "page_count", "freelist_count", "encoding", "journal_mode", "auto_vacuum",
+    }
+)  # fmt: skip
+_QUERY_ACTIONS = frozenset(
+    {
+        sqlite3.SQLITE_SELECT,
+        sqlite3.SQLITE_READ,
+        sqlite3.SQLITE_FUNCTION,
+        getattr(sqlite3, "SQLITE_RECURSIVE", 33),
+    }
+)
+
+
+def _query_authorizer(action: int, arg1, arg2, _db, _trigger) -> int:
+    """Only reads: SELECT, reading columns, functions, read pragmas.
+
+    ``ATTACH`` (another file on this computer), writes and schema changes are
+    refused before they run; the copy is read-only and immutable anyway.
+    """
+    if action in _QUERY_ACTIONS:
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA:
+        name = (arg1 or "").lower()
+        if name in _READ_PRAGMAS or (name in _VALUE_PRAGMAS and arg2 is None):
+            return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    """One matching cell: its table, row position (0-based, in the order
+    :meth:`SqliteBrowser.page` reads) and column index.
+    """
+
+    table: str
+    row: int
+    column: int
+
+
+@dataclass
+class TableSchema:
+    """What :meth:`SqliteBrowser.schema` reports about one table or view."""
+
+    name: str
+    kind: str
+    sql: str = ""
+    #: ``(name, type, not null, default, primary key position)``
+    columns: list[tuple[str, str, bool, Any, int]] = field(default_factory=list)
+    #: ``(name, unique, columns, CREATE sql)``
+    indexes: list[tuple[str, bool, list[str], str]] = field(default_factory=list)
+    #: ``(name, CREATE sql)``
+    triggers: list[tuple[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class QueryResult:
+    """A read-only query's result (``error`` set when it did not run)."""
+
+    sql: str
+    columns: list[str] = field(default_factory=list)
+    rows: list[tuple] = field(default_factory=list)
+    truncated: bool = False
+    error: str = ""
+
+
+def cell_search_text(value: Any) -> str:
+    """The text a search looks at in one cell (case-folded).
+
+    NULL matches nothing; a BLOB is searched as UTF-8 text (strings inside
+    protobufs and serialized objects), never as hex.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="ignore").casefold()
+    if isinstance(value, float):
+        return repr(value).casefold()
+    return str(value).casefold()
+
+
+class SqliteBrowser:
+    """Read-only browsing of one pulled database.
+
+    Works on a private copy (the ``-wal``/``-journal`` folded in, see
+    :func:`readable_sqlite_copy`) opened read-only and immutable; the pulled
+    files are only read. Every method may run on a worker thread (one
+    connection, one lock). :meth:`close` deletes the copy.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = str(path)
+        self._tmp = tempfile.mkdtemp(prefix="sandroid_dbbrowse_")
+        self._lock = threading.Lock()
+        try:
+            self._uri = _ro_uri(readable_sqlite_copy(path, self._tmp, "browse.db"))
+            self._con = self._connect()
+            self.tables: list[SqliteTable] = sqlite_tables(self._con)
+        except Exception:
+            shutil.rmtree(self._tmp, ignore_errors=True)
+            raise
+
+    def _connect(self) -> sqlite3.Connection:
+        """A connection of its own (search and queries never hold up paging)."""
+        con = sqlite3.connect(self._uri, uri=True, check_same_thread=False)
+        con.text_factory = lambda b: b.decode("utf-8", errors="replace")
+        return con
+
+    def close(self) -> None:
+        with self._lock:
+            with contextlib.suppress(Exception):
+                self._con.close()
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def table(self, name: str) -> SqliteTable | None:
+        return next((t for t in self.tables if t.name == name), None)
+
+    def default_table(self) -> str | None:
+        """The largest real table (never a bookkeeping one), like the
+        Inspector's Content tab.
+        """
+        ranked = [t for t in self.tables if t.kind == "table"]
+        ranked.sort(key=lambda t: (t.name in METADATA_TABLES, -(t.rows or 0), t.name))
+        if ranked:
+            return ranked[0].name
+        return self.tables[0].name if self.tables else None
+
+    def page(
+        self, table: str, offset: int = 0, limit: int = BROWSE_PAGE_ROWS
+    ) -> tuple[list[str], list[tuple]]:
+        """``(columns, rows)`` of ``table`` from row ``offset``; values raw
+        (a BLOB is its ``bytes``).
+        """
+        with self._lock:
+            cur = self._con.execute(
+                f"SELECT * FROM {_qi(table)} LIMIT ? OFFSET ?",  # nosec B608
+                (max(1, limit), max(0, offset)),
+            )
+            columns = [d[0] for d in cur.description or ()]
+            return columns, [tuple(row) for row in cur.fetchall()]
+
+    def schema(self, table: str) -> TableSchema:
+        """Columns, CREATE statement, indexes and triggers of ``table``."""
+        info = self.table(table)
+        out = TableSchema(name=table, kind=info.kind if info else "table")
+        with self._lock:
+            row = self._con.execute(
+                "SELECT sql FROM sqlite_master WHERE name = ?", (table,)
+            ).fetchone()
+            out.sql = (row[0] if row else "") or ""
+            with contextlib.suppress(sqlite3.Error):
+                for _cid, name, typ, notnull, default, pk in self._con.execute(
+                    f"PRAGMA table_info({_qi(table)})"
+                ):
+                    out.columns.append((name, typ or "", bool(notnull), default, pk))
+            with contextlib.suppress(sqlite3.Error):
+                for _seq, name, unique, *_rest in self._con.execute(
+                    f"PRAGMA index_list({_qi(table)})"
+                ).fetchall():
+                    cols = [
+                        r[2]
+                        for r in self._con.execute(f"PRAGMA index_info({_qi(name)})")
+                    ]
+                    sql_row = self._con.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='index' AND name=?",
+                        (name,),
+                    ).fetchone()
+                    sql = (sql_row[0] if sql_row else "") or ""
+                    out.indexes.append((name, bool(unique), cols, sql))
+            for name, sql in self._con.execute(
+                "SELECT name, sql FROM sqlite_master "
+                "WHERE type='trigger' AND tbl_name=? ORDER BY name",
+                (table,),
+            ):
+                out.triggers.append((name, sql or ""))
+        return out
+
+    def search(
+        self,
+        needle: str,
+        cancel: threading.Event | None = None,
+        max_hits: int = SEARCH_MAX_HITS,
+    ) -> tuple[list[SearchHit], bool]:
+        """Every cell of every table / view containing ``needle`` (case
+        blind), in table-list order; ``(hits, stopped early)``.
+
+        A virtual table whose module is missing is skipped.
+        """
+        folded = needle.casefold()
+        hits: list[SearchHit] = []
+        if not folded:
+            return hits, False
+        con = self._connect()
+        try:
+            for table in self.tables:
+                try:
+                    cur = con.execute(f"SELECT * FROM {_qi(table.name)}")  # nosec B608
+                    for index, row in enumerate(cur):
+                        if cancel is not None and cancel.is_set():
+                            return hits, True
+                        for col, value in enumerate(row):
+                            if folded in cell_search_text(value):
+                                hits.append(SearchHit(table.name, index, col))
+                                if len(hits) >= max_hits:
+                                    return hits, True
+                except sqlite3.Error as exc:
+                    logger.debug(f"browser search skipped {table.name}: {exc}")
+        finally:
+            con.close()
+        return hits, False
+
+    def query(
+        self,
+        sql: str,
+        max_rows: int = QUERY_MAX_ROWS,
+        timeout: float = QUERY_TIMEOUT_S,
+    ) -> QueryResult:
+        """Run one read-only statement (SELECT, read pragmas).
+
+        Writes, ``ATTACH`` and several statements are refused; a query still
+        running after ``timeout`` seconds is stopped. At most ``max_rows``
+        rows are kept (``truncated`` says when there were more).
+        """
+        result = QueryResult(sql=sql.strip())
+        if not result.sql:
+            result.error = "Type a SELECT statement."
+            return result
+        deadline = time.monotonic() + timeout
+        con = self._connect()
+        con.set_authorizer(_query_authorizer)
+        con.set_progress_handler(
+            lambda: 1 if time.monotonic() > deadline else 0, 10_000
+        )
+        try:
+            cur = con.execute(result.sql)
+            result.columns = [d[0] for d in cur.description or ()]
+            rows = cur.fetchmany(max_rows + 1)
+            result.truncated = len(rows) > max_rows
+            result.rows = [tuple(r) for r in rows[:max_rows]]
+        except (sqlite3.Error, sqlite3.Warning) as exc:
+            message = str(exc)
+            if "interrupted" in message:
+                message = f"Stopped after {timeout:g} s (the query ran too long)."
+            elif "not authorized" in message:
+                message = "Only reading queries run here (SELECT, read pragmas)."
+            elif "one statement" in message:
+                message = "One statement at a time."
+            result.error = message
+        finally:
+            con.close()
+        return result
+
+
 __all__ = [
+    "BROWSE_PAGE_ROWS",
     "DIFF_SCHEMA",
     "DIFF_SCHEMA_VERSION",
     "ENGINE_VERSION",
+    "QUERY_MAX_ROWS",
+    "SEARCH_MAX_HITS",
     "BinaryChange",
     "Blob",
     "KeyChange",
     "Preview",
+    "QueryResult",
     "RowChange",
+    "SearchHit",
+    "SqliteBrowser",
     "SqliteTable",
     "StructuredDiff",
     "TableDiff",
+    "TableSchema",
     "TextHunk",
     "TextLine",
+    "cell_search_text",
     "detect_kind",
     "diff_document",
     "diff_from_dict",

@@ -346,6 +346,15 @@ Sandroid's own pulls (adb's ``sync svc``) never count as activity.
   paths and patterns) are kept per app in
   ``~/.config/sandroid/watchlists/<package>.json`` (or
   ``$XDG_CONFIG_HOME/sandroid/...``) and come back after a restart.
+- ``v`` takes a **quick look** without watching: one fresh copy of the
+  file (with its ``-wal`` / ``-journal``) and the Inspector opens on its
+  Content tab. The copy is kept in the session results folder under
+  ``quicklook/<package>/<app path>/`` with its ``acquisition.json``
+  (``trigger: quicklook``), beside the versions and never one of them; the
+  next ``v`` replaces it, so there is no history. On a watched file ``v``
+  opens the newest version and pulls nothing. Shift+``V`` asks for a
+  device path (one file, no ``*``) and looks at it the same way, also when
+  the file is not in the list. Each look is a ``files/pull`` timeline line.
 - ``u`` pulls the row and diffs it against the previous pull, Shift+``U``
   pulls every watched file. With ``tui.auto_pull_on_change`` (default on)
   a write the monitor reports for a ★ file pulls it ~1.5 s after the last
@@ -457,8 +466,21 @@ Sandroid's own pulls (adb's ``sync svc``) never count as activity.
   a type guess. Only local copies are read, never the device; a database is
   read through a temporary copy with its ``-wal`` folded in.
 
-  ``z`` shows the selected diff or table full-screen (nothing cut; wide
-  tables scroll sideways). ``/`` filters,
+  ``z`` shows the selected diff or content full-screen (nothing cut; wide
+  tables scroll sideways); there ``/`` finds text and ``n`` / ``N`` step
+  through the lines with a match. On the Content tab of a database ``z``
+  opens the **database browser** instead: the tables on the left (row
+  counts, views), the rows on the right in pages of 500 (``{`` / ``}``
+  table, ``[`` / ``]`` page), ``s`` the schema (columns, CREATE statement,
+  indexes, triggers), ``/`` finds text in every cell of every table (a
+  BLOB is searched as text; the table list counts the matches) and ``n`` /
+  ``N`` jump between them, ``:`` runs one read-only query (SELECT or a
+  read pragma; writes and ``ATTACH`` are refused, the first 1000 rows are
+  kept, a query is stopped after 5 s) and ``Enter`` shows one cell whole
+  (long text, a JSON tree, a BLOB as hex with its sha256). It reads a
+  private copy with the ``-wal`` folded in, never the device. ``Esc``
+  closes the field, the schema or the query first; the Content tab then
+  shows the table the browser ended on. ``/`` filters,
   ``.`` shows full paths, Shift+``O`` sorts by recency / name / count,
   ``Home``/``End`` jump to the first/last row.
 - **AI highlights**: as in the Network lens (see :ref:`ai-highlights`),

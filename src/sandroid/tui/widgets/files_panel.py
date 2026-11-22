@@ -154,6 +154,7 @@ from textual.containers import Horizontal
 from textual.widget import Widget
 from textual.widgets import Button, DataTable, Input, Static
 
+from sandroid.core import watchlist_store
 from sandroid.core.adb_utils import canonical_device_path, watch_path_problem
 from sandroid.core.file_diff import is_legacy_markup_line
 from sandroid.tui.row_annotations import (
@@ -776,6 +777,8 @@ class FilesPanel(Widget):
         Binding("w", "toggle_watch", "Watch"),
         Binding("u", "pull", "Pull"),
         Binding("U", "pull_all", "Pull all watched", show=False),
+        Binding("v", "quick_look", "Quick look"),
+        Binding("V", "quick_look_path", "Quick look at a path…", show=False),
         Binding("slash", "filter", "Filter", show=False),
         Binding("n", "add_path", "Watch a path…", show=False),
         Binding(
@@ -803,7 +806,7 @@ class FilesPanel(Widget):
         Binding("M", "mute_row", "Hide rows like this one…", show=False),
         Binding("W", "toggle_watched_only", "Watched files only / all", show=False),
         Binding("full_stop", "toggle_full_paths", "Full paths", show=False),
-        Binding("z", "zoom", "Zoom diff", show=False),
+        Binding("z", "zoom", "Zoom (a database: browse it)", show=False),
         Binding("O", "cycle_sort", "Sort: recent / name / count", show=False),
         Binding("ctrl+l", "clear", "Clear activity", show=False),
     ]
@@ -2555,8 +2558,9 @@ class FilesPanel(Widget):
         act = self.activity.paths.get(path)
         watched = wl.watched_by(path) if wl is not None else None
         if act is None and watched is None:
-            # An unstarred file the identity profile's auto-watch pulled.
-            if self._has_versions(path):
+            # An unstarred file the identity profile's auto-watch pulled, or
+            # one with a quick-look copy (V on a path the list never showed).
+            if self._has_versions(path) or watchlist_store.quicklook_file(path):
                 return _Row(key=path)
             return None
         return _Row(key=path, watched=watched, activity=act)
@@ -2657,7 +2661,7 @@ class FilesPanel(Widget):
                 ("Content", self._content_tab(row)),
                 ("Events", [("", self._events_text(row))]),
             ],
-            footer="w watch  u pull  z zoom",
+            footer="w watch  u pull  v look  z zoom",
             key=key,
             keys=keys,
             click=click,
@@ -2722,15 +2726,27 @@ class FilesPanel(Widget):
 
     def _content_tab(self, row: _Row) -> list:
         reason = self._unpulled_text(row)
-        if reason is not None:
+        if reason is not None and row.pattern:
             return [("", reason)]
+        if reason is not None:
+            # Not watched: its quick-look copy (v), or how to take one.
+            wl = self._watchlist_or_none()
+            return file_inspect.quicklook_sections(
+                row.key,
+                self._inspect_notify,
+                pulling=wl is not None and wl.is_looking(row.key),
+            )
         return file_inspect.content_sections(row.key, self._inspect_notify)
 
     def _content_target(self, row: _Row) -> tuple[str, Path | None, str]:
         """``(state key, local file, label)`` the Content tab shows."""
         if row.review_kind is None:
             if self._unpulled_text(row) is not None:
-                return row.key, None, ""  # not watched: no versions to read
+                if row.pattern:
+                    return row.key, None, ""
+                # Not watched: the quick-look copy, if one was taken.
+                file = watchlist_store.quicklook_file(row.key)
+                return row.key, file, file_inspect.quicklook_label(row.key)
             file = file_inspect.content_file(row.key)
             return row.key, file, file_inspect.content_label(row.key)
         before, after = file_inspect.run_copies(self._scope, row.key)
@@ -2798,6 +2814,17 @@ class FilesPanel(Widget):
                 tab = None
         if tab == "Content":
             state_key, file, label = self._content_target(row)
+            browser = file_inspect.zoom_database(state_key, file, label)
+            if browser is not None:
+
+                def follow(table: str | None) -> None:
+                    # The Content tab shows the table the browser ended on.
+                    if table:
+                        file_inspect.state_for(state_key).table = table
+                        self._reinspect(row)
+
+                self.app.push_screen(browser, follow)
+                return True
             zoom = file_inspect.zoom_content(state_key, file, label)
             if zoom is None:
                 return False
@@ -3262,7 +3289,7 @@ class FilesPanel(Widget):
     # -- actions ----------------------------------------------------------------------
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
-        if action in ("pull", "pull_all") and self.review:
+        if action in ("pull", "pull_all", "quick_look_path") and self.review:
             return False
         if (
             action
@@ -3353,6 +3380,129 @@ class FilesPanel(Widget):
 
     def action_pull_all(self) -> None:
         self.watchlist.pull_all()
+
+    # -- quick look (v / V) -------------------------------------------------------
+
+    def action_quick_look(self) -> None:
+        """``v``: look inside the file without watching it.
+
+        A watched file (or one with kept versions) opens on its newest
+        version -- nothing is pulled. Any other file gets one fresh copy
+        (it replaces the previous quick-look copy; never a version) and the
+        Inspector opens on its Content tab.
+        """
+        row = self.current_row()
+        if row is None:
+            self.app.notify("No file selected.", severity="warning")
+            return
+        if self._group_row_hint(row):
+            return
+        if row.pattern:
+            self.app.notify(
+                "A pattern — v looks at one file. Pick one of its files.",
+                severity="warning",
+                timeout=3,
+            )
+            return
+        if row.review_kind is not None:
+            self._open_content(row)  # REVIEW: the run's own copies
+            return
+        act = row.activity
+        if act is not None and (act.deleted or act.moved_to or act.is_dir):
+            what = (
+                "a directory"
+                if act.is_dir
+                else "renamed away"
+                if act.moved_to
+                else "deleted on the device"
+            )
+            self.app.notify(
+                toast_paths(self.app, f"Nothing to look at: {what}."),
+                severity="warning",
+            )
+            return
+        if self._unpulled_text(row) is None:
+            self._look_at_versions(row)
+            return
+        path = self._absolute(row.key)
+        if path is None:
+            self.app.notify(
+                "Unknown app root — use V to look at the full path.",
+                severity="warning",
+            )
+            return
+        self._start_quick_look(path, row)
+
+    def action_quick_look_path(self) -> None:
+        """``V``: type a device path to look at (no row needed)."""
+        self.open_input("look")
+
+    def _look_at_versions(self, row: _Row) -> None:
+        """A watched file: the newest version (a first pull if there is
+        none yet).
+        """
+        if file_inspect.load_versions(row.key):
+            file_inspect.state_for(row.key).selected = None
+        else:
+            wl = self._watchlist_or_none()
+            if wl is not None and row.key in wl.rows and not wl.is_pulling(row.key):
+                wl.pull([row.key])
+        self._open_content(row)
+
+    def _start_quick_look(self, path: str, row: _Row) -> None:
+        key = row.key
+
+        def done(_path: str, error: str | None) -> None:
+            if error:
+                self.app.notify(
+                    toast_paths(self.app, f"Quick look failed: {error}"),
+                    severity="warning",
+                    timeout=6,
+                )
+            ms = self._main_screen()
+            shown = (
+                ms is not None
+                and getattr(ms, "inspector_is_open", False)
+                and getattr(ms.inspector_content, "key", None)
+                == self._inspector_key(key)
+            )
+            if shown:
+                current = self._row_for(key) or row
+                ms.update_inspector(self._inspector_for(current))
+            elif not error:
+                name = app_relative(key).rpartition("/")[2] or key
+                self.app.notify(f"Quick look ready: {name} (v shows it).", timeout=4)
+
+        if not self.watchlist.quick_look(path, done):
+            self.app.notify("Still pulling the last quick look of this file…")
+        self._open_content(row)
+
+    def _open_content(self, row: _Row) -> None:
+        """Open the Inspector on ``row``'s Content tab."""
+        ms = self._main_screen()
+        if ms is None:
+            return
+        ms.open_inspector(self._inspector_for(row))
+        try:
+            from .lens_shell import Inspector
+
+            inspector = ms.query_one("#inspector", Inspector)
+            names = [name for name, _sections in inspector.content.tabs]
+            if "Content" in names:
+                inspector.select_tab(names.index("Content"))
+        except Exception:
+            pass
+
+    def _look_at_path(self, path: str) -> None:
+        """``V`` submitted: ``path`` (absolute, one file) like ``v`` on its row."""
+        key = self._known_alias(canonical_device_path(path))
+        row = next((r for r in self._rows if r.key == key and r.group is None), None)
+        if row is None:
+            row = self._row_for(key) or _Row(key=key)
+        if self._unpulled_text(row) is None:
+            self._look_at_versions(row)
+            return
+        self._start_quick_look(path, row)
 
     def action_toggle_since_mark(self) -> None:
         """``A``: everything ↔ since the last mark."""
@@ -3557,12 +3707,17 @@ class FilesPanel(Widget):
         if mode == "filter":
             field.placeholder = "filter paths   Enter keep · Esc clear"
             field.value = self._filter
+        elif mode == "look":
+            field.placeholder = (
+                "/data/data/<pkg>/databases/app.db   Enter look · Esc cancel"
+            )
+            field.value = self._own_root() or ""
         else:
             field.placeholder = (
                 "/data/data/<pkg>/databases/*   Enter watch · Esc cancel"
             )
             field.value = self._own_root() or ""
-        self._add_prefill = field.value if mode == "add" else ""
+        self._add_prefill = field.value if mode in ("add", "look") else ""
         self._input_message("")
         field.set_class(True, "-shown")
         field.focus()
@@ -3629,6 +3784,9 @@ class FilesPanel(Widget):
             # Relative to the monitored app, else the selected one (the app
             # may be stopped).
             path = self._absolute(path) or path
+        if event.input.mode == "look":
+            self._submit_look(path)
+            return
         if path.endswith("/") and "*" not in path and path.startswith("/"):
             path += "*"  # a folder: everything in it
         if not path or (path.endswith("/") and "*" not in path):
@@ -3651,6 +3809,22 @@ class FilesPanel(Widget):
             return
         if wl.add_path(path):
             self.close_input()
+
+    def _submit_look(self, path: str) -> None:
+        """Enter in the ``V`` field: one file path, then a quick look."""
+        if not path or path.endswith("/") or any(c in path for c in "*?"):
+            self._input_message("Type one file path (no folder, no * pattern).")
+            return
+        problem = watch_path_problem(path)
+        if problem is not None:
+            self._input_message(problem)
+            return
+        missing = self.watchlist.missing_folder(path)
+        if missing is not None:
+            self._input_message(f"Not found on the device: {missing}")
+            return
+        self.close_input()
+        self._look_at_path(path)
 
     # -- watchlist changes ------------------------------------------------------------
 

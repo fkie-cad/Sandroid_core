@@ -334,6 +334,22 @@ _HAND_SECTIONS: dict[str, list[tuple[str, str, tuple[str, ...]]]] = {
         ),
         ("Esc", "Close (asks once when nothing is selected)", ("escape",)),
     ],
+    # z on a database's Content tab (modals/db_browser_modal.py).
+    "Database browser (z on a database)": [
+        ("{ / }", "Previous / next table", ()),
+        ("[ / ]", "Previous / next page of rows", ()),
+        ("/", "Find text in every table", ()),
+        ("n / N", "Next / previous match", ()),
+        ("s", "Schema: columns, CREATE statement, indexes, triggers", ()),
+        (":", "Read-only query (SELECT) on the local copy", ()),
+        ("Enter", "The whole cell (long text, JSON, BLOB as hex)", ()),
+        ("Esc", "Close the field, schema or query, then the browser", ()),
+    ],
+    # z elsewhere: the full-screen view (widgets/file_inspect.py).
+    "Zoom view (z)": [
+        ("/", "Find text", ()),
+        ("n / N", "Next / previous line with a match", ()),
+    ],
     # The live phone column (widgets/device_screen.py): its keys go to the
     # phone while it has the focus; Esc is not sent, it returns to the lens.
     "Device screen (Ctrl+G)": [

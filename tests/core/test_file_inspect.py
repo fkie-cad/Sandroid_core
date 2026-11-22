@@ -539,3 +539,182 @@ def test_summary_says_one_key_not_one_keys() -> None:
         keys=[fi.KeyChange("a", "changed"), fi.KeyChange("b", "added")],
     )
     assert two.summary() == "+1 ~1 keys"
+
+
+# ---------------------------------------------------------------------------
+# the database browser (z on an SQLite Content tab)
+# ---------------------------------------------------------------------------
+
+
+def _big_db(path: Path, rows: int = 1_200) -> Path:
+    import sqlite3
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.execute(
+        "CREATE TABLE contacts (id INTEGER PRIMARY KEY, name TEXT NOT NULL, "
+        "photo BLOB, created_at INTEGER)"
+    )
+    con.executemany(
+        "INSERT INTO contacts (name, photo, created_at) VALUES (?, ?, ?)",
+        [
+            (f"user{i}", b"\x08\x01\x12\x05Alice" + bytes([i % 256]), T_MS + i)
+            for i in range(rows)
+        ],
+    )
+    con.execute("CREATE INDEX contacts_name ON contacts(name)")
+    con.execute(
+        "CREATE TRIGGER contacts_touch AFTER UPDATE ON contacts BEGIN SELECT 1; END"
+    )
+    con.execute("CREATE VIEW recent AS SELECT name FROM contacts WHERE id <= 3")
+    con.execute("CREATE TABLE android_metadata (locale TEXT)")
+    con.execute("INSERT INTO android_metadata VALUES ('de_DE')")
+    con.commit()
+    con.close()
+    return path
+
+
+class TestSqliteBrowser:
+    def test_tables_pages_and_the_default_table(self, tmp_path):
+        db = _big_db(tmp_path / "contacts.db")
+        browser = fi.SqliteBrowser(db)
+        try:
+            names = {t.name: (t.rows, t.kind) for t in browser.tables}
+            assert names["contacts"] == (1_200, "table")
+            assert names["recent"] == (3, "view")
+            # The largest real table, never a bookkeeping one.
+            assert browser.default_table() == "contacts"
+            cols, rows = browser.page("contacts", 0)
+            assert cols == ["id", "name", "photo", "created_at"]
+            assert len(rows) == fi.BROWSE_PAGE_ROWS
+            _cols, rows = browser.page("contacts", 1_000)
+            assert len(rows) == 200
+            assert rows[0][:2] == (1_001, "user1000")
+            assert isinstance(rows[0][2], bytes)  # raw BLOB, whole
+        finally:
+            browser.close()
+
+    def test_close_deletes_the_private_copy_and_leaves_the_file(self, tmp_path):
+        db = _big_db(tmp_path / "contacts.db")
+        before = _sha(db)
+        browser = fi.SqliteBrowser(db)
+        copy_dir = Path(browser._tmp)
+        assert copy_dir.is_dir()
+        browser.close()
+        assert not copy_dir.exists()
+        assert _sha(db) == before
+
+    def test_pending_wal_writes_are_shown(self, tmp_path):
+        db = make_places(tmp_path / "places.sqlite", 3, wal=True)
+        browser = fi.SqliteBrowser(db)
+        try:
+            assert browser.table("moz_places").rows == 8
+        finally:
+            browser.close()
+
+    def test_schema_lists_columns_indexes_and_triggers(self, tmp_path):
+        browser = fi.SqliteBrowser(_big_db(tmp_path / "contacts.db"))
+        try:
+            schema = browser.schema("contacts")
+            assert schema.kind == "table"
+            assert schema.sql.startswith("CREATE TABLE contacts")
+            assert schema.columns[0] == ("id", "INTEGER", False, None, 1)
+            assert schema.columns[1][:3] == ("name", "TEXT", True)
+            assert schema.indexes == [
+                (
+                    "contacts_name",
+                    False,
+                    ["name"],
+                    "CREATE INDEX contacts_name ON contacts(name)",
+                )
+            ]
+            assert [name for name, _sql in schema.triggers] == ["contacts_touch"]
+            assert browser.schema("recent").kind == "view"
+        finally:
+            browser.close()
+
+    def test_search_finds_cells_in_every_table_case_blind(self, tmp_path):
+        browser = fi.SqliteBrowser(_big_db(tmp_path / "contacts.db"))
+        try:
+            hits, capped = browser.search("USER11")
+            assert not capped
+            # user11, user110..119 and user1100..1199 -- in contacts and
+            # in the view (user1 is not one of them).
+            in_contacts = [h for h in hits if h.table == "contacts"]
+            assert len(in_contacts) == 111
+            assert in_contacts[0] == fi.SearchHit("contacts", 11, 1)
+            # Strings inside a BLOB are found too (as text, never as hex).
+            hits, _capped = browser.search("alice")
+            assert {h.column for h in hits} == {2}
+            assert browser.search("de_de")[0] == [
+                fi.SearchHit("android_metadata", 0, 0)
+            ]
+            assert browser.search("")[0] == []
+            hits, capped = browser.search("user", max_hits=10)
+            assert (len(hits), capped) == (10, True)
+        finally:
+            browser.close()
+
+    def test_a_cancelled_search_stops(self, tmp_path):
+        import threading
+
+        browser = fi.SqliteBrowser(_big_db(tmp_path / "contacts.db"))
+        try:
+            cancel = threading.Event()
+            cancel.set()
+            assert browser.search("user", cancel) == ([], True)
+        finally:
+            browser.close()
+
+    def test_queries_only_read(self, tmp_path):
+        db = _big_db(tmp_path / "contacts.db")
+        before = _sha(db)
+        browser = fi.SqliteBrowser(db)
+        try:
+            ok = browser.query(
+                "SELECT count(*) FROM contacts WHERE name LIKE 'user11%'"
+            )
+            assert (ok.error, ok.columns, ok.rows) == ("", ["count(*)"], [(111,)])
+            assert browser.query("PRAGMA table_info(contacts)").rows[0][1] == "id"
+            assert browser.query("PRAGMA user_version").rows == [(0,)]
+            refused = "Only reading queries run here (SELECT, read pragmas)."
+            for sql in (
+                "DELETE FROM contacts",
+                "UPDATE contacts SET name = 'x'",
+                "DROP TABLE contacts",
+                "CREATE TABLE x (a)",
+                f"ATTACH DATABASE '{db}' AS other",
+                "PRAGMA user_version = 7",
+            ):
+                assert browser.query(sql).error == refused, sql
+            assert (
+                browser.query("SELECT 1; SELECT 2").error == "One statement at a time."
+            )
+            assert browser.query("  ").error == "Type a SELECT statement."
+            assert "no such table" in browser.query("SELECT * FROM nope").error
+        finally:
+            browser.close()
+        assert _sha(db) == before
+
+    def test_a_query_keeps_the_first_rows_and_stops_when_too_slow(self, tmp_path):
+        browser = fi.SqliteBrowser(_big_db(tmp_path / "contacts.db"))
+        try:
+            result = browser.query("SELECT * FROM contacts")
+            assert len(result.rows) == fi.QUERY_MAX_ROWS
+            assert result.truncated
+            endless = (
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) "
+                "SELECT count(*) FROM c"
+            )
+            slow = browser.query(endless, timeout=0.2)
+            assert slow.error == "Stopped after 0.2 s (the query ran too long)."
+            # The browser still works after a stopped query.
+            assert browser.page("contacts", 0, 1)[1][0][0] == 1
+        finally:
+            browser.close()
+
+    def test_cell_search_text(self):
+        assert fi.cell_search_text(None) == ""
+        assert fi.cell_search_text("ÄBC") == "äbc"
+        assert fi.cell_search_text(b"\xffhello") == "hello"
+        assert fi.cell_search_text(1.5) == "1.5"

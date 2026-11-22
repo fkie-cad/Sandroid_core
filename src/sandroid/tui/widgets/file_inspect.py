@@ -56,7 +56,7 @@ from rich.text import Text
 from rich.tree import Tree
 from textual.binding import Binding
 from textual.containers import ScrollableContainer, Vertical
-from textual.widgets import Label, Static
+from textual.widgets import Input, Label, Static
 
 from sandroid.core import device_clock
 from sandroid.core import file_inspect as fi
@@ -104,7 +104,7 @@ INSPECTOR_LINES = 60
 INLINE_BYTES = 4 * 1024 * 1024
 
 HINT_VERSIONS = "{ } older/newer · * base · z zoom · click picks"
-HINT_TABLES = "{ } previous/next table · z zoom · click picks"
+HINT_TABLES = "{ } previous/next table · z browse the database · click picks"
 
 Section = tuple[str, Any]
 
@@ -980,10 +980,24 @@ def structured_for(
     )
 
 
+def _file_stamp(path: Path) -> tuple:
+    """Mtime and size of ``path`` and its ``-wal``/``-journal``: a quick-look
+    copy is replaced in place, so the cache must see a new copy as new.
+    """
+    out = []
+    for suffix in ("", "-wal", "-journal"):
+        try:
+            st = Path(str(path) + suffix).stat()
+        except OSError:
+            continue
+        out.append((suffix, st.st_mtime_ns, st.st_size))
+    return tuple(out)
+
+
 def preview_for(
     path: Path, table: str | None, notify=None
 ) -> tuple[fi.Preview | None, bool]:
-    key = ("preview", str(path), table)
+    key = ("preview", str(path), table, _file_stamp(path))
     return _computed(
         _PREVIEWS, key, lambda: fi.preview_file(path, table), _size_of(path), notify
     )
@@ -1960,17 +1974,80 @@ def zoom_content(
     return title, PreviewRenderable(preview, full=True), False
 
 
+def zoom_database(key: str, file: Path | None, label: str = "") -> Any:
+    """``z`` on the Content tab of an SQLite file: the database browser
+    (a ``DbBrowserModal``; ``None`` for any other file). ``key`` is the Content tab's state key;
+    the browser starts on the table the tab shows.
+    """
+    if file is None or not file.exists() or fi.detect_kind(file) != "sqlite":
+        return None
+    from sandroid.tui.modals.db_browser_modal import DbBrowserModal
+
+    title = f"{file.name} · {label}" if label else file.name
+    return DbBrowserModal(file, title, state_for(key).table)
+
+
+# ---------------------------------------------------------------------------
+# quick look (``v``): one copy of a file nobody watches
+# ---------------------------------------------------------------------------
+
+
+def quicklook_label(path: str) -> str:
+    """``quick look 10:42:07`` -- the copy the Content tab shows."""
+    from sandroid.core import watchlist_store
+
+    when = watchlist_store.quicklook_time(path)
+    return f"quick look {_when(when)}" if when is not None else "quick look"
+
+
+def quicklook_sections(path: str, notify=None, pulling: bool = False) -> list[Section]:
+    """The Content tab of a file nobody watches: its quick-look copy."""
+    from sandroid.core import watchlist_store
+
+    file = watchlist_store.quicklook_file(path)
+    status: list[Section] = []
+    if pulling:
+        status.append(
+            ("", Text("Pulling a fresh copy from the device…", style=_c("warn")))
+        )
+    if file is None:
+        if pulling:
+            return status
+        msg = Text.assemble(
+            ("v", "bold"), (" takes a quick look: one fresh copy, not watched, no versions. ", _c("dim")),
+            ("w", "bold"), (" watches the file and keeps every change.", _c("dim")),
+        )  # fmt: skip
+        return [("", msg)]
+    note = Text.assemble(
+        ("Quick look: one copy, replaced by the next ", _c("dim")), ("v", "bold"),
+        (". ", _c("dim")), ("w", "bold"), (" watches the file to keep versions.", _c("dim")),
+    )  # fmt: skip
+    label = quicklook_label(path)
+    return [
+        *status,
+        *content_sections_for_file(file, state_for(path), label, notify),
+        ("", note),
+    ]
+
+
 class InspectZoomModal(ForensicModal[None]):
     """Full-screen view of one Inspector renderable (diff or content).
 
     ``wide`` content (a table's rows) keeps its natural width and scrolls
     sideways; a diff is laid out for the modal's width with nothing cut.
+    ``/`` finds text in it (every match marked), ``n`` / ``N`` scroll to
+    the next / previous line with a match.
     """
 
     BINDINGS = [
         Binding("j", "scroll_by(1)", "Down", show=False),
         Binding("k", "scroll_by(-1)", "Up", show=False),
+        Binding("slash", "search", "Search", show=False),
+        Binding("n", "step_match(1)", "Next match", show=False),
+        Binding("N", "step_match(-1)", "Previous match", show=False),
     ]
+
+    ENTER_SUBMITS_FROM_INPUT = False  # Enter in the search field submits it
 
     AUTO_FOCUS = "#izoom-scroll"
 
@@ -1994,6 +2071,13 @@ class InspectZoomModal(ForensicModal[None]):
     InspectZoomModal #izoom-body.-wide {
         width: auto;
     }
+    InspectZoomModal #izoom-input {
+        display: none;
+        margin: 0;
+    }
+    InspectZoomModal #izoom-input.-shown {
+        display: block;
+    }
     """
 
     def __init__(
@@ -2003,18 +2087,29 @@ class InspectZoomModal(ForensicModal[None]):
         self._title = title
         self._renderable = renderable
         self._wide = wide
+        self._needle = ""
+        #: Rendered line numbers with a match, and the one shown last.
+        self._match_lines: list[int] = []
+        self._match_at = -1
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="modal-container"):
-            yield Label(self._title, classes="modal-title")
+            yield Label(self._title, classes="modal-title", id="izoom-title")
             with ScrollableContainer(id="izoom-scroll"):
                 yield Static(
                     self._renderable,
                     id="izoom-body",
                     classes="-wide" if self._wide else "",
                 )
+            yield Input(id="izoom-input", placeholder="find text")
             yield KeyHintFooter(
-                hints={"default": "[dim]↑↓/j k scroll  ←→ sideways  Esc close[/dim]"}
+                hints={
+                    "default": (
+                        "[dim]↑↓/j k scroll  ←→ sideways  / find  n N match  "
+                        "Esc close[/dim]"
+                    ),
+                    "input": "[dim]Enter find  Esc cancel[/dim]",
+                }
             )
 
     def action_scroll_by(self, delta: int) -> None:
@@ -2024,6 +2119,96 @@ class InspectZoomModal(ForensicModal[None]):
             )
         except Exception:
             pass
+
+    # -- search ------------------------------------------------------------------
+
+    def action_search(self) -> None:
+        field = self.query_one("#izoom-input", Input)
+        field.value = self._needle
+        field.set_class(True, "-shown")
+        field.focus()
+        field.cursor_position = len(field.value)
+
+    def _close_search_field(self) -> None:
+        self.query_one("#izoom-input", Input).set_class(False, "-shown")
+        self.query_one("#izoom-scroll", ScrollableContainer).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id != "izoom-input":
+            return
+        event.stop()
+        self._close_search_field()
+        self._needle = event.value.strip()
+        body = self.query_one("#izoom-body", Static)
+        body.update(
+            MatchHighlight(self._renderable, [self._needle])
+            if self._needle
+            else self._renderable
+        )
+        self._match_lines = []
+        self._match_at = -1
+        self.call_after_refresh(self._find_matches)
+
+    def _find_matches(self) -> None:
+        """The rendered lines holding the search text, then the first one."""
+        if not self._needle:
+            self._show_title()
+            return
+        body = self.query_one("#izoom-body", Static)
+        width = body.content_region.width or self.size.width
+        console = self.app.console
+        options = console.options.update_width(max(20, width))
+        needle = self._needle.lower()
+        lines = console.render_lines(self._renderable, options, pad=False)
+        self._match_lines = [
+            i
+            for i, line in enumerate(lines)
+            if needle in "".join(s.text for s in line if not s.control).lower()
+        ]
+        if self._match_lines:
+            self._goto_match(0)
+        else:
+            self._show_title()
+            self.app.notify(f"No match for “{self._needle}”.", timeout=3)
+
+    def action_step_match(self, delta: int) -> None:
+        if not self._match_lines:
+            if not self._needle:
+                self.app.notify("/ finds text in this view.", timeout=3)
+            return
+        self._goto_match((self._match_at + delta) % len(self._match_lines))
+
+    def _goto_match(self, index: int) -> None:
+        self._match_at = index
+        y = self._match_lines[index]
+        scroll = self.query_one("#izoom-scroll", ScrollableContainer)
+        scroll.scroll_to(y=max(0, y - 3), animate=False)
+        self._show_title()
+
+    def _show_title(self) -> None:
+        title = Text(self._title)
+        if self._needle:
+            n = len(self._match_lines)
+            found = (
+                f"line {self._match_at + 1} of {n} with “{self._needle}”"
+                if n
+                else f"“{self._needle}” not found"
+            )
+            title.append(f"  ·  {found}", style=_c("warn") if n else _c("dim"))
+        self.query_one("#izoom-title", Label).update(title)
+
+    def action_cancel(self) -> None:
+        """Esc: close the search field first, then the view (sync: the
+        app's Esc calls it directly).
+        """
+        try:
+            shown = self.query_one("#izoom-input", Input).has_class("-shown")
+        except Exception:
+            shown = False
+        if shown:
+            self._close_search_field()
+            return
+        super().action_cancel()
 
 
 __all__ = [
@@ -2037,6 +2222,8 @@ __all__ = [
     "content_file",
     "content_sections",
     "load_versions",
+    "quicklook_label",
+    "quicklook_sections",
     "review_content_sections",
     "review_diff_body",
     "select_table_row",
@@ -2049,5 +2236,6 @@ __all__ = [
     "version_summary",
     "versions_sections",
     "zoom_content",
+    "zoom_database",
     "zoom_versions",
 ]

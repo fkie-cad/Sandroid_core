@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from rich.console import Console
+from rich.text import Text
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "core"))
 
@@ -288,6 +289,7 @@ def test_review_diff_uses_the_runs_copies_or_parses_the_lines(tmp_path):
 
 async def test_versions_and_content_tabs_in_the_app(tmp_path):
     from sandroid.tui.app import SandroidTUI
+    from sandroid.tui.modals.db_browser_modal import DbBrowserModal
     from sandroid.tui.widgets.file_inspect import InspectZoomModal
 
     _places_versions(tmp_path)
@@ -352,8 +354,10 @@ async def test_versions_and_content_tabs_in_the_app(tmp_path):
         await pilot.click("#inspector-body", offset=(3, 4))  # moz_places line
         await settle(pilot)
         assert "moz_places · 8 of 8" in _sections_text(ms.inspector_content.tabs[2][1])
+        # z on a database's Content: the database browser, on the same table.
         await pilot.press("z")
-        await until(pilot, lambda: isinstance(app.screen, InspectZoomModal))
+        await until(pilot, lambda: isinstance(app.screen, DbBrowserModal))
+        await until(pilot, lambda: app.screen._table == "moz_places")
         await pilot.press("escape")
         await until(pilot, lambda: app.screen is ms)
 
@@ -362,6 +366,296 @@ async def test_versions_and_content_tabs_in_the_app(tmp_path):
         await settle(pilot)
         assert not ms.inspector_is_open
         assert ms.check_action("inspector_key", ("asterisk",)) is False
+
+
+# ---------------------------------------------------------------------------
+# quick look (v / V) and the database browser (z)
+# ---------------------------------------------------------------------------
+
+
+def _fake_device(monkeypatch, tmp_path, files: dict):
+    """No device: ``pull_file`` copies ``files[remote]()`` (a callable giving
+    a local file, so a test can change what the "device" holds).
+    """
+    from sandroid.services.file_extraction_service import (
+        ExtractionResult,
+        FileExtractionService,
+    )
+    from sandroid.tui.widgets.watchlist_view import WatchlistView
+
+    pulls: list[str] = []
+
+    def pull(self, remote, local, compute_hash=False):
+        pulls.append(remote)
+        if remote not in files:
+            return ExtractionResult(remote, local, False, error="No such file")
+        Path(local).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(files[remote](), local)
+        return ExtractionResult(source_path=remote, local_path=local, success=True)
+
+    monkeypatch.setattr(FileExtractionService, "pull_file", pull)
+    monkeypatch.setattr(WatchlistView, "_device_facts", staticmethod(lambda p: {}))
+    monkeypatch.setattr(WatchlistView, "_device_clock", staticmethod(lambda: None))
+    monkeypatch.setattr(WatchlistView, "missing_folder", lambda self, p: None)
+    return pulls
+
+
+def _activity_row(panel, path: str) -> None:
+    from sandroid.tui.controllers.monitor_controller import build_monitor_item
+
+    line = f'FSE_CONTENT_MODIFIED\t123\t"firefox"\t{path}'
+    panel.activity.ingest(
+        [build_monitor_item(line, (f"/data/data/{PKG}/",))], now=datetime.now()
+    )
+    panel.refresh_rows()
+
+
+async def test_v_takes_one_fresh_copy_without_watching(tmp_path, monkeypatch):
+    from sandroid.tui.app import SandroidTUI
+
+    device = {"version": 1}
+    pulls = _fake_device(
+        monkeypatch,
+        tmp_path,
+        {
+            PLACES: lambda: make_places(
+                tmp_path / f"dev{device['version']}" / "places.sqlite",
+                device["version"],
+            )
+        },
+    )
+    app = SandroidTUI()
+    async with app.run_test(size=(160, 45)) as pilot:
+        ms = await boot(app, pilot)
+        await pilot.press("3")
+        await settle(pilot)
+        panel = ms.lens_widget("files")
+        _activity_row(panel, PLACES)
+        panel.table.focus()
+        await settle(pilot)
+        assert panel.current_row().key == PLACES
+        wl = panel.watchlist
+
+        await pilot.press("v")
+        await until(pilot, lambda: not wl.is_looking(PLACES))
+        await settle(pilot)
+        assert ms.inspector_is_open
+        assert ms.query_one("#inspector").tab_name == "Content"
+        text = _sections_text(ms.inspector_content.tabs[2][1], width=90)
+        assert "moz_historyvisits · 5 of 5" in text
+        assert "Quick look: one copy" in text
+        # Not watched, no version: the copy lives beside the versions.
+        assert not wl.is_watched(PLACES)
+        assert store.version_dirs(PLACES) == []
+        record = store.quicklook_record(PLACES)
+        assert record["trigger"] == "quicklook"
+        assert record["device_path"] == PLACES
+        first = store.quicklook_file(PLACES)
+        assert first is not None
+        assert first.is_relative_to(store.quicklook_root())
+
+        # The next v replaces the copy with what the device holds now.
+        device["version"] = 3
+        await pilot.press("v")
+        await until(pilot, lambda: not wl.is_looking(PLACES))
+        await settle(pilot)
+        text = _sections_text(ms.inspector_content.tabs[2][1], width=90)
+        assert "moz_historyvisits · 9 of 9" in text
+        assert store.version_dirs(PLACES) == []
+        assert pulls.count(PLACES) == 2
+
+
+async def test_v_on_a_watched_file_shows_its_newest_version(tmp_path, monkeypatch):
+    from sandroid.tui.app import SandroidTUI
+
+    dirs = _places_versions(tmp_path)
+    get_forensic_service().add_spotlight_file(PLACES)
+    pulls = _fake_device(monkeypatch, tmp_path, {})
+    fins.state_for(PLACES).selected = dirs[0].name  # v1 picked earlier
+    app = SandroidTUI()
+    async with app.run_test(size=(160, 45)) as pilot:
+        ms = await boot(app, pilot)
+        await pilot.press("3")
+        await settle(pilot)
+        panel = ms.lens_widget("files")
+        panel.refresh_rows()
+        panel.table.focus()
+        await settle(pilot)
+        await pilot.press("v")
+        await until(pilot, lambda: ms.inspector_is_open)
+        await settle(pilot)
+        assert ms.query_one("#inspector").tab_name == "Content"
+        assert fins.state_for(PLACES).selected is None  # the newest
+        assert "v3" in _sections_text(ms.inspector_content.tabs[2][1], width=90)
+        assert pulls == []  # nothing pulled: the watch keeps it current
+        assert store.quicklook_file(PLACES) is None
+
+
+async def test_shift_v_looks_at_a_typed_path(tmp_path, monkeypatch):
+    from sandroid.tui.app import SandroidTUI
+
+    prefs = tmp_path / "device" / "prefs.xml"
+    prefs.parent.mkdir(parents=True)
+    prefs.write_text(PREFS_NEW, encoding="utf-8")
+    _fake_device(monkeypatch, tmp_path, {PREFS: lambda: prefs})
+    app = SandroidTUI()
+    async with app.run_test(size=(160, 45)) as pilot:
+        ms = await boot(app, pilot)
+        await pilot.press("3")
+        await settle(pilot)
+        panel = ms.lens_widget("files")
+        panel.table.focus()
+        await settle(pilot)
+        await pilot.press("V")
+        await settle(pilot)
+        field = panel.query_one("#files-input")
+        assert field.mode == "look"
+        field.value = f"/data/data/{PKG}/shared_prefs/*"
+        await pilot.press("enter")
+        await settle(pilot)
+        assert field.has_class("-shown")  # a pattern is refused
+        field.value = PREFS
+        await pilot.press("enter")
+        await until(pilot, lambda: store.quicklook_file(PREFS) is not None)
+        await until(pilot, lambda: not panel.watchlist.is_looking(PREFS))
+        await settle(pilot)
+        assert not field.has_class("-shown")
+        assert ms.inspector_is_open
+        assert ms.inspector_content.key == ("files", "live", PREFS)
+        text = _sections_text(ms.inspector_content.tabs[2][1], width=90)
+        assert "advertising_id" in text
+        assert not panel.watchlist.is_watched(PREFS)
+
+
+async def test_the_database_browser(tmp_path, monkeypatch):
+    from textual.widgets import DataTable, Input
+
+    from sandroid.tui.app import SandroidTUI
+    from sandroid.tui.modals.db_browser_modal import DbBrowserModal
+    from sandroid.tui.widgets.file_inspect import InspectZoomModal
+
+    _places_versions(tmp_path)
+    get_forensic_service().add_spotlight_file(PLACES)
+    app = SandroidTUI()
+    async with app.run_test(size=(160, 45)) as pilot:
+        ms = await boot(app, pilot)
+        await pilot.press("3")
+        await settle(pilot)
+        panel = ms.lens_widget("files")
+        panel.refresh_rows()
+        panel.table.focus()
+        await settle(pilot)
+        await pilot.press("v")  # watched: the Content tab on the newest version
+        await until(pilot, lambda: ms.inspector_is_open)
+        await pilot.press("z")
+        await until(pilot, lambda: isinstance(app.screen, DbBrowserModal))
+        browser = app.screen
+        await until(pilot, lambda: browser._table == "moz_historyvisits")
+        grid = browser.query_one("#dbb-grid", DataTable)
+        assert grid.row_count == 9
+        assert browser._columns[:3] == ["id", "from_visit", "place_id"]
+
+        await pilot.press("right_curly_bracket")  # next table
+        await settle(pilot)
+        assert browser._table == "moz_meta"
+        await pilot.press("s")  # schema
+        await settle(pilot)
+        assert browser.has_class("-schema")
+        assert "WITHOUT ROWID" in _render(
+            browser.query_one("#dbb-schema-body").content, 120
+        )
+        await pilot.press("escape")  # closes the schema, not the browser
+        await settle(pilot)
+        assert not browser.has_class("-schema")
+        assert app.screen is browser
+
+        # / searches every table; n steps through the matches.
+        await pilot.press("slash")
+        await settle(pilot)
+        field = browser.query_one("#dbb-input", Input)
+        assert field.has_class("-shown")
+        field.value = "DuckDuckGo"
+        await pilot.press("enter")
+        await until(pilot, lambda: browser._searching is None and browser._hits)
+        await settle(pilot)
+        # Case blind: the host "duckduckgo.com" of moz_origins counts too.
+        assert {h.table for h in browser._hits} == {"moz_origins", "moz_places"}
+        # The first match at or after the shown table (moz_meta).
+        assert browser._table == "moz_origins"
+        first = browser._hit_index
+        await pilot.press("n")
+        await settle(pilot)
+        assert browser._hit_index == (first + 1) % len(browser._hits)
+
+        # Enter: the whole cell.
+        await pilot.press("enter")
+        await until(pilot, lambda: isinstance(app.screen, InspectZoomModal))
+        await pilot.press("escape")
+        await until(pilot, lambda: app.screen is browser)
+
+        # : runs one read-only query; Esc goes back to the table.
+        await pilot.press("colon")
+        await settle(pilot)
+        field.value = "SELECT count(*) FROM moz_places"
+        await pilot.press("enter")
+        await until(pilot, lambda: browser._view == "query")
+        assert browser._rows == [(8,)]
+        await pilot.press("colon")
+        await settle(pilot)
+        field.value = "DELETE FROM moz_places"
+        await pilot.press("enter")
+        await until(pilot, lambda: browser._query.error)
+        assert "Only reading queries" in browser._query.error
+        await pilot.press("escape")
+        await settle(pilot)
+        assert browser._view == "table"
+
+        await pilot.press("escape")
+        await until(pilot, lambda: app.screen is ms)
+        # The Content tab follows the table the browser ended on.
+        assert fins.state_for(PLACES).table == browser._table
+        assert browser._browser is None  # the private copy is gone
+
+
+async def test_zoom_search_marks_and_steps_through_matches():
+    from textual.app import App
+
+    from sandroid.tui.widgets.file_inspect import InspectZoomModal
+
+    body = Text(
+        "\n".join(f"line {i}" + (" token" if i % 7 == 0 else "") for i in range(1, 80))
+    )
+
+    class Host(App):
+        def on_mount(self) -> None:
+            self.push_screen(InspectZoomModal("demo", body))
+
+    app = Host()
+    async with app.run_test(size=(100, 30)) as pilot:
+        await until(pilot, lambda: isinstance(app.screen, InspectZoomModal))
+        zoom = app.screen
+        await pilot.press("slash")
+        await settle(pilot)
+        field = zoom.query_one("#izoom-input")
+        field.value = "TOKEN"
+        await pilot.press("enter")
+        await until(pilot, lambda: zoom._match_lines)
+        assert zoom._match_lines == [i - 1 for i in range(7, 80, 7)]
+        assert zoom._match_at == 0
+        assert "line 1 of 11" in str(zoom.query_one("#izoom-title").content)
+        await pilot.press("n")
+        await pilot.press("N")
+        await pilot.press("N")
+        await settle(pilot)
+        assert zoom._match_at == 10
+        await pilot.press("slash")
+        await settle(pilot)
+        await pilot.press("escape")  # closes the field, not the view
+        await settle(pilot)
+        assert app.screen is zoom
+        await pilot.press("escape")
+        await settle(pilot)
+        assert not isinstance(app.screen, InspectZoomModal)
 
 
 # ---------------------------------------------------------------------------

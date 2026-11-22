@@ -393,6 +393,84 @@ def discard_current(path: str) -> None:
         directory.parent.rmdir()  # only when empty
 
 
+# ---------------------------------------------------------------------------
+# quick look (``v`` on a file nobody watches)
+# ---------------------------------------------------------------------------
+#
+# One copy per file, no history: every quick look replaces the previous copy.
+# ``<session results>/quicklook/<owner>/<relative path>/`` holds the file,
+# its pulled ``-wal``/``-journal`` and ``acquisition.json`` (the same record
+# a watch version gets, ``trigger: "quicklook"``). Kept beside ``files/`` and
+# never inside it, so a quick look is never mistaken for a version.
+
+_QUICKLOOK_INCOMING = ".~incoming"
+
+
+def quicklook_root() -> Path:
+    """Root of the quick-look copies: ``<session results>/quicklook``."""
+    return files_root().with_name("quicklook")
+
+
+def quicklook_dir(path: str) -> Path:
+    """The folder of ``path``'s quick-look copy (not created)."""
+    owner, relative = owner_and_relative(path)
+    return quicklook_root().joinpath(owner, *_safe_parts(relative))
+
+
+def quicklook_record(path: str) -> dict | None:
+    """``acquisition.json`` of ``path``'s quick-look copy (``None`` if none)."""
+    return version_record(quicklook_dir(path))
+
+
+def quicklook_file(path: str) -> Path | None:
+    """The local quick-look copy of ``path``'s main file (``None`` if none)."""
+    directory = quicklook_dir(path)
+    file = version_file(directory, path)
+    return file if file.is_file() else None
+
+
+def quicklook_time(path: str) -> datetime | None:
+    """When ``path``'s quick-look copy was pulled (host local time)."""
+    record = quicklook_record(path) or {}
+    stamp = record.get("pulled_at")
+    if not isinstance(stamp, str):
+        return None
+    try:
+        return local_naive(datetime.fromisoformat(stamp))
+    except ValueError:
+        return None
+
+
+def quicklook_staging(path: str) -> Path:
+    """A fresh, empty folder to pull the next quick-look copy into."""
+    directory = quicklook_dir(path)
+    staging = directory.with_name(directory.name + _QUICKLOOK_INCOMING)
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True, exist_ok=True)
+    return staging
+
+
+def discard_quicklook_staging(path: str) -> None:
+    """Drop a quick-look staging folder (a failed pull keeps the old copy)."""
+    directory = quicklook_dir(path)
+    staging = directory.with_name(directory.name + _QUICKLOOK_INCOMING)
+    if staging.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def keep_quicklook(path: str, staging: Path, record: dict) -> Path:
+    """Write ``record`` into ``staging`` and make it ``path``'s quick-look
+    copy, replacing the previous one. Returns the copy's folder.
+    """
+    _atomic_write_json(staging / _RECORD_FILE, record)
+    directory = quicklook_dir(path)
+    if directory.exists():
+        shutil.rmtree(directory)
+    staging.rename(directory)
+    return directory
+
+
 def next_version_name(path: str, when: datetime | None = None) -> str:
     """The folder name the next kept version of ``path`` gets."""
     root = row_dir(path)
@@ -743,9 +821,11 @@ __all__ = [
     "append_check",
     "append_jsonl",
     "discard_current",
+    "discard_quicklook_staging",
     "files_root",
     "has_baseline",
     "iso_tz",
+    "keep_quicklook",
     "keep_version",
     "load_membership",
     "load_patterns",
@@ -759,6 +839,12 @@ __all__ = [
     "previous_dir",
     "promote",
     "pull_lock",
+    "quicklook_dir",
+    "quicklook_file",
+    "quicklook_record",
+    "quicklook_root",
+    "quicklook_staging",
+    "quicklook_time",
     "read_jsonl",
     "record_set",
     "reset_current",

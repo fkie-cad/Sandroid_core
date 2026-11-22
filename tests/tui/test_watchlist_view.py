@@ -802,3 +802,53 @@ async def test_u_with_no_change_toasts_and_a_failed_pull_leaves_no_folder(
         await until(pilot, lambda: view._rows[missing].state == RowState.ERROR)
         # (row_dir() itself creates the folder: nothing may be inside.)
         assert list(watchlist_store.row_dir(missing).iterdir()) == []
+
+
+async def test_a_quick_look_is_one_copy_never_a_version(
+    monkeypatch, timeline_sink
+) -> None:
+    """``v``: the copy replaces the previous one, a failed pull keeps it,
+    nothing becomes a version or a watch; each look is a timeline line.
+    """
+    service, timeline_path = timeline_sink
+    folder = timeline_path.parent
+    content = {PATH_A: "first\n"}
+    monkeypatch.setattr(FileExtractionService, "pull_file", _fake_pull_file(content))
+    monkeypatch.setattr(watchlist_store, "files_root", lambda: folder / "files")
+    done: list[tuple[str, str | None]] = []
+    app = _WatchlistHarness()
+    async with app.run_test() as pilot:
+        view = app.query_one(WatchlistView)
+        await pilot.pause()
+        assert view.quick_look(PATH_A, lambda p, e: done.append((p, e)))
+        assert view.is_looking(PATH_A)
+        await until(pilot, lambda: len(done) == 1)
+        assert not view.is_looking(PATH_A)
+        assert watchlist_store.quicklook_file(PATH_A).read_text() == "first\n"
+
+        content[PATH_A] = "second\n"
+        view.quick_look(PATH_A, lambda p, e: done.append((p, e)))
+        await until(pilot, lambda: len(done) == 2)
+        assert watchlist_store.quicklook_file(PATH_A).read_text() == "second\n"
+
+        del content[PATH_A]  # gone from the device: the last copy stays
+        view.quick_look(PATH_A, lambda p, e: done.append((p, e)))
+        await until(pilot, lambda: len(done) == 3)
+        assert done[2][1]  # the error
+        assert watchlist_store.quicklook_file(PATH_A).read_text() == "second\n"
+
+        assert view.rows == {}
+        assert watchlist_store.version_dirs(PATH_A) == []
+        assert not get_forensic_service().get_spotlight_files()
+    record = watchlist_store.quicklook_record(PATH_A)
+    assert (record["trigger"], record["device_path"]) == ("quicklook", PATH_A)
+    assert record["local"]["sha256"] == watchlist_store.sha256_file(
+        watchlist_store.quicklook_file(PATH_A)
+    )
+    assert service.flush(3.0)
+    lines = [x for x in service.tail().lines if x["src"] == "files"]
+    ok1, ok2, failed = lines
+    assert ok1["summary"] == "quick look config_a (one copy, not a version)"
+    assert (ok1["kind"], ok1["actor"], ok1["data"]["version"]) == ("pull", "user", None)
+    assert ok1["ref"]["path"] == "quicklook/com.app/config_a/acquisition.json"
+    assert failed["data"]["ok"] is False

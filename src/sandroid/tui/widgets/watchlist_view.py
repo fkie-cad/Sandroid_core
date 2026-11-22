@@ -244,9 +244,10 @@ def timeline_pull(
         _owner, rel = watchlist_store.owner_and_relative(path)
         basename = os.path.basename(path.rstrip("/")) or "pulled_file"
         file_set = file_set or {}
+        look = trigger == "quicklook"
         data: dict = {
             "path": path,
-            "version": version.name if version is not None else None,
+            "version": version.name if version is not None and not look else None,
             "size": file_set.get("size"),
             "sha256": (file_set.get("local") or {}).get(basename),
             "set_sha256": file_set.get("local_sha256"),
@@ -263,7 +264,9 @@ def timeline_pull(
             sha = watchlist_store.sha256_file(doc) if doc.is_file() else None
             if sha:
                 ref["sha256"] = sha
-        if ok and version is not None:
+        if ok and look:
+            summary = f"quick look {rel} (one copy, not a version)"
+        elif ok and version is not None:
             short = version.name.split("_", 1)[0]
             if changed is None:
                 state = "first version"
@@ -277,7 +280,7 @@ def timeline_pull(
             "files",
             "pull",
             summary=summary,
-            actor="user" if trigger == "manual" else "sandroid",
+            actor="user" if trigger in ("manual", "quicklook") else "sandroid",
             data=data,
             ref=ref,
             pkg=watchlist_store.package_of(path),
@@ -405,6 +408,8 @@ class WatchlistView(Widget):
         #: The session's marks (``lens_shell.Mark``), kept current by the
         #: Files lens: each kept version records the mark it was pulled in.
         self.marks: list = []
+        #: Paths with a quick-look pull (``v``) in flight.
+        self._looking: set[str] = set()
 
     def compose(self):
         return ()
@@ -807,6 +812,83 @@ class WatchlistView(Widget):
         if len(paths) == 1:
             self._toast_check.add(paths[0])
         self._start_pull(paths)
+
+    # -- quick look (``v``): one copy, no versions ---------------------------
+
+    def is_looking(self, path: str) -> bool:
+        """A quick-look pull of ``path`` is in flight."""
+        return canonical_device_path(path) in self._looking
+
+    def quick_look(self, path: str, done=None) -> bool:
+        """Pull one fresh copy of ``path`` for a look, without watching it.
+
+        The copy replaces the previous quick-look copy (see
+        ``watchlist_store.quicklook_dir``); it is never a version. Runs on a
+        worker; ``done(path, error)`` is called on the main thread after
+        (``error`` ``None`` on success). False when one is already running.
+        """
+        path = canonical_device_path(path)
+        if path in self._looking:
+            return False
+        self._looking.add(path)
+        self._run_bg(
+            functools.partial(self._quick_look_worker, path, done), "quicklook_pull"
+        )
+        return True
+
+    def _quick_look_worker(self, path: str, done) -> None:
+        error: str | None = None
+        try:
+            with watchlist_store.pull_lock(f"quicklook:{path}"):
+                error = self._pull_quicklook_one(path)
+        except Exception as exc:
+            logger.warning(f"Quick look failed for {path}: {exc}")
+            watchlist_store.discard_quicklook_staging(path)
+            timeline_pull(path, "quicklook", ok=False, error=str(exc))
+            error = str(exc)
+        self._post(self._quick_look_done, path, error, done)
+
+    def _quick_look_done(self, path: str, error: str | None, done) -> None:
+        self._looking.discard(path)
+        if done is not None:
+            done(path, error)
+
+    def _pull_quicklook_one(self, path: str) -> str | None:
+        """Pull ``path`` (+ ``-wal``/``-journal``) into its quick-look folder.
+
+        Runs on the worker. Returns the error, ``None`` when the copy was
+        kept. A failed pull leaves the previous copy in place.
+        """
+        fx = get_file_extraction_service()
+        basename = os.path.basename(path.rstrip("/")) or "pulled_file"
+        companions = [f"{path}{s}" for s in SQLITE_COMPANIONS]
+        device = self._device_facts([path, *companions])
+        clock = self._device_clock()
+        staging = watchlist_store.quicklook_staging(path)
+        main = staging / basename
+        result = fx.pull_file(path, str(main))
+        if not result.success:
+            watchlist_store.discard_quicklook_staging(path)
+            error = result.error or "Pull failed"
+            timeline_pull(path, "quicklook", ok=False, error=error)
+            return error
+        pulled: list[str] = []
+        if is_sqlite_file(str(main)) or any(c in device for c in companions):
+            from sandroid.core.adb_utils import quiet_adb_warnings
+
+            with quiet_adb_warnings():
+                for companion in companions:
+                    local = f"{main}{companion[len(path) :]}"
+                    if fx.pull_file(companion, local).success:
+                        pulled.append(companion)
+        now = datetime.now()
+        record = self._acquisition_record(
+            path, staging, basename, device, pulled, now, "quicklook", None,
+            self._active_mark(now), clock,
+        )  # fmt: skip
+        kept = watchlist_store.keep_quicklook(path, staging, record)
+        timeline_pull(path, "quicklook", ok=True, version=kept, file_set=record["set"])
+        return None
 
     def pull_all(self) -> None:
         paths = sorted(self._rows)
