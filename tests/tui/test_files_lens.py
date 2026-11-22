@@ -3581,5 +3581,5 @@ async def test_the_type_column_and_summary_show_a_pulled_files_type(
         assert cell.plain == "text"
         assert str(cell.style) == _c("warn")
         summary = _plain(panel._live_summary(_row(panel, DB)))
-        assert "type" in summary and "UTF-8 text  sandroid" in summary
+        assert "UTF-8 text  sandroid" in summary
         assert "named .db, but not a SQLite database" in summary

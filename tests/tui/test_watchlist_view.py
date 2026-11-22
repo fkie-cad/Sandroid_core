@@ -890,7 +890,8 @@ async def test_a_pull_records_the_file_type_and_the_row_keeps_it(monkeypatch) ->
     async with app.run_test() as pilot:
         view = app.query_one(WatchlistView)
         await pilot.pause()
-        assert view.type_of(db) is None and not view.has_types
+        assert view.type_of(db) is None
+        assert not view.has_types
         view.pull([db])
         await until(pilot, lambda: view._rows[db].state != RowState.NEVER_PULLED)
         (version,) = watchlist_store.version_dirs(db)
