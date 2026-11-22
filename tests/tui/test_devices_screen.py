@@ -1466,7 +1466,7 @@ class FakeAdbTransport:
             "shell getprop ro.build.version.release": "15\n",
             "shell getprop ro.build.version.sdk": "35\n",
             "shell id -u": "0\n",
-            "shell pm path android": "package:/system/framework/framework-res.apk\n",
+            emulator.PM_READY_PROBE: "package:/system/framework/framework-res.apk\n",
             "emu avd name": f"{avd}\r\nOK\r\n",
         }
         if command == hub._PROBE_SCRIPT:

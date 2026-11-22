@@ -120,7 +120,7 @@ class FakeAdb:
             return "", f"error: device '{serial}' not found"
         if command == "shell getprop sys.boot_completed":
             return ("1\n" if self.booted.get(serial) else "\n"), ""
-        if command == "shell pm path android":
+        if command == emu.PM_READY_PROBE:
             if self.pm_ready.get(serial):
                 return "package:/system/framework/framework-res.apk\n", ""
             return "", "Error: Could not access the Package Manager."

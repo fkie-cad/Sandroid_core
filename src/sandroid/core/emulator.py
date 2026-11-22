@@ -88,6 +88,20 @@ BOOTING_MAX_AGE = 600.0
 #: Timeout of every adb call made from this module.
 _ADB_TIMEOUT = 10.0
 
+#: Seconds the device itself lets the package-manager probe run.
+PM_READY_TIMEOUT_S = 5
+#: The package-manager half of "ready" (:func:`boot_state`). ``pm`` (like
+#: every ``cmd`` tool) prints its answer, then waits for system_server's
+#: "done" call. With adbd root and SELinux Enforcing that call is denied
+#: (``avc: denied { call } system_server -> su``) and ``pm`` never exits, so
+#: the device's own ``timeout`` ends it and the printed ``package:`` still
+#: counts. Devices without ``timeout`` run it plain (``if``, not ``||``: a
+#: timed-out run must not start a second, unbounded one).
+PM_READY_PROBE = (
+    "shell 'if command -v timeout >/dev/null 2>&1; then "
+    f"timeout {PM_READY_TIMEOUT_S} pm path android; else pm path android; fi'"
+)
+
 BootMode = Literal["normal", "cold", "snapshot"]
 BootState = Literal["absent", "offline", "booting", "ready"]
 
@@ -1891,7 +1905,8 @@ def boot_state(serial: str, adb: Any = None) -> BootState:
     Returns:
         ``absent`` (not listed by adb), ``offline`` (listed but not in state
         ``device``, or adb failed), ``booting`` (online, not yet ready) or
-        ``ready`` (``sys.boot_completed=1`` AND ``pm path android`` works).
+        ``ready`` (``sys.boot_completed=1`` AND ``pm path android`` answers,
+        see :data:`PM_READY_PROBE`).
     """
     adb = _adb(adb)
     entries = _list_entries(adb)
@@ -1904,7 +1919,7 @@ def boot_state(serial: str, adb: Any = None) -> BootState:
         return "offline"
     if _adb_call(adb, "shell getprop sys.boot_completed", serial).strip() != "1":
         return "booting"
-    if "package:" not in _adb_call(adb, "shell pm path android", serial):
+    if "package:" not in _adb_call(adb, PM_READY_PROBE, serial):
         return "booting"
     mark_ready(serial)
     return "ready"

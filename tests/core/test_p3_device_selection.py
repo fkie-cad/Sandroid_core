@@ -441,7 +441,7 @@ async def test_tui_two_devices_without_pin_asks_before_any_prep(
     setup_calls: list[str | None] = []
 
     class _Setup:
-        def check_critical_setup(self):
+        def check_critical_setup(self, **_kwargs):
             setup_calls.append(Adb.get_target_device())
             return SimpleNamespace(
                 success=False,

@@ -210,7 +210,9 @@ class StartupScreen(Screen):
             logger.debug("[STARTUP] Running critical setup checks")
             from sandroid.services import get_setup_service
 
-            result = get_setup_service().check_critical_setup()
+            result = get_setup_service().check_critical_setup(
+                on_progress=self._prep_progress
+            )
             logger.debug(f"[STARTUP] Setup checks done, success={result.success}")
 
             if result.success:
@@ -243,6 +245,10 @@ class StartupScreen(Screen):
                 self.app.call_from_thread(self._show_error, str(e))
             except Exception:
                 logger.error(f"[STARTUP] Could not show error UI: {e}")
+
+    def _prep_progress(self, stage: str) -> None:
+        """Device-preparation stage (worker thread): say what startup waits for."""
+        self._update_status(f"Preparing the device: {stage}")
 
     def _update_status(self, msg: str) -> None:
         try:

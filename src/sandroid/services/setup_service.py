@@ -36,6 +36,7 @@ Usage:
 import logging
 import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum, auto
@@ -377,6 +378,7 @@ class SetupService:
         self,
         enable_root: bool = True,
         set_selinux_permissive: bool = True,
+        on_progress: Callable[[str], None] | None = None,
     ) -> SetupResult:
         """Validate only critical setup requirements for fast startup.
 
@@ -392,6 +394,8 @@ class SetupService:
         Args:
             enable_root: If True, attempt to enable adb root.
             set_selinux_permissive: If True, attempt to set SELinux permissive.
+            on_progress: Called with each device-preparation stage in plain
+                words (worker thread), e.g. for the startup screen's status.
 
         Returns:
             SetupResult with critical validation details only.
@@ -401,6 +405,7 @@ class SetupService:
                 enable_root=enable_root,
                 set_selinux_permissive=set_selinux_permissive,
                 auto_start_emulator=False,
+                on_progress=on_progress,
             )
         with self._lock:
             if result.success:
@@ -436,6 +441,7 @@ class SetupService:
         enable_root: bool,
         set_selinux_permissive: bool,
         auto_start_emulator: bool = False,
+        on_progress: Callable[[str], None] | None = None,
     ) -> SetupResult:
         """Run the critical (blocking) setup checks.
 
@@ -446,6 +452,8 @@ class SetupService:
             enable_root: If True, attempt to enable adb root.
             set_selinux_permissive: If True, attempt to set SELinux permissive.
             auto_start_emulator: If True, attempt to start an emulator on failure.
+            on_progress: Device-preparation stage callback (see
+                :meth:`check_critical_setup`).
 
         Returns:
             SetupResult with critical check details. success=True if all passed.
@@ -468,7 +476,9 @@ class SetupService:
         # Stages 3 + 4 run as the device-prepared step (core/device_prep.py)
         # when the device is the active one, so startup, attach and reboot
         # share one implementation; its rows are reported as before.
-        prep = self._prepare_active_device(enable_root, set_selinux_permissive)
+        prep = self._prepare_active_device(
+            enable_root, set_selinux_permissive, on_progress
+        )
 
         # Stage 3: Root access
         self._check_root_stage(result, adb, enable_root, prep)
@@ -482,7 +492,10 @@ class SetupService:
         return result
 
     def _prepare_active_device(
-        self, enable_root: bool, set_selinux_permissive: bool
+        self,
+        enable_root: bool,
+        set_selinux_permissive: bool,
+        on_progress: Callable[[str], None] | None = None,
     ) -> Any:
         """Run (or join) the device-prepared step for the active device.
 
@@ -507,7 +520,7 @@ class SetupService:
             active = manager.active_device if manager is not None else None
             if active is None:
                 return None
-            prep = device_prep.ensure_prepared(active.serial)
+            prep = device_prep.ensure_prepared(active.serial, on_progress=on_progress)
         except Exception as e:
             logger.warning(f"Device preparation failed: {e}")
             return None

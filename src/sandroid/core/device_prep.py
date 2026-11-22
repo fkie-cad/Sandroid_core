@@ -911,7 +911,11 @@ def _run(
         return PrepResult(serial, "aborted", reason=reason)
 
     _stage(state, "waiting for the device")
-    if not _settle(serial, lambda: not alive()):
+    # Before anything runs pm / am / cmd (the boot probe, the clock's
+    # time_detector): adbd root + Enforcing makes them hang (see
+    # _repair_root_enforcing). Again after the wait: a snapshot can come up so.
+    _repair_root_enforcing(serial, state)
+    if not _settle(serial, lambda: not alive(), lambda name: _stage(state, name)):
         if not alive():
             return aborted()
         result = PrepResult(
@@ -921,6 +925,7 @@ def _run(
         return result
     if not alive():
         return aborted()
+    _repair_root_enforcing(serial, state)
 
     _stage(state, "checking the boot")
     token, uptime, boot_start, read_at = _read_boot(serial)
@@ -1271,9 +1276,35 @@ def _sleep_unless(cancel: Callable[[], bool], seconds: float) -> bool:
         time.sleep(min(0.2, remaining))
 
 
-def _settle(serial: str, cancel: Callable[[], bool]) -> bool:
-    """Step 0: ``device`` + booted, and still so ~1 s later (cap 300 s)."""
+#: What step 0 waits for, in plain words (the startup screen shows it).
+_SETTLE_WORDS = {
+    "absent": "waiting for the device",
+    "offline": "waiting for the device to come online",
+    "booting": "waiting for Android to finish booting",
+}
+
+
+def _settle(
+    serial: str,
+    cancel: Callable[[], bool],
+    stage: Callable[[str], None] | None = None,
+) -> bool:
+    """Step 0: ``device`` + booted, and still so ~1 s later (cap 300 s).
+
+    Args:
+        serial: The device.
+        cancel: True aborts the wait.
+        stage: Called with what is being waited for, when that changes.
+    """
     from sandroid.core import emulator
+
+    shown: list[str] = []
+
+    def progress(boot: str, _elapsed: float) -> None:
+        words = _SETTLE_WORDS.get(boot)
+        if stage is not None and words and (not shown or shown[-1] != words):
+            shown.append(words)
+            stage(words)
 
     deadline = time.monotonic() + SETTLE_TIMEOUT_S
     while True:
@@ -1281,7 +1312,11 @@ def _settle(serial: str, cancel: Callable[[], bool]) -> bool:
         if remaining <= 0 or cancel():
             return False
         if not emulator.wait_until_ready(
-            serial, timeout=remaining, cancel=cancel, interval=1.0
+            serial,
+            timeout=remaining,
+            on_progress=progress,
+            cancel=cancel,
+            interval=1.0,
         ):
             return False
         if _sleep_unless(cancel, SETTLE_STABLE_S):
@@ -1294,6 +1329,56 @@ def _adb() -> Any:
     from sandroid.core.adb import Adb
 
     return Adb
+
+
+#: One plain-shell read (no binder): booted?, adbd uid, SELinux mode.
+ROOT_ENFORCING_PROBE = "shell 'getprop sys.boot_completed; id -u; getenforce'"
+
+
+def _repair_root_enforcing(serial: str, state: _Serial) -> bool:
+    """Set SELinux Permissive first when adbd is root and SELinux Enforcing.
+
+    In that state every ``cmd`` tool (pm, am, settings, cmd time_detector)
+    prints its answer and then never exits: system_server's "done" call into
+    the root shell is denied (``avc: denied { call } system_server -> su``).
+    Step 0's boot probe and the clock step would hang on it before step 3b
+    could fix it. It happens when adbd stayed root after SELinux went back
+    to Enforcing (a quit's restore, another tool, a snapshot saved so).
+
+    Runs the same SELinux step as 3b (the mode found first is recorded, so
+    quit restores it); nothing is marked prepared, every stage still runs.
+    Only on a booted device; never raises.
+
+    Returns:
+        True when it switched SELinux to Permissive.
+    """
+    adb = _adb()
+    try:
+        try:
+            out, _err = adb.send_adb_command(
+                ROOT_ENFORCING_PROBE, serial=serial, timeout=5
+            )
+        except TypeError:  # adb doubles without timeout
+            out, _err = adb.send_adb_command(ROOT_ENFORCING_PROBE, serial=serial)
+    except Exception:
+        return False
+    lines = [line.strip() for line in str(out or "").splitlines()]
+    if len(lines) < 3 or lines[0] != "1" or lines[1] != "0":
+        return False
+    if lines[2].lower() != "enforcing":
+        return False
+    logger.info(
+        f"{serial}: adbd is root while SELinux is Enforcing (pm/am/cmd would "
+        "hang); setting SELinux Permissive first"
+    )
+    _stage(state, "SELinux (adb root while Enforcing)")
+    try:
+        from sandroid.services.setup_checks import check_and_set_selinux
+
+        return bool(check_and_set_selinux(adb, notify_clock=False).passed)
+    except Exception:
+        logger.debug("device prep: early SELinux step failed", exc_info=True)
+        return False
 
 
 def _read_boot_info(serial: str) -> tuple[str | None, float | None]:

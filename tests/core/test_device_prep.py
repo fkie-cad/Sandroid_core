@@ -90,6 +90,9 @@ class FakeDevice:
             return ("uid=0(root)\n" if self.adbd_root else "uid=2000(shell)\n"), ""
         if command == "shell getenforce":
             return self.selinux + "\n", ""
+        if command == device_prep.ROOT_ENFORCING_PROBE:
+            uid = "0" if self.adbd_root else "2000"
+            return f"1\n{uid}\n{self.selinux}\n", ""
         if command in ("shell setenforce 0", "shell su 0 setenforce 0"):
             self.events.append("setenforce")
             self.selinux = "Permissive"
@@ -108,7 +111,7 @@ def rig(monkeypatch):
     )
     monkeypatch.setattr(Adb, "_target_device", SERIAL)
     monkeypatch.setattr(
-        device_prep, "_settle", lambda serial, cancel: fake.settle(cancel)
+        device_prep, "_settle", lambda serial, cancel, stage=None: fake.settle(cancel)
     )
     monkeypatch.setattr(device_prep, "REATTACH_MIN_INTERVAL_S", 0.0)
     monkeypatch.setattr(
@@ -483,7 +486,9 @@ def test_ensure_prepared_joins_a_run_in_flight(rig):
 
 
 def test_a_settle_timeout_still_fires_the_listeners(rig, monkeypatch):
-    monkeypatch.setattr(device_prep, "_settle", lambda serial, cancel: False)
+    monkeypatch.setattr(
+        device_prep, "_settle", lambda serial, cancel, stage=None: False
+    )
     _run()
     (result,) = rig.results
     assert result.kind == "failed"
@@ -1257,7 +1262,9 @@ def test_app_frida_work_runs_after_the_device_is_prepared(rig, monkeypatch):
 
 def test_app_frida_work_runs_after_a_failed_run(rig, monkeypatch):
     on_change, calls, started = _app_callbacks(rig, monkeypatch)
-    monkeypatch.setattr(device_prep, "_settle", lambda serial, cancel: False)
+    monkeypatch.setattr(
+        device_prep, "_settle", lambda serial, cancel, stage=None: False
+    )
     on_change(rig.device)
     _run()
     assert started.wait(5)
@@ -1803,3 +1810,91 @@ def test_expected_pending_identity_values_are_information(rig, identity):
     _run("transport")
     assert rig.results[-1].stage_notes[0][1] == "warning"
     assert "1 not done in time" in rig.results[-1].stage_notes[0][2]
+
+
+# ------------------------------------------- adbd root while SELinux Enforcing
+
+
+def test_root_while_enforcing_is_set_permissive_before_the_boot_wait(rig, monkeypatch):
+    """Adbd root + Enforcing: pm/am/cmd print their answer and never exit, so
+    step 0's pm probe (and the clock's cmd time_detector) would hang before
+    step 3b could fix it. The SELinux step runs first; every stage still runs
+    and the mode found first (Enforcing) is what quit restores.
+    """
+    monkeypatch.setattr(setup_checks, "_selinux_found", {})
+    monkeypatch.setattr(setup_checks, "_selinux_changed", set())
+    device_prep.register_device_prepared_hook(_hook(rig.fake))
+    monkeypatch.setattr(
+        device_prep,
+        "_settle",
+        lambda serial, cancel, stage=None: rig.fake.events.append("settle") or True,
+    )
+    rig.fake.adbd_root = True  # left root by an earlier session
+    rig.fake.selinux = "Enforcing"  # ... whose quit restored Enforcing
+    _run()
+    events = rig.fake.events
+    assert events.index("setenforce") < events.index("settle")
+    assert ("hook", SERIAL, True) in events  # nothing was skipped
+    (result,) = rig.results
+    assert result.prepared
+    assert result.selinux_mode == "Permissive"
+    assert "Enforcing" in setup_checks._selinux_found.values()
+
+
+@pytest.mark.parametrize(("root", "mode"), [(False, "Enforcing"), (True, "Permissive")])
+def test_no_early_selinux_step_unless_root_and_enforcing(rig, monkeypatch, root, mode):
+    monkeypatch.setattr(
+        device_prep,
+        "_settle",
+        lambda serial, cancel, stage=None: rig.fake.events.append("settle") or True,
+    )
+    rig.fake.adbd_root = root
+    rig.fake.selinux = mode
+    _run()
+    events = rig.fake.events
+    assert events[0] == "settle"
+
+
+def test_the_early_step_waits_for_a_booted_device(monkeypatch):
+    """Not booted yet (boot_completed empty): nothing is changed."""
+    sent: list[str] = []
+
+    class _Adb:
+        @staticmethod
+        def send_adb_command(command, serial=None, timeout=30):
+            sent.append(command)
+            return "\n0\nEnforcing\n", ""
+
+    monkeypatch.setattr(device_prep, "_adb", lambda: _Adb)
+    state = device_prep._Serial()
+    assert device_prep._repair_root_enforcing(SERIAL, state) is False
+    assert sent == [device_prep.ROOT_ENFORCING_PROBE]
+
+
+def test_settle_says_what_it_waits_for(monkeypatch):
+    from sandroid.core import emulator
+
+    def wait(serial, timeout, on_progress=None, cancel=None, interval=1.0):
+        for boot in ("offline", "booting", "booting", "ready"):
+            on_progress(boot, 0.0)
+        return True
+
+    monkeypatch.setattr(emulator, "wait_until_ready", wait)
+    monkeypatch.setattr(emulator, "boot_state", lambda serial: "ready")
+    monkeypatch.setattr(device_prep, "SETTLE_STABLE_S", 0.0)
+    stages: list[str] = []
+    assert device_prep._settle(SERIAL, lambda: False, stages.append)
+    assert stages == [
+        "waiting for the device to come online",
+        "waiting for Android to finish booting",
+    ]
+
+
+def test_check_critical_setup_reports_the_stages(rig):
+    from sandroid.services.setup_service import SetupService
+
+    stages: list[str] = []
+    service = SetupService()
+    service.check_critical_setup(on_progress=stages.append)
+    assert "SELinux" in stages
+    assert stages[0] == "waiting for the device"
