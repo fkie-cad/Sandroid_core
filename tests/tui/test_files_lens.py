@@ -3550,3 +3550,36 @@ async def test_the_ai_own_reads_are_no_app_activity(monkeypatch) -> None:
         assert "456" not in by
         assert "o 2×" not in summary
         await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_the_type_column_and_summary_show_a_pulled_files_type(
+    monkeypatch,
+) -> None:
+    """A type column appears once a copy has a type; a ``.db`` that is no
+    SQLite database is in the warning colour and the Summary says why.
+    """
+    from sandroid.core import file_inspect
+    from sandroid.tui.widgets.files_panel import _c
+
+    monkeypatch.setattr(file_inspect, "_LIBMAGIC", (None, ""))
+    monkeypatch.setattr(
+        FileExtractionService, "pull_file", _fake_pull({DB: "plain text\n"})
+    )
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        await pilot.pause()
+        panel.refresh_rows()
+        assert "type" not in [str(c.value) for c in panel.table.columns]
+        panel.watchlist.add_path(DB)
+        await until(pilot, lambda: panel.watchlist.type_of(DB) is not None)
+        panel.refresh_rows()
+        columns = [str(c.value) for c in panel.table.columns]
+        assert columns[:3] == ["mark", "path", "type"]
+        cell = panel._type_cell(_row(panel, DB))
+        assert cell.plain == "text"
+        assert str(cell.style) == _c("warn")
+        summary = _plain(panel._live_summary(_row(panel, DB)))
+        assert "type" in summary and "UTF-8 text  sandroid" in summary
+        assert "named .db, but not a SQLite database" in summary

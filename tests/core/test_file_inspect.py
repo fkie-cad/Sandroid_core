@@ -718,3 +718,112 @@ class TestSqliteBrowser:
         assert fi.cell_search_text("ÄBC") == "äbc"
         assert fi.cell_search_text(b"\xffhello") == "hello"
         assert fi.cell_search_text(1.5) == "1.5"
+
+
+# ---------------------------------------------------------------------------
+# identify: the type of a pulled copy (libmagic, else our own list)
+# ---------------------------------------------------------------------------
+
+
+class _FakeMagic:
+    """Stands in for ``python-magic``: a fixed answer per file name."""
+
+    def __init__(self, answers: dict[str, str]) -> None:
+        self.answers = answers
+
+    def from_file(self, path: str) -> str:
+        return self.answers.get(Path(path).name, "data")
+
+
+@pytest.fixture
+def no_libmagic(monkeypatch):
+    monkeypatch.setattr(fi, "_LIBMAGIC", (None, ""))
+
+
+def _sqlite_file(path: Path) -> Path:
+    import sqlite3
+
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE t (a)")
+    con.commit()
+    con.close()
+    return path
+
+
+def test_identify_without_libmagic_uses_our_own_list(tmp_path, no_libmagic):
+    db = fi.identify(_sqlite_file(tmp_path / "app.db"))
+    assert (db.label, db.kind, db.word, db.source) == (
+        "SQLite 3 database", "sqlite", "sqlite", "sandroid",
+    )  # fmt: skip
+    assert db.mismatch is None
+    abx = tmp_path / "prefs.xml"
+    abx.write_bytes(b"ABX\x00" + bytes(60))
+    found = fi.identify(abx)
+    assert (found.kind, found.word, found.mismatch) == ("abx", "abx", None)
+    assert fi.identify(tmp_path / "missing") is None
+
+
+def test_identify_flags_content_that_does_not_fit_the_name(tmp_path, no_libmagic):
+    encrypted = tmp_path / "secure.db"
+    encrypted.write_bytes(bytes(range(256)) * 4)  # SQLCipher: no plain header
+    found = fi.identify(encrypted)
+    assert (found.kind, found.word) == ("binary", "binary")
+    assert found.mismatch == "named .db, but not a SQLite database"
+    payload = tmp_path / "banner.png"
+    payload.write_bytes(b"PK\x03\x04" + bytes(60))
+    found = fi.identify(payload)
+    assert found.word == "zip"
+    assert found.mismatch == "named .png, but not an image"
+    empty = tmp_path / "new.db"
+    empty.write_bytes(b"")
+    found = fi.identify(empty)
+    assert (found.word, found.mismatch) == ("empty", None)
+    # The device name decides, not the local copy's.
+    assert fi.identify(payload, name="update.apk").mismatch is None
+
+
+def test_identify_takes_libmagics_label_unless_it_says_data(tmp_path, monkeypatch):
+    db = _sqlite_file(tmp_path / "app.db")
+    abx = tmp_path / "prefs.xml"
+    abx.write_bytes(b"ABX\x00" + bytes(60))
+    magic = _FakeMagic({"app.db": "SQLite 3.x database, user version 7"})
+    monkeypatch.setattr(fi, "_LIBMAGIC", (magic, "libmagic 5.46"))
+    found = fi.identify(db)
+    assert (found.label, found.source) == (
+        "SQLite 3.x database, user version 7", "libmagic 5.46",
+    )  # fmt: skip
+    assert found.kind == "sqlite"  # the renderer pick stays ours
+    found = fi.identify(abx)  # libmagic: "data" -> our list knows it
+    assert (found.label, found.source) == ("Android binary XML (ABX)", "sandroid")
+
+
+def test_identify_survives_a_failing_libmagic(tmp_path, monkeypatch):
+    class _Broken:
+        def from_file(self, path):
+            raise RuntimeError("magic database broken")
+
+    monkeypatch.setattr(fi, "_LIBMAGIC", (_Broken(), "libmagic 5.46"))
+    found = fi.identify(_sqlite_file(tmp_path / "app.db"))
+    assert (found.label, found.source) == ("SQLite 3 database", "sandroid")
+
+
+def test_identify_with_the_real_libmagic_when_installed(tmp_path, monkeypatch):
+    monkeypatch.setattr(fi, "_LIBMAGIC", None)  # load it for real
+    magic, source = fi._libmagic()
+    if magic is None:
+        pytest.skip("python-magic / libmagic not installed")
+    assert source.startswith("libmagic")
+    found = fi.identify(_sqlite_file(tmp_path / "app.db"))
+    assert found.label.startswith("SQLite 3.x database")
+    assert (found.kind, found.source) == ("sqlite", source)
+
+
+def test_file_type_round_trips_through_a_record():
+    file_type = fi.FileType("Zip archive data", "binary", "libmagic 5.46", None, "zip")
+    data = file_type.as_dict()
+    assert data["word"] == "zip"
+    assert fi.FileType.from_dict(json.loads(json.dumps(data))) == file_type
+    assert fi.FileType.from_dict(None) is None
+    assert fi.FileType.from_dict({"label": 3}) is None
+    # An older record without a word falls back to the kind.
+    assert fi.FileType.from_dict({"label": "x", "kind": "xml"}).word == "xml"

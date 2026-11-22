@@ -223,6 +223,8 @@ _REFRESH_INTERVAL = 0.4
 _W_MARK, _W_OPS, _W_COUNT, _W_LAST = 1, 5, 6, 8
 #: The Identity column (values of the identity profile found in the file).
 _W_IDENT = 16
+#: The type column (``sqlite``, ``xml``, ``zip`` ...: ``FileType.word``).
+_W_TYPE = 6
 
 
 def _c(token: str) -> str:
@@ -1625,6 +1627,31 @@ class FilesPanel(Widget):
     # The Versions / Content tabs highlight the found text (file_inspect).
     # New hits (scan worker) mark the table dirty, at most once a second.
 
+    def _type_column(self, path_width: int) -> bool:
+        """The type column: once a pulled copy has a type (a ★ file's
+        version or a quick look) and the path keeps 24 cells beside it.
+        """
+        if path_width - (_W_TYPE + 2) < 24:
+            return False
+        wl = self._watchlist_or_none()
+        return wl is not None and wl.has_types
+
+    def _type_cell(self, row: _Row) -> Text:
+        """``sqlite`` / ``xml`` / ``zip`` ... of the row's newest local copy
+        (blank before a pull); in the warning colour when the content does
+        not fit the file name (a ``.db`` that is no SQLite database).
+        """
+        if row.group is not None or row.pattern:
+            return Text("")
+        wl = self._watchlist_or_none()
+        file_type = wl.type_of(row.key) if wl is not None else None
+        if file_type is None:
+            return Text("")
+        style = _c("warn") if file_type.mismatch else _c("dim")
+        if row.dim and not file_type.mismatch:
+            style = _c("dim")
+        return Text(file_type.word or file_type.kind, style=style, no_wrap=True)
+
     def _privacy_column(self, width: int, path_width: int) -> bool:
         if width < PRIVACY_COLUMN_MIN_WIDTH or path_width - (_W_IDENT + 2) < 24:
             return False
@@ -1764,6 +1791,9 @@ class FilesPanel(Widget):
         elif path_width - (_W_COUNT + 2) >= 16:
             columns += ["count"]
             path_width -= _W_COUNT + 2
+        if self._type_column(path_width):
+            columns.insert(2, "type")
+            path_width -= _W_TYPE + 2
         if self._privacy_column(width, path_width):
             columns.append("ident")
             path_width -= _W_IDENT + 2
@@ -1784,6 +1814,7 @@ class FilesPanel(Widget):
             "last": _W_LAST,
             "ident": _W_IDENT,
             "hl": HL_WIDTH,
+            "type": _W_TYPE,
         }
         for key in columns:
             label = "" if key == "mark" else key
@@ -2081,10 +2112,15 @@ class FilesPanel(Widget):
         self._dir_rooms = self._folder_rooms(rows)
         with self.app.batch_update():
             table.clear()
-            order = ("mark", "path", "ops", "count", "last", "ident", "hl")
+            order = ("mark", "path", "ops", "count", "last", "ident", "hl", "type")
             picks = [order.index(str(c.value)) for c in table.columns]
             for row in rows:
-                cells = (*self._cells(row), self._privacy_cell(row), self._hl_cell(row))
+                cells = (
+                    *self._cells(row),
+                    self._privacy_cell(row),
+                    self._hl_cell(row),
+                    self._type_cell(row),
+                )
                 table.add_row(*(cells[i] for i in picks), key=row.key)
             if rows and follow:
                 table.move_cursor(row=len(rows) - 1, animate=False)
@@ -2956,13 +2992,34 @@ class FilesPanel(Widget):
                 if info.sha256:
                     # The set hash: the file with its -wal / -journal.
                     pull.add_row("set sha256", info.sha256[:16] + "…")
+            self._type_rows(pull, info.file_type)
             clock = self._clock_text(info.device_clock)
             if clock is not None:
                 pull.add_row("device clock", clock)
             if info.detail and info.state is not RowState.CHANGED:
                 pull.add_row("", Text(info.detail, style=_c("dim")))
             sections.append(("Last pull", pull))
+        elif wl is not None and not row.pattern:
+            looked = wl.type_of(row.key)
+            if looked is not None:
+                quick = self._grid()
+                self._type_rows(quick, looked)
+                sections.append(("Quick look", quick))
         return sections
+
+    @staticmethod
+    def _type_rows(grid: Table, file_type: Any) -> None:
+        """``type`` (the label and who made it) and, when the content does
+        not fit the file name, why -- in the warning colour.
+        """
+        if file_type is None:
+            return
+        text = Text(file_type.label)
+        if file_type.source:
+            text.append(f"  {file_type.source}", style=_c("dim"))
+        grid.add_row("type", text)
+        if file_type.mismatch:
+            grid.add_row("", Text(file_type.mismatch, style=_c("warn")))
 
     @staticmethod
     def _temp_text(temp: _Row) -> Text:

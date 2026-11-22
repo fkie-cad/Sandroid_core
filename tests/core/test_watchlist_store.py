@@ -460,3 +460,23 @@ class TestQuickLook:
         assert watchlist_store.quicklook_file(self.PATH) is None
         assert watchlist_store.quicklook_record(self.PATH) is None
         assert watchlist_store.quicklook_time(self.PATH) is None
+
+
+def test_version_type_prefers_the_record_then_identifies_the_copy(
+    tmp_path, monkeypatch
+):
+    from sandroid.core import file_inspect
+
+    monkeypatch.setenv("RESULTS_PATH", str(tmp_path))
+    monkeypatch.setattr(file_inspect, "_LIBMAGIC", (None, ""))
+    path = "/data/data/com.app/shared_prefs/p.xml"
+    current = watchlist_store.reset_current(path)
+    (current / "p.xml").write_text("<map/>", encoding="utf-8")
+    old = watchlist_store.promote(path)  # no record: identified from the copy
+    found = watchlist_store.version_type(old, path)
+    assert (found.kind, found.source) == ("xml", "sandroid")
+    current = watchlist_store.reset_current(path)
+    (current / "p.xml").write_text("<map/>", encoding="utf-8")
+    recorded = {"label": "XML document", "kind": "xml", "source": "libmagic 5.46"}
+    new = watchlist_store.promote(path, record={"type": recorded})
+    assert watchlist_store.version_type(new, path).source == "libmagic 5.46"

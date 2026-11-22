@@ -442,6 +442,198 @@ def detect_kind(path: str | Path) -> str:
 
 
 # ---------------------------------------------------------------------------
+# file type of a pulled copy: libmagic when present, else our own list
+# ---------------------------------------------------------------------------
+
+#: libmagic labels that say "unknown": our own list may know better (ABX).
+_MAGIC_UNKNOWN = ("data", "very short file (no magic)", "")
+#: ``(libmagic module or None, "libmagic 5.46")``, loaded once.
+_LIBMAGIC: tuple[Any, str] | None = None
+_LIBMAGIC_LOCK = threading.Lock()
+
+
+def _libmagic() -> tuple[Any, str]:
+    """``python-magic`` and its libmagic version, or ``(None, "")``.
+
+    Optional: ``python-magic`` raises ``ImportError`` without the native
+    libmagic (native Windows, macOS without ``brew install libmagic``);
+    anything else that goes wrong while loading counts the same.
+    """
+    global _LIBMAGIC
+    with _LIBMAGIC_LOCK:
+        if _LIBMAGIC is None:
+            try:
+                import magic  # python-magic
+
+                magic.from_buffer(b"\x00")  # loads the native library + database
+                try:
+                    raw = int(magic.version())
+                    source = f"libmagic {raw // 100}.{raw % 100:02d}"
+                except Exception:
+                    source = "libmagic"
+                _LIBMAGIC = (magic, source)
+            except Exception as exc:
+                logger.debug(f"libmagic not available ({exc}); own type list only")
+                _LIBMAGIC = (None, "")
+        return _LIBMAGIC
+
+
+#: What a file name promises (lower-case suffix) and how to tell the content
+#: keeps it: ``(suffixes, check on (kind, own label), what was expected)``.
+_NAME_PROMISES: tuple[tuple[tuple[str, ...], Any, str], ...] = (
+    (
+        (".db", ".sqlite", ".sqlite3", ".db3"),
+        lambda kind, label: kind == "sqlite",
+        "a SQLite database",
+    ),
+    ((".xml",), lambda kind, label: kind in ("xml", "abx"), "XML"),
+    ((".json",), lambda kind, label: kind in ("json", "text"), "JSON"),
+    (
+        (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"),
+        lambda kind, label: kind == "image",
+        "an image",
+    ),
+    (
+        (".apk", ".jar", ".zip"),
+        lambda kind, label: label.startswith("ZIP archive"),
+        "a ZIP archive",
+    ),
+    ((".dex",), lambda kind, label: label.startswith("Dalvik DEX"), "DEX bytecode"),
+    ((".so",), lambda kind, label: label.startswith("ELF"), "an ELF library"),
+)
+
+
+#: The table word of a ``binary`` kind, by the start of our own label.
+_BINARY_WORDS: tuple[tuple[str, str], ...] = (
+    ("ZIP archive", "zip"),
+    ("ELF", "elf"),
+    ("Dalvik DEX", "dex"),
+    ("PDF", "pdf"),
+    ("Android binary XML (AXML)", "axml"),
+    ("gzip", "gzip"),
+    ("bzip2", "bzip2"),
+    ("xz", "xz"),
+    ("7-Zip", "7z"),
+    ("Zstandard", "zstd"),
+    ("LZ4", "lz4"),
+    ("MP4", "video"),
+    ("Ogg", "audio"),
+    ("MP3", "audio"),
+    ("Apple binary", "plist"),
+)
+
+
+def type_word(kind: str, label: str) -> str:
+    """A short word for a table column (6 cells at most): the kind, or for
+    ``binary`` what our own ``label`` says it is (``zip``, ``dex`` ...).
+    """
+    if label == "empty file":
+        return "empty"
+    if kind == "binary":
+        for start, word in _BINARY_WORDS:
+            if label.startswith(start):
+                return word
+    return kind
+
+
+def name_mismatch(name: str, kind: str, label: str) -> str | None:
+    """Why the content does not fit the file name, or ``None``.
+
+    ``kind``/``label`` are our own (:func:`detect_kind`, :func:`guess_type`),
+    so the verdict does not depend on the libmagic version. Only names with a
+    clear promise are checked; an empty file promises nothing yet.
+    """
+    if label == "empty file":
+        return None
+    lower = name.lower()
+    for suffixes, keeps, expected in _NAME_PROMISES:
+        suffix = next((s for s in suffixes if lower.endswith(s)), None)
+        if suffix is not None and not keeps(kind, label):
+            return f"named {suffix}, but not {expected}"
+    return None
+
+
+@dataclass(frozen=True)
+class FileType:
+    """The type of one local copy (see :func:`identify`).
+
+    ``label`` is the full description (libmagic's when it knows the format),
+    ``kind`` our short word that also picks the diff / preview renderer
+    (:func:`detect_kind`), ``source`` who made the label (``"libmagic
+    5.46"`` / ``"sandroid"``), ``mismatch`` why the content does not fit the
+    file name (or ``None``).
+    """
+
+    label: str
+    kind: str
+    source: str
+    mismatch: str | None = None
+    #: Short word for a table column (:func:`type_word`).
+    word: str = ""
+
+    def as_dict(self) -> dict:
+        return {
+            "label": self.label,
+            "kind": self.kind,
+            "word": self.word or self.kind,
+            "source": self.source,
+            "mismatch": self.mismatch,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> FileType | None:
+        if not isinstance(data, dict):
+            return None
+        label, kind = data.get("label"), data.get("kind")
+        if not isinstance(label, str) or not isinstance(kind, str):
+            return None
+        mismatch, word = data.get("mismatch"), data.get("word")
+        return cls(
+            label=label,
+            kind=kind,
+            source=str(data.get("source") or ""),
+            mismatch=mismatch if isinstance(mismatch, str) else None,
+            word=word if isinstance(word, str) and word else kind,
+        )
+
+
+def identify(path: str | Path, name: str | None = None) -> FileType | None:
+    """The type of the local file ``path`` (``None`` if it is not a file).
+
+    The label comes from libmagic (the ``file`` command's database) when
+    ``python-magic`` and the native library are installed and libmagic knows
+    the format; otherwise -- and for formats libmagic calls plain ``data``,
+    like Android binary XML -- from our own list (:func:`guess_type`).
+    ``name`` is the device file name the mismatch check reads (default: the
+    local name).
+    """
+    p = str(path)
+    if not os.path.isfile(p):
+        return None
+    head = _read_head(p, 4096)
+    own = guess_type(p, head)
+    kind = detect_kind(p)
+    label, source = own, "sandroid"
+    magic, magic_source = _libmagic()
+    if magic is not None and head:
+        try:
+            found = str(magic.from_file(p)).strip()
+        except Exception:
+            logger.debug(f"libmagic failed on {p}", exc_info=True)
+            found = ""
+        if found.lower() not in _MAGIC_UNKNOWN:
+            label, source = found, magic_source
+    mismatch = name_mismatch(name or os.path.basename(p), kind, own)
+    return FileType(
+        label=label,
+        kind=kind,
+        source=source,
+        mismatch=mismatch,
+        word=type_word(kind, own),
+    )
+
+
+# ---------------------------------------------------------------------------
 # SQLite: read-only copies
 # ---------------------------------------------------------------------------
 
@@ -2035,6 +2227,7 @@ __all__ = [
     "SEARCH_MAX_HITS",
     "BinaryChange",
     "Blob",
+    "FileType",
     "KeyChange",
     "Preview",
     "QueryResult",
@@ -2057,6 +2250,8 @@ __all__ = [
     "format_size",
     "format_value",
     "guess_type",
+    "identify",
+    "name_mismatch",
     "open_ro",
     "parse_text_diff",
     "preview_file",
@@ -2065,4 +2260,5 @@ __all__ = [
     "split_sql_values",
     "structured_diff",
     "timestamp_hint",
+    "type_word",
 ]

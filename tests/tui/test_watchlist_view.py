@@ -868,3 +868,45 @@ async def test_a_quick_look_is_one_copy_never_a_version(
     assert ok1.get("ref") is None
     assert ok1["data"]["set_sha256"]
     assert failed["data"]["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_pull_records_the_file_type_and_the_row_keeps_it(monkeypatch) -> None:
+    """acquisition.json carries the main file's type (our list here: no
+    libmagic), the row keeps it, a quick look of an unwatched file too.
+    """
+    import json
+
+    from sandroid.core import file_inspect
+
+    monkeypatch.setattr(file_inspect, "_LIBMAGIC", (None, ""))
+    db = "/data/data/com.app/databases/secure.db"
+    other = "/data/data/com.app/files/state.json"
+    content = {db: "not a database\n", other: '{"a": 1}'}
+    monkeypatch.setattr(FileExtractionService, "pull_file", _fake_pull_file(content))
+    get_forensic_service().add_spotlight_file(db)
+    done: list = []
+    app = _WatchlistHarness()
+    async with app.run_test() as pilot:
+        view = app.query_one(WatchlistView)
+        await pilot.pause()
+        assert view.type_of(db) is None and not view.has_types
+        view.pull([db])
+        await until(pilot, lambda: view._rows[db].state != RowState.NEVER_PULLED)
+        (version,) = watchlist_store.version_dirs(db)
+        record = json.loads((version / "acquisition.json").read_text())
+        assert record["type"] == {
+            "label": "UTF-8 text",
+            "kind": "text",
+            "word": "text",
+            "source": "sandroid",
+            "mismatch": "named .db, but not a SQLite database",
+        }
+        assert view.type_of(db) == view._rows[db].file_type
+        assert view._rows[db].file_type.mismatch
+        assert view.has_types
+
+        assert view.quick_look(other, lambda p, e: done.append(e))
+        await until(pilot, lambda: done == [None])
+        assert view.type_of(other).kind == "json"
+        assert other not in view.rows

@@ -67,7 +67,7 @@ from typing import TYPE_CHECKING
 from textual.message import Message
 from textual.widget import Widget
 
-from sandroid.core import file_diff, watchlist_store
+from sandroid.core import file_diff, file_inspect, watchlist_store
 from sandroid.core.adb_utils import (
     canonical_device_path,
     device_glob_arg,
@@ -119,6 +119,9 @@ class _RowInfo:
     checked_at: str | None = None  #: last "checked, no change" (ISO)
     #: ``device_clock`` sample of the last pull / check (``off_wall`` etc.)
     device_clock: dict | None = None
+    #: Type of the newest version's main file (``file_inspect.FileType``;
+    #: ``None`` until a first pull).
+    file_type: file_inspect.FileType | None = None
 
 
 #: SQLite files that belong to a database: pulled with it (a WAL-mode write
@@ -405,6 +408,8 @@ class WatchlistView(Widget):
         self._toast_check: set[str] = set()
         #: Paths that got their ``session-start`` pull in this session.
         self._session_baselined: set[str] = set()
+        #: Type of each quick-look copy read so far (``None``: no copy).
+        self._look_types: dict[str, file_inspect.FileType | None] = {}
         #: The monitored app (from the monitor start): its privacy auto-watch.
         self._monitored_package: str | None = None
         #: The session's marks (``lens_shell.Mark``), kept current by the
@@ -444,6 +449,13 @@ class WatchlistView(Widget):
     @property
     def patterns(self) -> list[str]:
         return sorted(self._watched_patterns)
+
+    @property
+    def has_types(self) -> bool:
+        """A local copy has a type: a ★ file's version or a quick look."""
+        return any(i.file_type is not None for i in self._rows.values()) or any(
+            t is not None for t in self._look_types.values()
+        )
 
     @property
     def has_watches(self) -> bool:
@@ -569,6 +581,7 @@ class WatchlistView(Widget):
                 info.state = RowState.BASELINE_ONLY
                 info.detail = f"{len(versions)} version(s) in this session."
                 info.version = versions[-1].name
+                info.file_type = watchlist_store.version_type(versions[-1], path)
             self._rows[path] = info
         for path in list(self._rows):
             if path not in paths:
@@ -821,6 +834,22 @@ class WatchlistView(Widget):
         """A quick-look pull of ``path`` is in flight."""
         return canonical_device_path(path) in self._looking
 
+    def type_of(self, path: str) -> file_inspect.FileType | None:
+        """Type of ``path``'s newest local copy: the newest version of a
+        watched file, else the quick-look copy (``None``: neither yet).
+        """
+        path = canonical_device_path(path)
+        info = self._rows.get(path)
+        if info is not None and info.file_type is not None:
+            return info.file_type
+        if path not in self._look_types:
+            try:
+                record = watchlist_store.quicklook_record(path) or {}
+            except Exception:  # no session results folder (yet)
+                record = {}
+            self._look_types[path] = file_inspect.FileType.from_dict(record.get("type"))
+        return self._look_types[path]
+
     def quick_look(self, path: str, done=None) -> bool:
         """Pull one fresh copy of ``path`` for a look, without watching it.
 
@@ -852,6 +881,7 @@ class WatchlistView(Widget):
 
     def _quick_look_done(self, path: str, error: str | None, done) -> None:
         self._looking.discard(path)
+        self._look_types.pop(path, None)  # read again from the new copy
         if done is not None:
             done(path, error)
 
@@ -1115,6 +1145,7 @@ class WatchlistView(Widget):
                 return latest.name, None
 
         kept = watchlist_store.keep_version(path, record, pulled_at)
+        file_type = file_inspect.FileType.from_dict(record.get("type"))
         pull_seq = timeline_pull(
             path,
             trigger,
@@ -1136,6 +1167,7 @@ class WatchlistView(Widget):
                 facts,
                 kept.dir.name,
                 clock,
+                file_type,
             )
             return kept.dir.name, None
         changed = kept.changed
@@ -1150,6 +1182,7 @@ class WatchlistView(Widget):
             facts,
             kept.dir.name,
             clock,
+            file_type,
         )
         return kept.dir.name, None
 
@@ -1260,6 +1293,7 @@ class WatchlistView(Widget):
                 }
             )
         file_set = _set_summary(path, basename, device, main_local, companion_entries)
+        file_type = file_inspect.identify(current / basename, name=basename)
         return {
             "schema_version": 2,
             "device_path": path,
@@ -1269,6 +1303,7 @@ class WatchlistView(Widget):
             "sha256_match": file_set["match"],
             "companions": companion_entries,
             "set": file_set,
+            "type": file_type.as_dict() if file_type is not None else None,
             "pulled_at": watchlist_store.iso_tz(pulled_at),
             "trigger": trigger,
             "trigger_event_at": (
@@ -1334,6 +1369,7 @@ class WatchlistView(Widget):
         facts: tuple[int | None, str | None] | None = None,
         version: str | None = None,
         clock: dict | None = None,
+        file_type: file_inspect.FileType | None = None,
     ) -> None:
         """Main-thread callback (via ``_post``) applying one pull's outcome."""
         self._pulling.discard(path)
@@ -1355,6 +1391,7 @@ class WatchlistView(Widget):
                 info.size, info.sha256 = facts
             info.version = version or info.version
             info.device_clock = clock or info.device_clock
+            info.file_type = file_type or info.file_type
             # A path watched elsewhere (``l``, the AI tools) is remembered too.
             self._persist_index()
         self._changed([path])

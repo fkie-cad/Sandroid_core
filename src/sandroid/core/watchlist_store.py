@@ -34,6 +34,9 @@ Two different lifetimes, two places:
                    acquisition.json           device path; per member (db, -wal,
                                               -journal) device mtime/size/sha256 and
                                               local sha256; the combined set hash;
+                                              the main file's type (label, kind,
+                                              source: libmagic or sandroid, name
+                                              mismatch; file_inspect.identify);
                                               pull time, trigger, active label,
                                               device_clock (host - device
                                               clock offsets, see
@@ -339,6 +342,20 @@ def version_file(version: Path, path: str) -> Path:
     record = version_record(version) or {}
     name = (record.get("local") or {}).get("file") if record else None
     return version / (name if isinstance(name, str) and name else _main_name(path))
+
+
+def version_type(version: Path, path: str) -> Any:
+    """The :class:`~sandroid.core.file_inspect.FileType` of a version's main
+    file: the ``type`` its ``acquisition.json`` recorded, else (a version
+    kept before types were recorded, or by a caller writing no record) the
+    local copy identified now. ``None`` when there is no copy.
+    """
+    from sandroid.core.file_inspect import FileType, identify
+
+    recorded = FileType.from_dict((version_record(version) or {}).get("type"))
+    if recorded is not None:
+        return recorded
+    return identify(version_file(version, path), name=_main_name(path))
 
 
 def previous_dir(path: str) -> Path:
@@ -867,5 +884,6 @@ __all__ = [
     "version_file",
     "version_record",
     "version_time",
+    "version_type",
     "watchlist_dir",
 ]
