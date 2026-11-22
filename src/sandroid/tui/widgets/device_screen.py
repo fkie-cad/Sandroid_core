@@ -1670,19 +1670,28 @@ class DeviceScreen(Widget, can_focus=False):
 
 
 class DeviceStatus(Static):
-    """One plain-words status line under the phone (no markup)."""
+    """One plain-words status line under the phone (no markup).
+
+    The status words wrap onto a second row in a narrow column (``restart it
+    from Devices (D) to show it here`` is wider than the usual ~34 cells);
+    they are short while the phone is live, so the stream never resizes for
+    them. A hint (a refusal, shown for a few seconds) stays one row.
+    """
 
     DEFAULT_CSS = """
     DeviceStatus {
-        height: 1;
+        height: auto;
+        max-height: 2;
         width: 1fr;
         color: $lens-dim;
-        content-align: center middle;
-        text-wrap: nowrap;
+        text-align: center;
+        text-wrap: wrap;
         text-overflow: ellipsis;
     }
     DeviceStatus.-hint {
+        height: 1;
         color: $lens-warn;
+        text-wrap: nowrap;
     }
     """
 

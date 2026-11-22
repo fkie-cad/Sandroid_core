@@ -60,10 +60,10 @@ class ScreenState(str, Enum):
 
 _STATUS_WORDS: dict[ScreenState, str] = {
     ScreenState.OFF: "off",
-    ScreenState.NO_EXTRA: "install sandroid[screen]",
+    ScreenState.NO_EXTRA: "pip install 'sandroid[screen]'",
     ScreenState.NO_DEVICE: "no device",
-    ScreenState.PHYSICAL: "needs an emulator started by Sandroid",
-    ScreenState.NEEDS_GRPC: "needs an emulator started by Sandroid",
+    ScreenState.PHYSICAL: "physical devices can't be shown yet",
+    ScreenState.NEEDS_GRPC: "restart it from Devices (D) to show it here",
     ScreenState.CONNECTING: "connecting",
     ScreenState.LIVE: "live",
     ScreenState.AUTH_ERROR: "emulator refused the connection",

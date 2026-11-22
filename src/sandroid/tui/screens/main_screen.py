@@ -168,6 +168,36 @@ def inspector_cols(width: int) -> int:
     return max(56, int(width * 0.4))
 
 
+def no_window_launch(serial: str | None) -> tuple[str, str] | None:
+    """``(launch key, AVD)`` when *serial* is an emulator with no window.
+
+    This Sandroid's own launches answer from their launch record (in-process
+    only: ``options.headless``, the per-process ``launch_id``). Others (an
+    earlier Sandroid, another session, by hand) from the qemu command line
+    (``-no-window``; one ``ps`` call, no adb), keyed by serial and process
+    start. Blocking: call it off the UI thread. ``None`` otherwise.
+    """
+    if not serial or not serial.startswith("emulator-"):
+        return None
+    from sandroid.core import emulator
+
+    record = emulator.launch_record(serial)
+    if record is not None:
+        if not (record.get("options") or {}).get("headless"):
+            return None
+        return str(record.get("launch_id") or serial), str(record.get("avd") or "")
+    from sandroid.core.emulator_guard import find_emulator_process
+
+    proc = find_emulator_process(serial)
+    if proc is None:
+        return None
+    cmdline = [str(a) for a in (proc.cmdline() or [])]
+    if "-no-window" not in cmdline:
+        return None
+    key = f"{serial}@{proc.create_time():.0f}"
+    return key, emulator.avd_from_cmdline(cmdline)
+
+
 def chat_rows(height: int, ratio: float) -> int:
     """Chat rows for a left column of ``height`` rows at ``ratio`` (split).
 
@@ -625,6 +655,9 @@ class MainScreen(Screen):
         self._open_order = itertools.count(1)
         self._device_seq = 0
         self._inspector_seq = 0
+        # Launches the column was auto-opened for (see _watch_no_window).
+        self._device_auto_keys: set[str] = set()
+        self._device_watch: tuple | None = None
         # Typing guard (see on_key): monotonic deadline, ignored text.
         self._typing_until = 0.0
         self._typed_ignored = ""
@@ -675,6 +708,7 @@ class MainScreen(Screen):
         # an event, the subscriber calls call_from_thread which blocks waiting
         # for the main thread — but the main thread is stuck in on_mount.
         self.call_later(self._subscribe_to_events)
+        self.call_later(self._watch_no_window)
         logger.debug("[MAIN_SCREEN] on_mount: event subscription deferred")
         self._update_lens_frame()
         self._disable_hidden_lenses()
@@ -1918,6 +1952,130 @@ class MainScreen(Screen):
             update_ui_state("device_screen", {"open": is_open})
         except Exception as exc:
             logger.warning(f"Could not save the device screen state: {exc}")
+
+    # -- auto-open for an emulator with no window ("Show in Sandroid") ---------
+    #
+    # Once the active device is ready (prepared; on change when the prepare
+    # step is off) and it is an emulator running without a window, the column
+    # opens without the focus and without touching the remembered state. Once
+    # per launch: closed with Ctrl+G it stays closed until the next launch.
+
+    def _watch_no_window(self) -> None:
+        """Listen for the active device (UI thread, after mount)."""
+        import weakref
+
+        manager = self._watched_manager()
+        if manager is None:
+            return
+        ref = weakref.ref(self)
+
+        def changed(device, _ref=ref) -> None:
+            screen = _ref()
+            if screen is not None:
+                screen._on_watched_device(device, prepared=False)
+
+        def prepared(device, _result=None, _ref=ref) -> None:
+            screen = _ref()
+            if screen is not None:
+                screen._on_watched_device(device, prepared=True)
+
+        try:
+            manager.on_device_change(changed)
+            manager.on_device_prepared(prepared)
+        except Exception:
+            logger.debug("device screen auto-open: listen failed", exc_info=True)
+            return
+        self._device_watch = (manager, changed, prepared)
+        # Already active (e.g. ``--avd`` before this screen was up).
+        self._on_watched_device(manager.active_device, prepared=True)
+
+    @staticmethod
+    def _watched_manager():
+        """The device manager (the device service's one when it has one)."""
+        try:
+            from sandroid.services import get_device_service
+
+            service = get_device_service()
+            if service.has_device_manager():
+                return service.get_device_manager()
+        except Exception:
+            pass
+        try:
+            from sandroid.core.device_manager import DeviceManager
+
+            return DeviceManager.get()
+        except Exception:
+            logger.debug("device screen auto-open: no device manager", exc_info=True)
+            return None
+
+    def _unwatch_no_window(self) -> None:
+        """Drop the listeners of :meth:`_watch_no_window` (best effort)."""
+        watch, self._device_watch = self._device_watch, None
+        if watch is None:
+            return
+        manager, changed, prepared = watch
+        try:
+            manager.remove_device_prepared_listener(prepared)
+        except Exception:
+            pass
+        try:  # no public removal for change listeners
+            manager._on_device_change_callbacks.remove(changed)
+        except Exception:
+            pass
+
+    def _on_watched_device(self, device, *, prepared: bool) -> None:
+        """A device change or prepare (any thread): check it off the UI thread."""
+        serial = getattr(device, "serial", None) if device is not None else None
+        if not serial or not getattr(device, "is_emulator", False):
+            return
+        if not prepared:
+            try:
+                from sandroid.core import device_prep
+
+                if device_prep.is_enabled():
+                    return  # wait for "prepared" (the device is ready then)
+            except Exception:
+                pass
+        import threading
+
+        threading.Thread(
+            target=self._check_no_window,
+            args=(serial,),
+            name="device-screen-auto-open",
+            daemon=True,
+        ).start()
+
+    def _check_no_window(self, serial: str) -> None:
+        """Worker thread: open the column if *serial* runs with no window."""
+        try:
+            found = no_window_launch(serial)
+        except Exception:
+            logger.debug(f"no-window check of {serial} failed", exc_info=True)
+            return
+        if found is None:
+            return
+        try:
+            self.call_later(self._auto_open_device, serial, *found)
+        except Exception:
+            pass  # the screen or the app is gone
+
+    def _auto_open_device(self, serial: str, key: str, avd: str) -> None:
+        """UI thread: open the column once for launch *key* of *serial*."""
+        if key in self._device_auto_keys or not self.is_attached:
+            return
+        manager = self._device_watch[0] if self._device_watch else None
+        active = getattr(manager, "active_device", None)
+        if getattr(active, "serial", None) != serial:
+            return  # switched away meanwhile; its next ready event decides
+        self._device_auto_keys.add(key)
+        if self._device_open:
+            return
+        self.open_device(False, persist=False)
+        if self._device_open:
+            self._log_to_activity(
+                f"{avd or serial} runs without a window: shown in the Device "
+                "screen (Ctrl+G)."
+            )
 
     # -- focus guard + key routing ---------------------------------------------
     #
@@ -3252,6 +3410,7 @@ class MainScreen(Screen):
 
     def on_unmount(self) -> None:
         """Clean up when the screen is unmounted."""
+        self._unwatch_no_window()
         # Unsubscribe from events
         try:
             from sandroid.core.events import EventBus

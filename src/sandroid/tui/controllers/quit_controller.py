@@ -606,7 +606,31 @@ class QuitController:
             )
             if label:
                 notes.append(f"stops {label}")
+        notes.extend(QuitController._no_window_notes())
         return notes
+
+    @staticmethod
+    def _no_window_notes() -> list[str]:
+        """Emulators this Sandroid started with no window keep running after
+        the quit (every emulator does; these cannot be seen any more).
+        """
+        try:
+            from sandroid.core import emulator
+
+            names = sorted(
+                {
+                    launch.avd or launch.serial
+                    for launch in emulator.launches()
+                    if launch.options.headless and launch.alive
+                }
+            )
+        except Exception:
+            logger.debug("quit notes: emulator launches failed", exc_info=True)
+            return []
+        return [
+            f"leaves {name} running without a window (stop it from Devices, D)"
+            for name in names
+        ]
 
     def force_exit(self) -> None:
         """Exit the application, cleaning up any active sessions.

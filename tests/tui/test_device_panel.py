@@ -357,7 +357,9 @@ async def test_controls_and_status_line(fake) -> None:
         dev.set_state(ScreenState.GONE, "killed")
         await until(pilot, lambda: str(status.render()) == "emulator gone")
         dev.set_state(ScreenState.NO_EXTRA, "")
-        await until(pilot, lambda: str(status.render()) == "install sandroid[screen]")
+        await until(
+            pilot, lambda: str(status.render()) == "pip install 'sandroid[screen]'"
+        )
         dev.set_state(ScreenState.LIVE, "")
         await until(pilot, lambda: str(status.render()) == "live")
         dev.stats["fps"] = 0.0
@@ -416,6 +418,258 @@ async def test_open_state_is_remembered_and_restored(fake) -> None:
         await until(
             pilot, lambda: load_ui_state().get("device_screen") == {"open": False}
         )
+
+
+def test_status_words_say_what_to_do() -> None:
+    from sandroid.services.device_screen_service import status_text
+
+    assert status_text(ScreenState.NEEDS_GRPC) == (
+        "restart it from Devices (D) to show it here"
+    )
+    assert status_text(ScreenState.PHYSICAL) == "physical devices can't be shown yet"
+    assert status_text(ScreenState.NO_EXTRA) == "pip install 'sandroid[screen]'"
+    assert status_text(ScreenState.GONE) == "emulator gone"
+    assert status_text(ScreenState.LIVE, "30 fps") == "live · 30 fps"
+
+
+async def test_long_status_words_wrap_instead_of_being_cut(fake) -> None:
+    """The NEEDS_GRPC words are wider than the column: two rows, all words."""
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        dev = await _open(pilot, ms)
+        status = ms.query_one("#device-status", ds.DeviceStatus)
+        words = "restart it from Devices (D) to show it here"
+        assert status.region.width < len(words)  # the usual ~34 cells
+        dev.set_state(ScreenState.NEEDS_GRPC, "emulator-5560: no endpoint")
+        await until(pilot, lambda: status.region.height == 2)
+        box = Region(0, 0, status.size.width, status.size.height)
+        shown = " ".join(line.text.strip() for line in status.render_lines(box))
+        assert shown == words
+        dev.set_state(ScreenState.LIVE, "")
+        await until(pilot, lambda: status.region.height == 1)
+        # A refusal hint stays one row (the live phone never shrinks for it).
+        dev.show_hint("pasting is off while Tracking or Record runs")
+        await settle(pilot)
+        assert status.region.height == 1
+
+
+# --------------------------------------------------------------------------
+# auto-open for an emulator with no window ("Show in Sandroid")
+# --------------------------------------------------------------------------
+
+
+class FakeManager:
+    """The DeviceManager listener surface the auto-open uses."""
+
+    def __init__(self) -> None:
+        self.active_device = None
+        self._on_device_change_callbacks: list = []
+        self.prepared: list = []
+
+    def on_device_change(self, cb) -> None:
+        self._on_device_change_callbacks.append(cb)
+
+    def on_device_prepared(self, cb) -> None:
+        self.prepared.append(cb)
+
+    def remove_device_prepared_listener(self, cb) -> bool:
+        self.prepared.remove(cb)
+        return True
+
+    def fire_prepared(self, device) -> None:
+        """Like the prepare worker: from another thread."""
+        thread = threading.Thread(
+            target=lambda: [cb(device, None) for cb in list(self.prepared)]
+        )
+        thread.start()
+        thread.join()
+
+    def fire_change(self, device) -> None:
+        thread = threading.Thread(
+            target=lambda: [cb(device) for cb in list(self._on_device_change_callbacks)]
+        )
+        thread.start()
+        thread.join()
+
+
+@pytest.fixture
+def watch(monkeypatch):
+    """A fake device manager + launches ``{serial: (launch key, AVD)}``."""
+    from sandroid.tui.screens import main_screen
+
+    manager = FakeManager()
+    launches: dict[str, tuple[str, str]] = {}
+    checked: list[str] = []
+
+    def fake_no_window(serial):
+        found = launches.get(serial)
+        checked.append(serial)
+        return found
+
+    monkeypatch.setattr(MainScreen, "_watched_manager", staticmethod(lambda: manager))
+    monkeypatch.setattr(main_screen, "no_window_launch", fake_no_window)
+    return SimpleNamespace(manager=manager, launches=launches, checked=checked)
+
+
+def _emu(serial: str = "emulator-5560"):
+    return SimpleNamespace(serial=serial, is_emulator=True)
+
+
+async def _checked(pilot, watch, n: int) -> None:
+    """The n-th check ran and its UI step (if any) is done."""
+    await until(pilot, lambda: len(watch.checked) >= n)
+    await settle(pilot)
+
+
+async def test_no_window_launch_opens_the_column_once_per_launch(fake, watch) -> None:
+    from sandroid.config.ui_state import load_ui_state
+
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        await until(pilot, lambda: watch.manager.prepared)
+        focused = ms.focused
+        device = _emu()
+        watch.manager.active_device = device
+        watch.launches["emulator-5560"] = ("launch-1", "SanDroid_API35_Dev5")
+        watch.manager.fire_prepared(device)
+        await until(pilot, lambda: ms.device_is_open and is_shown(_col(ms)))
+        await settle(pilot)
+        # Opened without the focus, and not remembered as the user's choice.
+        assert ms.focused is focused
+        assert not ms.device_has_focus
+        assert "device_screen" not in load_ui_state()
+
+        # Ready again (a snapshot load, back from another device): no-op.
+        n = len(watch.checked)
+        watch.manager.fire_prepared(device)
+        await _checked(pilot, watch, n + 1)
+        assert ms.device_is_open
+
+        # The user closes it (Ctrl+G focuses, Ctrl+G closes): stays closed.
+        await pilot.press("ctrl+g")
+        await settle(pilot)
+        await pilot.press("ctrl+g")
+        await until(pilot, lambda: not ms.device_is_open)
+        n = len(watch.checked)
+        watch.manager.fire_prepared(device)
+        await _checked(pilot, watch, n + 1)
+        assert not ms.device_is_open
+
+        # The next no-window launch (a new launch id) opens it again.
+        watch.launches["emulator-5560"] = ("launch-2", "SanDroid_API35_Dev5")
+        watch.manager.fire_prepared(device)
+        await until(pilot, lambda: ms.device_is_open)
+        assert not ms.device_has_focus
+
+
+async def test_windowed_launch_does_not_open_the_column(fake, watch) -> None:
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        await until(pilot, lambda: watch.manager.prepared)
+        device = _emu()
+        watch.manager.active_device = device
+        watch.manager.fire_prepared(device)  # no entry: a window (or no record)
+        await _checked(pilot, watch, 1)
+        assert not ms.device_is_open
+        assert fake.calls == []  # nothing mounted, no service touched
+        # A physical device is never checked.
+        phone = SimpleNamespace(serial="R58M123", is_emulator=False)
+        watch.manager.active_device = phone
+        watch.manager.fire_prepared(phone)
+        await settle(pilot)
+        assert watch.checked == ["emulator-5560"]
+
+
+async def test_change_event_opens_when_the_prepare_step_is_off(fake, watch) -> None:
+    """Without the prepare step a device change is the ready signal; a
+    launch of a device that is no longer active is ignored.
+    """
+    from sandroid.core import device_prep
+
+    assert not device_prep.is_enabled()
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        await until(pilot, lambda: watch.manager._on_device_change_callbacks)
+        watch.launches["emulator-5562"] = ("launch-9", "Other")
+        watch.manager.active_device = _emu("emulator-5554")  # switched away
+        watch.manager.fire_change(_emu("emulator-5562"))
+        await _checked(pilot, watch, 1)
+        assert not ms.device_is_open
+        device = _emu("emulator-5562")
+        watch.manager.active_device = device
+        watch.manager.fire_change(device)
+        await until(pilot, lambda: ms.device_is_open)
+        assert not ms.device_has_focus
+    # Unmounted: the listeners are gone.
+    assert watch.manager.prepared == []
+    assert watch.manager._on_device_change_callbacks == []
+
+
+def test_no_window_launch_reads_the_record_then_the_command_line(
+    monkeypatch,
+) -> None:
+    from sandroid.core import emulator, emulator_guard
+    from sandroid.tui.screens.main_screen import no_window_launch
+
+    records = {
+        "emulator-5560": {
+            "launch_id": "abc",
+            "avd": "Dev5",
+            "options": {"headless": True},
+        },
+        "emulator-5562": {"launch_id": "def", "avd": "Dev6", "options": {}},
+    }
+    monkeypatch.setattr(emulator, "launch_record", records.get)
+    proc = SimpleNamespace(
+        cmdline=lambda: ["qemu", "-avd", "Hand", "-no-window", "-port", "5564"],
+        create_time=lambda: 1700000000.4,
+    )
+    procs = {"emulator-5564": proc}
+    monkeypatch.setattr(emulator_guard, "find_emulator_process", procs.get)
+    assert no_window_launch("emulator-5560") == ("abc", "Dev5")
+    assert no_window_launch("emulator-5562") is None  # windowed: no ps either
+    # No record (an earlier Sandroid, by hand): the qemu command line.
+    assert no_window_launch("emulator-5564") == ("emulator-5564@1700000000", "Hand")
+    assert no_window_launch("emulator-5566") is None
+    assert no_window_launch("R58M123") is None
+    assert no_window_launch(None) is None
+
+
+def test_quit_notes_name_emulators_left_without_a_window(monkeypatch) -> None:
+    """Quitting leaves emulators running: the dialog names the windowless
+    ones Sandroid started (nothing else would show them).
+    """
+    from sandroid.core import emulator
+    from sandroid.tui.controllers.quit_controller import QuitController
+
+    def launch(avd, headless, alive=True):
+        return SimpleNamespace(
+            avd=avd,
+            serial="emulator-5560",
+            options=SimpleNamespace(headless=headless),
+            alive=alive,
+        )
+
+    monkeypatch.setattr(
+        emulator,
+        "launches",
+        lambda: [
+            launch("SanDroid_API35_Dev5", True),
+            launch("Windowed", False),
+            launch("Stopped", True, alive=False),
+        ],
+    )
+    line = (
+        "leaves SanDroid_API35_Dev5 running without a window (stop it from Devices, D)"
+    )
+    assert QuitController._no_window_notes() == [line]
+    assert line in QuitController._quit_notes()
+    monkeypatch.setattr(emulator, "launches", list)
+    assert QuitController._no_window_notes() == []
 
 
 async def test_geometry_retry_is_bounded_and_stops_when_the_column_closes(
