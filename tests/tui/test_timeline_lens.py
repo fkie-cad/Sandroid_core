@@ -7,6 +7,7 @@ the fakes go into ``sys.modules`` for one test. The last tests use the real
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -287,7 +288,7 @@ async def test_tail_load_of_100k_lines_paints_in_under_a_second(
         assert lens.following
         assert lens.cursor_row.seq == 100_000
         strip = lens.view.render_line(lens.view.scrollable_content_region.height - 1)
-        assert "MODIFY" in "".join(seg.text for seg in strip)
+        assert "file       modify databases" in "".join(seg.text for seg in strip)
         # The older page is announced on the top row.
         top = lens.strip_for(0, 120)
         assert "older lines on disk" in "".join(seg.text for seg in top)
@@ -444,7 +445,9 @@ def _mixed() -> list[dict]:
 
 
 async def test_row_columns_never_run_together(install_fakes) -> None:
-    """F4: full-width src/kind/actor values are still separated by a gap."""
+    """F4: a full-width type word is still separated from the summary; the
+    kind and actor columns are gone (the type word and summary say it).
+    """
     import re
 
     install_fakes(
@@ -461,17 +464,21 @@ async def test_row_columns_never_run_together(install_fakes) -> None:
         def text(y: int, width: int) -> str:
             return "".join(seg.text for seg in lens.strip_for(y, width))
 
-        # >= 100 cols: delta, src, kind, actor, summary.
-        # >= 100 cols: delta, type word, kind, actor, summary.
-        assert re.search(r"\.\d{3} +system +policy +sandr… +FIRST", text(0, 160))
-        assert re.search(r"\+\S+ +system +play-result +sandr… +SECOND", text(1, 160))
-        # 80..99 cols: no actor column.
-        assert re.search(r"\+\S+ +system +play-result +SECOND", text(1, 90))
-        # < 80 cols: no delta column either.
-        assert re.search(r"\.\d{3} +system +play-result +SECOND", text(1, 70))
+        # >= 80 cols: time, delta, type word, summary.
+        assert re.search(r"\.\d{3} +system +FIRST", text(0, 160))
+        assert re.search(r"\+\S+ +system +SECOND", text(1, 160))
+        assert re.search(r"\+\S+ +system +SECOND", text(1, 90))
+        # < 80 cols: no delta column.
+        assert re.search(r"\.\d{3} +system +SECOND", text(1, 70))
         for width in (160, 90, 70):
-            assert "systempolicy" not in text(0, width)
-            assert "play-resultsandr" not in text(1, width)
+            assert "sandr" not in text(0, width)
+            assert "play-result" not in text(1, width)
+
+        lens._rows = lens._rows[:1] + [
+            lens._rows[1]._replace(src="shot", kind="manual", summary="x")
+        ]
+        lens._strips.clear()
+        assert re.search(r"\+\S+ +screenshot x", text(1, 160))
 
 
 async def test_separators_hidden_rows_and_N(install_fakes) -> None:
@@ -490,15 +497,15 @@ async def test_separators_hidden_rows_and_N(install_fakes) -> None:
             strip = lens.strip_for(vi + lens._display_offset(), 140)
             return "".join(seg.text for seg in strip)
 
-        assert "snapshot 'clean' · world 1" in text(4)
-        assert "clock epoch 2 · clock jump" in text(6)
+        assert re.search(r"snapshot +'clean' · world 1", text(4))
+        assert re.search(r"clock +epoch 2 · jump", text(6))
         assert "Section 1 'cookies'" in text(7)
-        assert "replay started · Play 'login'" in text(8)
+        assert re.search(r"replay +started · Play 'login'", text(8))
         for seq in (4, 6, 7, 8):  # plain words: no symbols, no rule line
             assert not set(text(seq)) & set("⟲⏱▶▷◉⚑─⇢↓↑‖")
         assert "reconnected +1.0s" in text(10)
-        assert text(12)[3] == "!"  # warn flag in the gutter
-        assert "│" in text(9)[:4]  # inside Section 1
+        assert "!" not in text(12)[:4]  # the warn colour says it, no symbol
+        assert "│" in text(9)[:2]  # inside Section 1
         lens.app.notify = lambda *a, **k: None
         await pilot.press("N")
         assert {2, 3, 11} <= {r.seq for r in lens.visible_rows}
@@ -1919,8 +1926,10 @@ async def test_file_bursts_fold_into_one_row_and_enter_or_a_click_opens_them(
         assert [r.seq for r in lens.display_rows] == [1, 2, 7, 8]
         assert len(lens.visible_rows) == 8  # the rows keep every line
         text = _row_text(lens, 1)
-        assert (
-            "file · org.x · 5 changes (3 modify, 2 create) in cache2, databases" in text
+        # The type column says "file"; two apps are in view, so it names one.
+        assert re.search(
+            r"file +org\.x · 5 changes \(3 modify, 2 create\) in cache2, databases",
+            text,
         )
         # Enter (inspect) on the fold opens it instead of the Inspector.
         lens._cursor = 1
@@ -1948,7 +1957,7 @@ async def test_file_bursts_fold_into_one_row_and_enter_or_a_click_opens_them(
         lens.release_pending(now=time.time() + 1)
         # (late, behind the request: it joins com.y's single row into a burst)
         assert [r.seq for r in lens.display_rows] == [1, 2, 7, 8]
-        assert "file · com.y · 2 changes" in _row_text(lens, 2)
+        assert re.search(r"file +com\.y · 2 changes", _row_text(lens, 2))
         # ... and the hidden rows (N) still work: a clock sample shows up and
         # splits the burst it lies in.
         lens.insert_rows(
@@ -2402,10 +2411,10 @@ def test_rows_show_no_leading_symbols_and_failed_runs_say_so() -> None:
     assert "→" not in text[1]
     assert "click #5" in text[2]
     assert "✓" not in text[2]
-    assert "recording started · login" in text[3]
-    assert "replay started · login" in text[4]
-    assert "replay finished · 3 changed" in text[5]
-    assert "replay failed · adb gone" in text[6]
+    assert re.search(r"recording +started · login", text[3])
+    assert re.search(r"replay +started · login", text[4])
+    assert re.search(r"replay +finished · 3 changed", text[5])
+    assert re.search(r"replay +failed · adb gone", text[6])
     from sandroid.tui.themes import DEFAULT_LENS
 
     body = [s for s in _segments(lens, 5) if "failed" in s.text][0]
@@ -2429,7 +2438,7 @@ def test_masked_and_uncertain_lines_use_words_and_colour_not_symbols(
     assert " masked " in masked
     assert "▒" not in masked
     assert "~" not in uncertain[:6]
-    time_seg = _segments(lens, 1)[2]
+    time_seg = next(s for s in _segments(lens, 1) if re.search(r"\d\d\.\d{3}", s.text))
     assert time_seg.style.color.triplet.hex == DEFAULT_LENS.warn
 
 
@@ -2452,7 +2461,7 @@ def test_a_masked_row_never_shows_the_typed_text(monkeypatch) -> None:
     lens._apply_rows([row], 0)
     monkeypatch.setattr(tl, "should_mask_ui", lambda: True)
     assert "hunter22" not in _row_text(lens, 0)
-    assert "typed 8 chars" in _row_text(lens, 0)
+    assert re.search(r"typed +masked 8 chars into", _row_text(lens, 0))
     monkeypatch.setattr(tl, "should_mask_ui", lambda: False)
     plain = TimelineLens()
     plain._apply_rows([row], 0)

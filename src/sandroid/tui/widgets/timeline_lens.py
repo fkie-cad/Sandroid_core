@@ -3,12 +3,21 @@
 One full-width, virtual list of every line the session timeline
 (``sandroid.core.timeline``, ``<device folder>/timeline.jsonl``) holds:
 file events, monitor notes, clock samples, snapshot loads, labels, runs,
-Tracking input, screenshots and network flows -- each line one row::
+Tracking input, screenshots and network flows -- each line one row in one
+grid (time, time since the row above, type word, summary)::
 
-       10:42:07.123 +12ms  file       modify  app    MODIFY databases/app.db · main
-       10:42:08.004 +881ms tap                user   tap Login button
-       10:42:09.900        snapshot loaded · world 3 · snapshot/load 'clean'
-       10:42:10.200        Section 7 'Accept cookies'
+     10:42:07.123 +12ms  file       modify databases/app.db · main
+     10:42:08.004 +881ms tap        'Login' (Button)
+     10:42:09.900 +1.8s  snapshot   'clean' loaded · world 3
+     10:42:10.200 +300ms Section 7 'Accept cookies'
+
+**Each fact once.** There is no kind or actor column: the type word says
+what a line is and the summary says the rest, so a summary's leading type
+word goes (``screenshot · screen change #3`` reads ``screenshot  screen
+change #3``; ``row_summary``). A folded file burst names its app only while
+more than one app is in view. The row count lives in the caption; the chip
+row above the type bar shows only while a filter, hidden types or a banner
+have something to say.
 
 **Types.** The type column shows plain words (``tap``, ``typed``, ``screen``,
 ``screenshot``, ``request``, ``file``, ``clock`` ...) from the module-level
@@ -50,8 +59,11 @@ moving up or clicking a row above the newest stops that (recording goes on),
 live``.
 
 **Rows.** Separators (world change, epoch change, sections and notes, runs,
-restarts, Tracking, interventions) are full-width rows that survive
-structured filters. ``clock/sample`` lines, ``*/count`` lines and a
+restarts, Tracking, interventions) survive structured filters and sit in the
+same grid: world, run and section rows are a band (bold on a faint tint of
+their colour), the others plain rows in their colour. Warnings and errors
+are said by colour; the left edge holds only the section-depth bars (none
+without sections). ``clock/sample`` lines, ``*/count`` lines and a
 ``device/lost`` that the same device's ``device/connect`` follows within 5 s
 are hidden until ``N``.
 
@@ -323,7 +335,10 @@ def row_from_line(line: dict, offset: int | None = None) -> Row:
         err = float(line.get("t_err_ms") or 0)
     except (TypeError, ValueError):
         err = 0.0
-    if line.get("clk", "host") != "host" or err > 100:
+    # A device time converted to host time is uncertain only when its error
+    # is large (or unknown); a 5 ms conversion reads as an ordinary time.
+    converted = line.get("clk", "host") != "host"
+    if err > 100 or (converted and line.get("t_err_ms") is None):
         flags += "~"
     n = None
     if data is not None:
@@ -447,12 +462,13 @@ _ST_SPEC: dict[str, tuple[str, dict[str, Any]]] = {
     "masked": ("muted", {"italic": True}),
     "uncertain": ("warn", {}),
     "world": ("accent", {"bold": True}),
-    "epoch": ("warn", {}),
+    "epoch": ("muted", {}),
     "label": ("title", {"bold": True}),
     "run": ("ok", {"bold": True}),
     "resume": ("muted", {"bold": True}),
-    "tracking": ("ok", {"bold": True}),
-    "intervention": ("warn", {"bold": True}),
+    "tracking": ("muted", {}),
+    "intervention": ("warn", {}),
+    "step": ("user", {"bold": True}),
     "note": ("dim", {"italic": True}),
     "fold": ("muted", {}),
 }
@@ -690,6 +706,71 @@ def _run_text(row: Row, summary: str) -> str:
 
 _sync_styles()
 
+#: Separators drawn as a band (bold text on a faint tint of their colour);
+#: the other separators are ordinary rows in their colour.
+_BAND = frozenset({"world", "run", "label"})
+#: Band tints for the palette of ``_ST`` (style name -> background).
+_BAND_CACHE: dict[str, Style | None] = {}
+#: A count the core writes into a coalesced files summary (``main``, the times
+#: sign, ``4``); the row says ``· 4 times`` instead.
+_TIMES_MARK = re.compile(r"\s*\u00d7\d[\d,]*")
+#: ``'Search' (Search)``: a name that repeats its class.
+_SAME_NAME = re.compile(r"'([^']+)' \(\1\)")
+#: The uppercase kind words a files summary starts with (``MODIFY ATTRS x``).
+_UPPER_LEAD = re.compile(r"^(?:[A-Z_]{3,}\s+)+")
+
+
+def _band(name: str) -> Style | None:
+    """The faint background of a band separator (``world`` / ``run`` ...)."""
+    pal = lens_palette()
+    if _ST_PALETTE[0] is not pal:
+        _sync_styles()
+        _BAND_CACHE.clear()
+    if name in _BAND_CACHE:
+        return _BAND_CACHE[name]
+    from textual.color import Color
+
+    token = _ST_SPEC.get(name, ("accent", {}))[0]
+    try:
+        color = Color.parse(pal.bg).blend(Color.parse(getattr(pal, token)), 0.12)
+        style: Style | None = Style(bgcolor=color.hex)
+    except Exception:
+        style = None
+    _BAND_CACHE[name] = style
+    return style
+
+
+def row_summary(src: str, kind: str, summary: str, word: str) -> str:
+    """A summary as its row shows it, next to the type word ``word``.
+
+    View only (the Inspector and the report keep the line as written). Each
+    fact once: a leading type word (``screenshot · screen change #3``,
+    ``clock jump``, ``device connected``) goes, the type column says it; a
+    files line's kind words read lower-case (``modify cache2/x``) and lose
+    the core's times-sign count (the row adds ``· 4 times``); ``'X' (X)`` says the name
+    once; ``1 chars`` reads ``1 char``.
+    """
+    text = _plain_summary(summary)
+    if src == "files":
+        lead = _UPPER_LEAD.match(text)
+        if lead:
+            text = lead.group(0).lower() + text[lead.end() :]
+        text = _TIMES_MARK.sub("", text)
+        if kind == "pull" and not text.startswith("pull"):
+            text = f"pulled {text}"  # older lines left the verb to a column
+    for lead_word in dict.fromkeys((word, src)):
+        if not lead_word:
+            continue
+        n = len(lead_word)
+        if text[:n].lower() == lead_word.lower() and len(text) > n:
+            rest = text[n:]
+            stripped = rest.lstrip(" ·")
+            if rest[:1] in (" ", "·") and stripped:
+                text = stripped
+                break
+    text = _SAME_NAME.sub(r"'\1'", text)
+    return re.sub(r"\b1 chars\b", "1 char", text)
+
 
 def format_delta(seconds: float) -> str:
     """``+12ms`` / ``+1.4s`` / ``+3m`` / ``+2h`` (``-`` for a step back)."""
@@ -702,6 +783,17 @@ def format_delta(seconds: float) -> str:
     if s < 3600:
         return f"{sign}{int(s // 60)}m"
     return f"{sign}{int(s // 3600)}h"
+
+
+def _span_text(seconds: float) -> str:
+    """``12 s`` / ``1:49`` / ``1:02:03``."""
+    secs = max(0, int(seconds))
+    if secs < 60:
+        return f"{secs} s"
+    hours, rest = divmod(secs, 3600)
+    if hours:
+        return f"{hours}:{rest // 60:02d}:{rest % 60:02d}"
+    return f"{rest // 60}:{rest % 60:02d}"
 
 
 def _clock(t: float) -> str:
@@ -957,7 +1049,17 @@ class TypeBar(Widget, can_focus=True):
             lines[0].append("no types yet", style=_ST["dim"])
         if not lines[1].cell_len:
             return lines[0]
-        return Text("\n").join(lines)
+        # Cut each line to the width on its own: a joined Text would wrap the
+        # first line and push the app line out of the two rows.
+        width = max(1, self.content_region.width or self.size.width or 80)
+        for line in lines:
+            line.truncate(width, overflow="ellipsis")
+            if line.plain.endswith(" ·…") or line.plain.endswith(" · …"):
+                line.right_crop(3 if line.plain.endswith(" ·…") else 4)
+                line.append("…", style=_ST["dim"])
+        joined = Text("\n").join(lines)
+        joined.no_wrap = True
+        return joined
 
     def item_at(self, x: int, y: int = 0) -> int | None:
         for line, x0, x1, k in self._hits:
@@ -2175,21 +2277,28 @@ class TimelineLens(Vertical):
         return stats
 
     def _fold_text(self, fold: _Fold) -> str:
-        """The folded row's text (``file · org.x · 214 changes …``)."""
+        """The folded row's text after its ``file`` type word (``org.x · 214
+        changes (88 modify, 61 create, 65 other) in cache2, databases``); the
+        app is left out while it is the only one in view.
+        """
         stats = self._fold_stats(fold)
         ranked = sorted(stats.get("a", {}).items(), key=lambda kv: (-kv[1], kv[0]))
         if fold.kind == "burst":
             kinds = ", ".join(f"{n:,} {kind}" for kind, n in ranked[:3])
-            if len(ranked) > 3:
-                kinds += " …"
+            rest = sum(n for _kind, n in ranked[3:])
+            if rest:
+                kinds += f", {rest:,} other"
             folders = sorted(stats.get("b", {}).items(), key=lambda kv: (-kv[1], kv[0]))
             where = ", ".join(name for name, _n in folders[:3] if name)
-            text = "file · "
-            if fold.pkg:
+            text = ""
+            if fold.pkg and self._names_apps():
                 text += f"{fold.pkg} · "
             text += f"{fold.n:,} changes ({kinds})"
             if where:
                 text += f" in {where}"
+            head, last = self._by_seq.get(fold.head), self._by_seq.get(fold.last)
+            if head is not None and last is not None and last.t - head.t >= 10:
+                text += f" · over {_span_text(last.t - head.t)}"
             return text + (" · Enter folds" if fold.open else "")
         keys = self._span_keys.get(fold.number or -1) or [None, None, "", None]
         span = self._spans.get(fold.number or -1)
@@ -2217,6 +2326,10 @@ class TimelineLens(Vertical):
         lines = f"{n:,} line{'s' if n != 1 else ''}"
         text = f"{word} {fold.number}{name} · {dur} · {lines}"
         return text + (f" ({types})" if types else "")
+
+    def _names_apps(self) -> bool:
+        """Rows name their app: more than one app is in view."""
+        return self.app_pick is None and len(self._pkg_counts) > 1
 
     def _header_index(self, fold: _Fold) -> int | None:
         pos = self._row_pos(fold.head)
@@ -2360,11 +2473,21 @@ class TimelineLens(Vertical):
             fold = self._folds.get(self._rows[~v].seq)
             if fold is None:
                 return Strip.blank(width)
-            cache_key = ("fold", fold.head, fold.n, fold.open, width, selected, vi)
+            cache_key = (
+                "fold",
+                fold.head,
+                fold.n,
+                fold.open,
+                width,
+                selected,
+                vi,
+                self._bars(),
+                self._names_apps(),
+            )
         else:
             row = self._rows[v]
             revealed = row.seq == self._revealed
-            cache_key = (row.seq, width, selected, revealed, vi)
+            cache_key = (row.seq, width, selected, revealed, vi, self._bars())
         strip = self._strips.get(cache_key)
         if strip is None:
             if v < 0:
@@ -2419,15 +2542,73 @@ class TimelineLens(Vertical):
             return last.t
         return self._rows[~v].t
 
-    def _gutter(self, row: Row) -> tuple[str, str]:
-        """The flag column: ``!`` for a warning / error line (an uncertain
-        device time colours the time cell, a masked line says "masked").
+    def _bars(self) -> int:
+        """Cells of the label-depth bars: none without sections, else one
+        per nesting level (at most 3).
         """
-        if row.level == "error":
-            return "!", "error"
-        if row.level == "warn":
-            return "!", "warn"
-        return " ", "gutter"
+        if not self._spans:
+            return 0
+        return min(3, 1 + max(int(span[2] or 0) for span in self._spans.values()))
+
+    def _lead(
+        self,
+        vi: int,
+        t: float,
+        bars: int,
+        depth: int,
+        bg: Style | None,
+        dim: bool,
+        uncertain: bool,
+    ) -> list[Segment]:
+        """The fixed head of a row: depth bars, the time (its hour and minute
+        dimmed while they repeat the row above), a gap.
+        """
+
+        def st(style: Style) -> Style:
+            return style + bg if bg is not None else style
+
+        segments: list[Segment] = []
+        if bars:
+            segments.append(
+                Segment(("│" * min(depth, bars)).ljust(bars), st(_ST["gutter"]))
+            )
+        segments.append(Segment(" ", st(_ST["gutter"])))
+        clock = _clock(t)
+        if uncertain:
+            segments.append(Segment(clock + " ", st(_ST["uncertain"])))
+            return segments
+        main = _ST["dim"] if dim else _ST["time"]
+        prev = self._prev_t(vi)
+        same = prev is not None and _clock(prev)[:6] == clock[:6]
+        if same:
+            segments.append(Segment(clock[:6], st(_ST["dim"])))
+            segments.append(Segment(clock[6:] + " ", st(main)))
+        else:
+            segments.append(Segment(clock + " ", st(main)))
+        return segments
+
+    def _delta(self, vi: int, t: float) -> str:
+        """The time since the row above (blank under 10 ms or for the first)."""
+        prev = self._prev_t(vi)
+        if prev is None or abs(t - prev) < 0.01:
+            return ""
+        return format_delta(t - prev)
+
+    def _sep_word(self, row: Row, sep: str) -> str:
+        """The type word of a separator row (``""``: its text starts in the
+        type column, a section's ``Section 3 'x'`` says what it is).
+        """
+        if sep == "label":
+            return ""
+        if sep == "epoch":
+            return "clock"
+        if sep == "run":
+            if row.kind == "step":
+                return "step"
+            return "recording" if row.kind.startswith("record") else "replay"
+        if sep in ("resume", "intervention"):
+            return "system"
+        return type_word(row.src, row.kind)
 
     def _masked(self, row: Row) -> bool:
         return row.sensitive and should_mask_ui() and row.seq != self._revealed
@@ -2450,6 +2631,9 @@ class TimelineLens(Vertical):
     def _render_row(self, vi: int, width: int, selected: bool) -> Strip:
         index = self._view[vi]
         row = self._rows[index]
+        sep = row.sep or ("epoch" if self._epoch_sep(index) else "")
+        if sep:
+            return self._render_separator(vi, row, sep, width, selected)
         typed, tint = type_style(row.src, row.kind)
         bg = _BG_SEL if selected else tint
         spec = _type_spec(row.src, row.kind)
@@ -2457,56 +2641,30 @@ class TimelineLens(Vertical):
 
         def st(name: str) -> Style:
             style = typed if name == "text" and typed is not None else _ST[name]
-            if dim and name in ("time", "kind", "actor"):
-                style = _ST["dim"]
             return style + bg if bg is not None else style
 
-        segments: list[Segment] = []
-        depth = min(self._depth_at(row.t), 3)
-        flag, flag_style = self._gutter(row)
-        # Fixed columns: up to 3 label-depth bars, then the flag, then a gap.
-        segments.append(Segment(("│" * depth).ljust(3), st("gutter")))
-        segments.append(Segment(flag + " ", st(flag_style)))
-        # An uncertain device time (converted, or a large error) colours the
-        # time cell instead of a symbol.
-        time_style = st("uncertain") if "~" in row.flags else st("time")
-        segments.append(Segment(_clock(row.t) + " ", time_style))
-        used = 4 + 1 + 13
-        sep = row.sep or ("epoch" if self._epoch_sep(index) else "")
-        if sep:
-            text = self._separator_text(row, sep)
-            body = _fit(text, max(0, width - used))
-            if sep == "run" and _run_failed(row):
-                unchecked = (row.data or {}).get("result") == "unchecked"
-                sep = "warn" if unchecked else "error"
-            segments.append(Segment(body, st(sep)))
-            return Strip(segments).adjust_cell_length(width, bg)
+        bars = self._bars()
+        segments = self._lead(
+            vi, row.t, bars, self._depth_at(row.t), bg, dim, "~" in row.flags
+        )
+        used = bars + 1 + 13
         if width >= 80:
-            prev = self._prev_t(vi)
-            delta = format_delta(row.t - prev) if prev is not None else ""
-            segments.append(Segment(_fit(delta, 6) + " ", st("delta")))
+            segments.append(Segment(_fit(self._delta(vi, row.t), 6) + " ", st("delta")))
             used += 7
-        # Every column ends in a gap: a full-width value ("screenshot",
-        # "record-start") must never run into the next one.
+        # Every column ends in a gap: a full-width word ("screenshot") must
+        # never run into the summary.
+        word = type_word(row.src, row.kind)
         word_style = type_word_style(row.src, row.kind)
         segments.append(
             Segment(
-                _fit(type_word(row.src, row.kind), 10) + " ",
-                word_style + bg if bg is not None else word_style,
+                _fit(word, 10) + " ", word_style + bg if bg is not None else word_style
             )
         )
-        kind = "" if spec.get("kind") is False else row.kind.replace("_", " ")
-        masked = self._masked(row)
-        if masked:
-            kind = "masked"
-        segments.append(
-            Segment(_fit(kind, 11) + " ", st("masked") if masked else st("kind"))
-        )
-        used += 23
-        if width >= 100:
-            segments.append(Segment(_fit(row.actor, 6) + " ", st("actor")))
+        used += 11
+        if self._masked(row):
+            segments.append(Segment("masked ", st("masked")))
             used += 7
-        summary = _plain_summary(self._shown_summary(row))
+        summary = row_summary(row.src, row.kind, self._shown_summary(row), word)
         if row.seq in self._open_members:
             summary = "  " + summary
         if row.n:
@@ -2522,21 +2680,68 @@ class TimelineLens(Vertical):
         segments.append(Segment(_fit(summary, max(0, width - used)), text_style))
         return Strip(segments).adjust_cell_length(width, bg)
 
-    def _render_fold(self, vi: int, fold: _Fold, width: int, selected: bool) -> Strip:
-        head = self._by_seq.get(fold.head)
-        if head is None:
-            return Strip.blank(width)
-        bg = _BG_SEL if selected else None
+    def _render_separator(
+        self, vi: int, row: Row, sep: str, width: int, selected: bool
+    ) -> Strip:
+        """A separator in the row grid: world, run and section rows are a
+        band (bold, a faint tint of their colour); the others are rows in
+        their colour.
+        """
+        style_name = sep
+        if sep == "run" and _run_failed(row):
+            unchecked = (row.data or {}).get("result") == "unchecked"
+            style_name = "warn" if unchecked else "error"
+        elif sep == "run" and row.kind == "step":
+            style_name = "step"
+        bg = _BG_SEL if selected else (_band(style_name) if sep in _BAND else None)
 
         def st(style: Style) -> Style:
             return style + bg if bg is not None else style
 
-        segments: list[Segment] = []
-        depth = min(self._depth_at(head.t), 3)
-        segments.append(Segment(("│" * depth).ljust(3), st(_ST["gutter"])))
-        segments.append(Segment("  ", st(_ST["gutter"])))
-        segments.append(Segment(_clock(head.t) + " ", st(_ST["time"])))
-        used = 4 + 1 + 13
+        bars = self._bars()
+        segments = self._lead(
+            vi, row.t, bars, self._depth_at(row.t), bg, False, "~" in row.flags
+        )
+        used = bars + 1 + 13
+        if width >= 80:
+            segments.append(
+                Segment(_fit(self._delta(vi, row.t), 6) + " ", st(_ST["delta"]))
+            )
+            used += 7
+        word = self._sep_word(row, sep)
+        text = self._separator_text(row, sep)
+        if word:
+            text = row_summary(row.src, row.kind, text, word)
+            word_style = (
+                _ST[style_name] if sep in _BAND else type_word_style(row.src, row.kind)
+            )
+            segments.append(Segment(_fit(word, 10) + " ", st(word_style)))
+            used += 11
+        segments.append(Segment(_fit(text, max(0, width - used)), st(_ST[style_name])))
+        return Strip(segments).adjust_cell_length(width, bg)
+
+    def _render_fold(self, vi: int, fold: _Fold, width: int, selected: bool) -> Strip:
+        head = self._by_seq.get(fold.head)
+        if head is None:
+            return Strip.blank(width)
+        if fold.kind == "section":
+            bg = _BG_SEL if selected else _band("label")
+        else:
+            bg = _BG_SEL if selected else None
+
+        def st(style: Style) -> Style:
+            return style + bg if bg is not None else style
+
+        bars = self._bars()
+        segments = self._lead(
+            vi, head.t, bars, self._depth_at(head.t), bg, fold.kind == "burst", False
+        )
+        used = bars + 1 + 13
+        if width >= 80:
+            segments.append(
+                Segment(_fit(self._delta(vi, head.t), 6) + " ", st(_ST["delta"]))
+            )
+            used += 7
         text = self._fold_text(fold)
         if fold.kind == "section":
             span = self._spans.get(fold.number or -1)
@@ -2544,18 +2749,10 @@ class TimelineLens(Vertical):
             body = _fit(indent + text, max(0, width - used))
             segments.append(Segment(body, st(_ST["label"])))
             return Strip(segments).adjust_cell_length(width, bg)
-        if width >= 80:
-            prev = self._prev_t(vi)
-            delta = format_delta(head.t - prev) if prev is not None else ""
-            segments.append(Segment(_fit(delta, 6) + " ", st(_ST["delta"])))
-            used += 7
-        word = "file · "
-        segments.append(
-            Segment(word, st(type_word_style(head.src, head.kind))),
-        )
-        used += len(word)
-        rest = text[len(word) :] if text.startswith(word) else text
-        segments.append(Segment(_fit(rest, max(0, width - used)), st(_ST["fold"])))
+        word_style = type_word_style(head.src, head.kind)
+        segments.append(Segment(_fit("file", 10) + " ", st(word_style)))
+        used += 11
+        segments.append(Segment(_fit(text, max(0, width - used)), st(_ST["dim"])))
         return Strip(segments).adjust_cell_length(width, bg)
 
     def _separator_text(self, row: Row, sep: str) -> str:
@@ -2565,17 +2762,13 @@ class TimelineLens(Vertical):
                 summary = "device booted" if row.src == "device" else "world changed"
             return f"{summary} · world {row.world}"
         if sep == "epoch":
-            return f"clock epoch {row.epoch} · {summary}"
+            return f"epoch {row.epoch} · {row_summary(row.src, row.kind, summary, 'clock')}"
         if sep == "label":
             return self._label_text(row, summary)
         if sep == "run":
             return _run_text(row, summary)
         if sep == "resume":
             return f"restarted · {summary}"
-        if sep == "tracking":
-            if summary.lower().startswith("tracking"):
-                return summary
-            return f"tracking · {summary}"
         return summary
 
     def _label_text(self, row: Row, summary: str) -> str:
@@ -2747,6 +2940,9 @@ class TimelineLens(Vertical):
         if self._late_above:
             text.append(f"   {_late_text(self._late_above)}", style=_ST["clock"])
         chips.update(text)
+        # The row count alone is the caption's: the chip row shows only
+        # while there is more to say (a filter, hidden types, a banner).
+        chips.display = bool(banner or self._late_above or " · " in self.chip_text())
         self._update_type_bar()
 
     def type_bar_items(self) -> list[tuple[str, str, int, tuple[str, str] | None]]:
@@ -2817,7 +3013,7 @@ class TimelineLens(Vertical):
             title = self._fs.text
         info = (
             f"{len(self._vis):,} of {len(self._rows):,} lines · Enter inspects "
-            "or opens a fold · z folds the section · click a type to hide it"
+            "or opens a fold · z folds the section · t types"
         )
         if self._late_above:
             info = f"{_late_text(self._late_above)} · " + info
