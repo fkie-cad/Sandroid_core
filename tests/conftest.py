@@ -427,6 +427,12 @@ def _reset_module_singletons(*, fresh_config: bool) -> None:
     if controllers is not None:
         controllers._monitor_controller = None
         controllers._recording_controller = None
+    # The process-wide "stop replaying" flag: a test that quits the TUI
+    # (launcher -> Player.cancel_all) left it set, so a later Play on the
+    # same worker raised "Replay cancelled".
+    player = sys.modules.get("sandroid.features.player")
+    if player is not None:
+        player.Player.clear_cancel()
     # AI runtime singletons: agent manager (cancels live agents), arbiter,
     # permission store + approval broker, result-store cache, thread-index
     # locks.
