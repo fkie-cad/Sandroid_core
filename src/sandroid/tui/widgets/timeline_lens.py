@@ -11,6 +11,20 @@ grid (time, time since the row above, type word, summary)::
      10:42:09.900 +1.8s  snapshot   'clean' loaded · world 3
      10:42:10.200 +300ms Section 7 'Accept cookies'
 
+**Read by the user's actions (view only).** A user action (tap, typed,
+swipe, key, long press, a replay ``step``) is the bright anchor; the rows
+after it -- until the next action, a separator, or ``ACTION_WINDOW_S`` after
+it -- are its consequences: their delta is the time since that action, in a
+faint colour of it, and their type word sits two cells further right, the
+first cell a band of the action's colour::
+
+     13:36:35.786 +2.3s  tap        'More options' (Button)
+     13:36:35.795 +9ms     screenshot before tap #2950
+     13:36:36.373 +587ms   screen     org.mozilla.firefox/...MenuDialogFragment
+     13:36:37.311 +1.5s    screenshot screen change #2945
+
+Rows outside any action window keep the time since the row above.
+
 **Each fact once.** There is no kind or actor column: the type word says
 what a line is and the summary says the rest, so a summary's leading type
 word goes (``screenshot · screen change #3`` reads ``screenshot  screen
@@ -155,6 +169,12 @@ _LINE_CACHE = 5_000
 #: Consecutive file rows of one app closer than this (seconds) fold into one
 #: row (a "burst"; view only).
 BURST_GAP_S = 2.0
+#: Rows within this many seconds after a user action (and before the next
+#: action or separator) are drawn as its consequences, timed from it.
+ACTION_WINDOW_S = 10.0
+#: Display rows scanned back at most for a row's action (a bound for dense
+#: windows; a row further away reads as an ordinary row).
+_ANCHOR_SCAN = 400
 
 FILTER_KEYS = ("src", "kind", "actor", "phase", "run", "world", "pkg", "level")
 
@@ -485,8 +505,10 @@ _ST_PALETTE: list[Any] = [None]
 #: ``name`` the plain word of the type column and the type bar (default: the
 #: src), ``word`` the type word's colour, ``bg`` a row background token used
 #: as is (no blend), ``dim`` the whole row dimmed, ``kind: False`` an empty
-#: kind column (the type word says it all).
+#: kind column (the type word says it all), ``action`` a user action (the rows
+#: after it are timed from it).
 _USER_INPUT: dict[str, Any] = {
+    "action": True,
     "word": "user",
     "fg": "text",
     "bold": True,
@@ -740,6 +762,39 @@ def _band(name: str) -> Style | None:
     return style
 
 
+#: ``(palette id, token, part)`` -> a consequence row's style (``_after``).
+_AFTER_CACHE: dict[tuple[int, str, str], Style] = {}
+#: How far a consequence's delta moves from the background to the action's
+#: colour (its time reads as "after the tap"), and how far its band does.
+_AFTER_FG = 0.6
+_AFTER_BAND = 0.3
+
+
+def _after(token: str, part: str) -> Style:
+    """A consequence row's ``delta`` (a faint colour of its action) or
+    ``band`` (the background of the cell left of its type word).
+    """
+    pal = lens_palette()
+    key = (id(pal), token, part)
+    style = _AFTER_CACHE.get(key)
+    if style is not None:
+        return style
+    from textual.color import Color
+
+    try:
+        color = Color.parse(pal.bg).blend(
+            Color.parse(getattr(pal, token)),
+            _AFTER_FG if part == "delta" else _AFTER_BAND,
+        )
+        style = Style(color=color.hex) if part == "delta" else Style(bgcolor=color.hex)
+    except Exception:
+        style = _ST["delta"] if part == "delta" else Style()
+    if len(_AFTER_CACHE) > 256:
+        _AFTER_CACHE.clear()
+    _AFTER_CACHE[key] = style
+    return style
+
+
 def row_summary(src: str, kind: str, summary: str, word: str) -> str:
     """A summary as its row shows it, next to the type word ``word``.
 
@@ -835,6 +890,23 @@ class _TLInput(Input):
 def _unhead(v: int) -> int:
     """The row index of a display entry (``~i`` marks a fold's header row)."""
     return v if v >= 0 else ~v
+
+
+class _StripCache(OrderedDict):
+    """The rendered rows by cache key, plus each display row's action.
+
+    ``anchors`` maps a display index to the display index of the user action
+    it follows (-1: none). It depends on the rows above, like the delta, so
+    it is dropped with the strips whenever the view changes.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.anchors: dict[int, int] = {}
+
+    def clear(self) -> None:
+        super().clear()
+        self.anchors.clear()
 
 
 @dataclass
@@ -1179,7 +1251,7 @@ class TimelineLens(Vertical):
         self._span_keys: dict[int, list] = {}
         self._pending: list[Row] = []
         self._lines: OrderedDict[int, dict] = OrderedDict()
-        self._strips: OrderedDict[tuple, Strip] = OrderedDict()
+        self._strips: _StripCache = _StripCache()
         self._last_seq = 0
         self._first_offset = 0
         self._folder: str | None = None
@@ -2483,11 +2555,20 @@ class TimelineLens(Vertical):
                 vi,
                 self._bars(),
                 self._names_apps(),
+                self._anchor(vi),
             )
         else:
             row = self._rows[v]
             revealed = row.seq == self._revealed
-            cache_key = (row.seq, width, selected, revealed, vi, self._bars())
+            cache_key = (
+                row.seq,
+                width,
+                selected,
+                revealed,
+                vi,
+                self._bars(),
+                self._anchor(vi),
+            )
         strip = self._strips.get(cache_key)
         if strip is None:
             if v < 0:
@@ -2541,6 +2622,87 @@ class TimelineLens(Vertical):
         if last is not None and not fold.open:
             return last.t
         return self._rows[~v].t
+
+    def _boundary(self, v: int) -> str:
+        """What display entry ``v`` is to an action window: ``action`` (a
+        user action or a replay step), ``sep`` (a separator or a folded
+        section: ends a window) or ``""`` (a row that can follow an action).
+        """
+        if v < 0:
+            fold = self._folds.get(self._rows[~v].seq)
+            return "sep" if fold is not None and fold.kind == "section" else ""
+        row = self._rows[v]
+        if row.sep:
+            return "action" if row.sep == "run" and row.kind == "step" else "sep"
+        if self._epoch_sep(v):
+            return "sep"
+        return "action" if _type_spec(row.src, row.kind).get("action") else ""
+
+    def _anchor(self, vi: int) -> int:
+        """Display index of the user action that display row ``vi`` follows
+        (-1: none): the nearest action above, with no separator between and
+        at most ``ACTION_WINDOW_S`` earlier.
+
+        Cached per display index with the strips (``_StripCache.anchors``);
+        the scan back stops at a row whose action is already known, so a
+        screen of rows painted top-down costs one bounded scan.
+        """
+        anchors = self._strips.anchors
+        hit = anchors.get(vi)
+        if hit is not None:
+            return hit
+        view, rows = self._view, self._rows
+        found = -1
+        if 0 <= vi < len(view) and not self._boundary(view[vi]):
+            since = rows[_unhead(view[vi])].t - ACTION_WINDOW_S
+            for j in range(vi - 1, max(-1, vi - 1 - _ANCHOR_SCAN), -1):
+                u = view[j]
+                if rows[_unhead(u)].t < since:
+                    break
+                what = self._boundary(u)
+                if what == "action":
+                    found = j
+                    break
+                if what == "sep":
+                    break
+                known = anchors.get(j)
+                if known is not None:
+                    if known >= 0 and rows[view[known]].t >= since:
+                        found = known
+                    break
+        anchors[vi] = found
+        return found
+
+    def _action_token(self, anchor: int) -> str:
+        """The colour token of the action at display index ``anchor``."""
+        row = self._rows[self._view[anchor]]
+        if row.sep:
+            return "user"
+        return _type_spec(row.src, row.kind).get("tint") or "user"
+
+    def _delta_cell(
+        self, vi: int, t: float, anchor: int, style: Style, bg: Style | None
+    ) -> list[Segment]:
+        """The delta column and, after an action, the consequence indent.
+
+        A row that follows an action shows the time since that action in a
+        faint colour of it, then two cells (the first a band of the action's
+        colour) before its type word.
+        """
+        if anchor < 0:
+            return [Segment(_fit(self._delta(vi, t), 6) + " ", style)]
+        token = self._action_token(anchor)
+        since = t - self._rows[self._view[anchor]].t
+        text = format_delta(since) if since >= 0.001 else ""
+        delta = _after(token, "delta")
+        return [Segment(_fit(text, 6) + " ", delta + bg if bg is not None else delta)]
+
+    def _indent(self, anchor: int, bg: Style | None) -> list[Segment]:
+        """Two cells before a consequence's type word (none for other rows)."""
+        if anchor < 0:
+            return []
+        band = _after(self._action_token(anchor), "band")
+        return [Segment(" ", band), Segment(" ", bg if bg is not None else Style())]
 
     def _bars(self) -> int:
         """Cells of the label-depth bars: none without sections, else one
@@ -2648,9 +2810,13 @@ class TimelineLens(Vertical):
             vi, row.t, bars, self._depth_at(row.t), bg, dim, "~" in row.flags
         )
         used = bars + 1 + 13
+        anchor = self._anchor(vi)
         if width >= 80:
-            segments.append(Segment(_fit(self._delta(vi, row.t), 6) + " ", st("delta")))
+            segments += self._delta_cell(vi, row.t, anchor, st("delta"), bg)
             used += 7
+        hang = self._indent(anchor, bg)
+        segments += hang
+        used += len(hang)
         # Every column ends in a gap: a full-width word ("screenshot") must
         # never run into the summary.
         word = type_word(row.src, row.kind)
@@ -2737,10 +2903,9 @@ class TimelineLens(Vertical):
             vi, head.t, bars, self._depth_at(head.t), bg, fold.kind == "burst", False
         )
         used = bars + 1 + 13
+        anchor = self._anchor(vi)
         if width >= 80:
-            segments.append(
-                Segment(_fit(self._delta(vi, head.t), 6) + " ", st(_ST["delta"]))
-            )
+            segments += self._delta_cell(vi, head.t, anchor, st(_ST["delta"]), bg)
             used += 7
         text = self._fold_text(fold)
         if fold.kind == "section":
@@ -2749,6 +2914,9 @@ class TimelineLens(Vertical):
             body = _fit(indent + text, max(0, width - used))
             segments.append(Segment(body, st(_ST["label"])))
             return Strip(segments).adjust_cell_length(width, bg)
+        hang = self._indent(anchor, bg)
+        segments += hang
+        used += len(hang)
         word_style = type_word_style(head.src, head.kind)
         segments.append(Segment(_fit("file", 10) + " ", st(word_style)))
         used += 11

@@ -481,6 +481,81 @@ async def test_row_columns_never_run_together(install_fakes) -> None:
         assert re.search(r"\+\S+ +screenshot x", text(1, 160))
 
 
+async def test_rows_after_a_tap_are_timed_from_it_and_indented(install_fakes) -> None:
+    """A row within ``ACTION_WINDOW_S`` after a tap shows the time since the
+    tap and an indented type word (a band of the tap's colour first); a row
+    after the window keeps the time since the row above.
+    """
+    t = NOW - 100
+    install_fakes(
+        [
+            make_line(1, t, "input", "tap", summary="tap 'OK' (Button)", actor="user"),
+            make_line(2, t + 0.2, "screen", "change", summary="org.x/.Main"),
+            make_line(3, t + 1.5, "files", "modify", summary="MODIFY a.db"),
+            make_line(4, t + 12, "screen", "change", summary="org.x/.Later"),
+        ]
+    )
+    app = _LensHarness()
+    async with app.run_test(size=SIZE) as pilot:
+        lens = await _loaded_lens(pilot, app)
+        assert [r.seq for r in lens.visible_rows] == [1, 2, 3, 4]
+
+        def text(y: int) -> str:
+            return "".join(seg.text for seg in lens.strip_for(y, 160))
+
+        assert re.search(r"\.\d{3} +tap +'OK'", text(0))
+        assert re.search(r"\+\d{3}ms {3}screen +org\.x/\.Main", text(1))
+        # Timed from the tap (1.5 s), not from the row above (1.3 s).
+        assert re.search(r"\+1\.5s {4}file +modify a\.db", text(2))
+        # 12 s after the tap: an ordinary row, timed from the row above.
+        assert re.search(r"\+10\.5s screen +org\.x/\.Later", text(3))
+        # The first indent cell is a band (a background, no glyph).
+        segments = list(lens.strip_for(1, 160))
+        at = next(i for i, s in enumerate(segments) if s.text.startswith("screen "))
+        band = segments[at - 2]
+        assert band.text == " "
+        assert band.style is not None
+        assert band.style.bgcolor is not None
+
+
+async def test_a_separator_ends_an_action_window_and_a_step_starts_one(
+    install_fakes,
+) -> None:
+    """A section row ends a tap's window (the row after it is timed from the
+    section row); a replay step is an action like a tap.
+    """
+    t = NOW - 100
+    install_fakes(
+        [
+            make_line(1, t, "input", "tap", summary="tap 'OK' (Button)", actor="user"),
+            make_line(
+                2,
+                t + 1,
+                "label",
+                "start",
+                summary="Section 1 'Login'",
+                data={"number": 1, "name": "Login", "depth": 0},
+            ),
+            make_line(3, t + 2.5, "screen", "change", summary="org.x/.Main"),
+            make_line(4, t + 3, "run", "step", summary="step 1 of 1 · tap 'OK'"),
+            make_line(5, t + 4.4, "screen", "change", summary="org.x/.Next"),
+        ]
+    )
+    app = _LensHarness()
+    async with app.run_test(size=SIZE) as pilot:
+        lens = await _loaded_lens(pilot, app)
+        assert [r.seq for r in lens.visible_rows] == [1, 2, 3, 4, 5]
+
+        def text(y: int) -> str:
+            return "".join(seg.text for seg in lens.strip_for(y, 160))
+
+        # 1.5 s after the section row (2.5 s after the tap), not indented.
+        assert re.search(r"\+1\.5s  screen +org\.x/\.Main", text(2))
+        assert re.search(r"\+1\.4s {4}screen +org\.x/\.Next", text(4))
+        assert lens._anchor(2) == -1
+        assert lens._anchor(4) == 3
+
+
 async def test_separators_hidden_rows_and_N(install_fakes) -> None:
     install_fakes(_mixed())
     app = _LensHarness()
