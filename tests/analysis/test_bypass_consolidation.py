@@ -221,9 +221,12 @@ const modules = {app: '/data/app/x/lib/arm64/libapp.so', sys: '/vendor/lib64/lib
                  webview: '/data/app/~~a/com.google.android.trichromelibrary_6/base.apk',
                  gms: '/data/user_de/0/com.google.android.gms/app_chimera/m/x/libm.so',
                  agent: '/memfd:frida-agent-64.so (deleted)'};
+const LIBC = fakeModule('libc.so', '/apex/com.android.runtime/lib64/bionic/libc.so');
+LIBC.findExportByName = n => n;  // fully mapped, so the module parse guard lets it through
 globalThis.Process = {
     findModuleByAddress: a => ({path: modules[a]}),
-    findModuleByName: () => ({findExportByName: n => n}),
+    findModuleByName: () => LIBC,
+    enumerateRanges: fakeRanges, pointerSize: 8, pageSize: 4096,
 };
 globalThis.Module = {findExportByName: (l, n) => n};
 globalThis.FLAGS = {emulator: process.argv[3] === 'on', root: false};
@@ -321,7 +324,7 @@ def _run_emulator_harness(
     script = tmp_path / "emulator.js"
     script.write_text(_PREAMBLE_HELPERS_JS + _EMULATOR_DETECTION_SCRIPT)
     harness = tmp_path / "harness.js"
-    harness.write_text(_NODE_HARNESS)
+    harness.write_text(_NODE_FAKE_ELF + _NODE_HARNESS)
     proc = subprocess.run(
         [node, str(harness), str(script), flag_at_load, device, sdk],
         capture_output=True,
@@ -605,6 +608,125 @@ def test_merged_bundle_has_no_frida16_static_api_text(monkeypatch) -> None:
     assert not _FRIDA16_STATIC_API.findall(code)
 
 
+#: Fake process memory and ELF modules for node harnesses: a NativePointer
+#: stand-in (P) whose reads fault like Frida's (throw on unmapped or
+#: unreadable bytes), a range list, and 64-bit ELF images laid out like a
+#: linker-mapped library: an R segment (header, program headers, dynsym,
+#: dynstr, GNU hash) at 0, a hole at 0x1000-0x3000, an RW segment (dynamic)
+#: at 0x3000. A module's parse methods record every parse; a parse of a
+#: module that is not fully mapped is what SIGSEGVs the agent on a device.
+_NODE_FAKE_ELF = r"""
+const MEM = { ranges: [] };
+const MODULES = [];
+const PARSES = [];
+function memSet(b, size, prot, bytes) {
+    MEM.ranges = MEM.ranges.filter(r => r.e <= b || r.b >= b + size);
+    if (prot !== null) MEM.ranges.push({ b, e: b + size, prot, bytes: bytes || null });
+    MEM.ranges.sort((x, y) => x.b - y.b);
+}
+function memRead(a, n) {
+    const out = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+        const x = a + i;
+        const r = MEM.ranges.find(q => q.b <= x && x < q.e);
+        if (!r || r.prot[0] !== 'r') throw new Error('access violation accessing 0x' + x.toString(16));
+        out[i] = r.bytes && x - r.b < r.bytes.length ? r.bytes[x - r.b] : 0;
+    }
+    for (const m of MODULES) if (m.base.a === a) { m.headerReads++; }
+    return out;
+}
+class P {
+    constructor(a) { this.a = Number(a); }
+    add(n) { return new P(this.a + (n instanceof P ? n.a : Number(n))); }
+    sub(n) { return new P(this.a - (n instanceof P ? n.a : Number(n))); }
+    compare(o) { const b = o instanceof P ? o.a : Number(o); return this.a < b ? -1 : (this.a > b ? 1 : 0); }
+    equals(o) { return this.compare(o) === 0; }
+    isNull() { return this.a === 0; }
+    toString() { return '0x' + this.a.toString(16); }
+    toJSON() { return this.toString(); }
+    toInt32() { return this.a | 0; }
+    readU8() { return memRead(this.a, 1)[0]; }
+    readU16() { const b = memRead(this.a, 2); return b[0] | (b[1] << 8); }
+    readU32() { const b = memRead(this.a, 4); return (b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)) >>> 0; }
+    readU64() { const lo = this.readU32(), hi = this.add(4).readU32(); return { toNumber: () => hi * 4294967296 + lo }; }
+    readPointer() { return new P(this.readU64().toNumber()); }
+    readByteArray(n) { return memRead(this.a, n).slice().buffer; }
+}
+function fakeRanges(spec) {
+    const want = typeof spec === 'string' ? spec : (spec && spec.protection) || '---';
+    return MEM.ranges.filter(r => [...want].every(c => c === '-' || r.prot.indexOf(c) !== -1))
+        .map(r => ({ base: new P(r.b), size: r.e - r.b, protection: r.prot }));
+}
+function elfImage(o) {
+    const r = new Uint8Array(0x1000), rw = new Uint8Array(0x1000);
+    const dv = new DataView(r.buffer), dw = new DataView(rw.buffer);
+    const u64 = (v, off, val) => { v.setUint32(off, val % 4294967296, true); v.setUint32(off + 4, Math.floor(val / 4294967296), true); };
+    r.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
+    if (o.magic) r.set([...o.magic].map(c => c.charCodeAt(0)));
+    dv.setUint16(16, 3, true); dv.setUint16(18, 0xb7, true); dv.setUint32(20, 1, true);
+    u64(dv, 32, 0x40); dv.setUint16(52, 64, true); dv.setUint16(54, 56, true); dv.setUint16(56, 3, true);
+    const ph = (i, type, flags, off, vaddr, size) => {
+        const b = 0x40 + i * 56;
+        dv.setUint32(b, type, true); dv.setUint32(b + 4, flags, true); u64(dv, b + 8, off);
+        u64(dv, b + 16, vaddr); u64(dv, b + 24, vaddr); u64(dv, b + 32, size); u64(dv, b + 40, size);
+        u64(dv, b + 48, 0x1000);
+    };
+    ph(0, 1, 5, 0, 0, 0x1000);              // PT_LOAD r-x
+    ph(1, 1, 6, 0x1000, 0x3000, 0x1000);    // PT_LOAD rw-
+    ph(2, 2, 6, 0x1000, 0x3000, 6 * 16);    // PT_DYNAMIC
+    const names = (o.exports || []).concat(o.symbols || []);
+    let str = 1;
+    names.forEach((n, i) => {
+        const e = 0x200 + (i + 1) * 24;
+        dv.setUint32(e, str, true); r[e + 4] = 0x12; dv.setUint16(e + 6, 1, true); u64(dv, e + 8, 0x100 + i * 4);
+        for (const ch of Buffer.from(n + '\0')) r[0x600 + str++] = ch;
+    });
+    const N = names.length;
+    dv.setUint32(0x900, 1, true); dv.setUint32(0x904, 1, true); dv.setUint32(0x908, 1, true); dv.setUint32(0x90c, 6, true);
+    dv.setUint32(0x918, N ? 1 : 0, true);
+    for (let i = 0; i < N; i++) dv.setUint32(0x91c + i * 4, i === N - 1 ? 1 : 0, true);
+    const dyn = [[5, o.strtab === undefined ? 0x600 : o.strtab], [6, 0x200], [10, str], [11, 24], [0x6ffffef5, 0x900], [0, 0]];
+    dyn.forEach(([t, v], i) => { u64(dw, i * 16, t); u64(dw, i * 16 + 8, v); });
+    return { r, rw };
+}
+let NEXT_BASE = 0x7000000000;
+// state: 'healthy' | 'partial' (RW segment never mapped) | 'loading' (the
+// linker's PROT_NONE reservation not yet overmapped) | 'headerless'.
+// o.hole: '---' (PROT_NONE padding between segments, default) or 'none'.
+function fakeModule(name, path, o) {
+    o = o || {};
+    const b = NEXT_BASE; NEXT_BASE += 0x100000;
+    const img = elfImage(o);
+    const names = (o.exports || []);
+    const syms = names.concat(o.symbols || []);
+    const m = { name, path, base: new P(b), size: 0x4000, state: null, headerReads: 0, visible: true };
+    m.setState = s => {
+        m.state = s;
+        memSet(b, 0x4000, null);
+        if (s !== 'headerless') memSet(b, 0x1000, 'r-x', img.r);
+        if (s === 'loading') memSet(b + 0x1000, 0x3000, '---');
+        if (s === 'healthy' || s === 'headerless') {
+            if ((o.hole || '---') === '---') memSet(b + 0x1000, 0x2000, '---');
+            memSet(b + 0x3000, 0x1000, 'rw-', img.rw);
+        }
+    };
+    const parse = kind => {
+        PARSES.push({ module: name, kind, state: m.state, checked: m.headerReads > 0 });
+    };
+    const addr = n => new P(b + 0x100 + Math.max(syms.indexOf(n), 0) * 4);
+    m.findExportByName = n => {
+        parse('findExportByName');
+        return (o.anyExport || names.indexOf(n) !== -1) ? addr(n) : null;
+    };
+    m.enumerateExports = () => { parse('enumerateExports'); return names.map(n => ({ type: 'function', name: n, address: addr(n) })); };
+    m.enumerateSymbols = () => { parse('enumerateSymbols'); return syms.map(n => ({ name: n, address: addr(n) })); };
+    m.addr = addr;
+    m.setState(o.state || 'healthy');
+    MODULES.push(m);
+    return m;
+}
+"""
+
 _NODE_GUARD = r"""
 const fs = require('fs');
 const src = fs.readFileSync(process.argv[2], 'utf8');
@@ -651,9 +773,16 @@ const listeners = {};  // export -> attached callbacks
 const ALIASES = { fopen64: 'fopen', stat64: 'stat', lstat64: 'lstat', fstatat64: 'fstatat' };
 const replaced = {};
 const attached = [];
+// Every library is one fully mapped fake ELF, so the module parse guard lets
+// _findExport through (its refusals are covered by the module-guard tests).
+const LIBC = fakeModule('libc.so', '/apex/com.android.runtime/lib64/bionic/libc.so');
+LIBC.findExportByName = n => ALIASES[n] || n;
 globalThis.Process = new Proxy(deep('Process'), { get(t, k) {
-    if (k === 'findModuleByName') return () => ({ findExportByName: n => ALIASES[n] || n });
+    if (k === 'findModuleByName') return () => LIBC;
     if (k === 'findModuleByAddress') return () => ({ path: '/data/app/x/lib/arm64/libapp.so' });
+    if (k === 'enumerateRanges') return fakeRanges;
+    if (k === 'pointerSize') return 8;
+    if (k === 'pageSize') return 4096;
     return t[k];
 } });
 globalThis.Interceptor = new Proxy(deep('Interceptor'), { get(t, k) {
@@ -740,7 +869,7 @@ def _run_guard(tmp_path: Path, monkeypatch, on=None, mode: str = "") -> dict:
     bundle = tmp_path / "merged.js"
     bundle.write_text(_merged_bundle(monkeypatch, on))
     guard = tmp_path / "guard.js"
-    guard.write_text(_NODE_GUARD)
+    guard.write_text(_NODE_FAKE_ELF + _NODE_GUARD)
     proc = subprocess.run(
         [node, str(guard), str(bundle), mode],
         capture_output=True,
@@ -1051,8 +1180,10 @@ const natives = {
 };
 globalThis.NativeFunction = function (addr) { return natives[addr]; };
 globalThis.SystemFunction = function (addr) { return natives[addr]; };
-globalThis.Process = {id: OWN, arch: 'arm64',
-                      findModuleByName: () => ({findExportByName: n => n})};
+const LIBC = fakeModule('libc.so', '/apex/com.android.runtime/lib64/bionic/libc.so');
+LIBC.findExportByName = n => n;  // fully mapped, so the module parse guard lets it through
+globalThis.Process = {id: OWN, arch: 'arm64', pointerSize: 8, pageSize: 4096,
+                      enumerateRanges: fakeRanges, findModuleByName: () => LIBC};
 const listeners = {};
 const attached = [];
 const cmodules = [];
@@ -1112,7 +1243,7 @@ def _run_proc(tmp_path: Path, mode: str = "") -> dict:
     if node is None:
         pytest.skip("node not installed; JS behaviour check skipped")
     (tmp_path / "helpers.js").write_text(_PREAMBLE_HELPERS_JS)
-    (tmp_path / "proc.js").write_text(_NODE_PROC)
+    (tmp_path / "proc.js").write_text(_NODE_FAKE_ELF + _NODE_PROC)
     proc = subprocess.run(
         [node, str(tmp_path / "proc.js"), str(tmp_path / "helpers.js"), mode],
         capture_output=True,
@@ -1533,3 +1664,392 @@ def test_mbedtls_export_walk_only_parses_app_shared_libraries(tmp_path) -> None:
     )
     picked = {name for name, ok in json.loads(out.stdout).items() if ok}
     assert picked == {"libstartup.so", "libapp.so"}
+
+
+# -- module parse guard: no ELF parse of a partly mapped / loading module --------
+
+#: Frida's Module methods that parse the module's ELF in memory (no fault guard).
+_ELF_PARSE_METHODS = (
+    "findExportByName|getExportByName|enumerateExports|enumerateImports"
+    "|enumerateSymbols|findSymbolByName|getSymbolByName|enumerateSections"
+    "|enumerateDependencies"
+)
+#: APIs that parse modules behind the script's back: never used at all.
+_HIDDEN_PARSERS = re.compile(
+    r"\bApiResolver\b|\bModuleMap\b|\bModule\s*\.\s*load\s*\(|\bDebugSymbol\b"
+)
+_REGEX_KEYWORDS = ("return", "typeof", "case", "in", "of", "void", "throw", "new")
+
+
+def _strip_js(src: str) -> str:
+    """``src`` with comments, strings and regex literals blanked (same length)."""
+    out: list[str] = []
+    i, n, prev, word = 0, len(src), "", ""
+    while i < n:
+        c = src[i]
+        if src.startswith("//", i) or src.startswith("/*", i):
+            end = src.find("\n" if c + src[i + 1] == "//" else "*/", i + 2)
+            end = n if end == -1 else end + (0 if src[i + 1] == "/" else 2)
+            out.append(re.sub(r"[^\n]", " ", src[i:end]))
+            i = end
+            continue
+        regex = c == "/" and (
+            prev == "" or prev in "(,=:[!&|?{};+-*%<>~^" or word in _REGEX_KEYWORDS
+        )
+        if c in "'\"`" or regex:
+            j, in_class = i + 1, False
+            while j < n and (src[j] != c or in_class):
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if regex and src[j] in "[]":
+                    in_class = src[j] == "["
+                j += 1
+            out.append(c + re.sub(r"[^\n]", " ", src[i + 1 : j]) + c)
+            i, prev, word = j + 1, c, ""
+            continue
+        out.append(c)
+        if not c.isspace():
+            word = word + c if (c.isalnum() or c in "_$") else ""
+            prev = c
+        elif word:
+            prev = word[-1]
+        i += 1
+    return "".join(out)
+
+
+def _function_bodies(code: str) -> list[tuple[int, int]]:
+    """(open, close) brace offsets of every ``function`` body in ``code``."""
+    match: dict[int, int] = {}
+    stack: list[int] = []
+    for k, ch in enumerate(code):
+        if ch == "{":
+            stack.append(k)
+        elif ch == "}":
+            match[stack.pop()] = k
+    assert not stack, "unbalanced braces after stripping"
+    bodies = []
+    for fn in re.finditer(r"\bfunction\b[^{]*\{", code):
+        bodies.append((fn.end() - 1, match[fn.end() - 1]))
+    return bodies
+
+
+def test_every_elf_parse_in_the_merged_bundle_is_guarded(monkeypatch) -> None:
+    """Each Module parse call names its module, and the innermost function
+    around it asks ``_moduleParseSafe(<that module>`` before the call; nothing
+    parses modules through ApiResolver/ModuleMap/Module.load/DebugSymbol.
+    """
+    code = _strip_js(_merged_bundle(monkeypatch))
+    assert not _HIDDEN_PARSERS.findall(code)
+    bodies = _function_bodies(code)
+    sites = []
+    for call in re.finditer(
+        r"([\w$)\]]+)\s*\.\s*(" + _ELF_PARSE_METHODS + r")\s*\(", code
+    ):
+        receiver, method = call.group(1), call.group(2)
+        line = code.count("\n", 0, call.start()) + 1
+        assert re.fullmatch(r"[A-Za-z_$][\w$]*", receiver), (
+            f"line {line}: {method} on an unnamed module ({receiver!r})"
+        )
+        inner = [b for b in bodies if b[0] < call.start() < b[1]]
+        assert inner, f"line {line}: {receiver}.{method} outside any function"
+        start = max(inner)[0]
+        guard = re.compile(r"_moduleParseSafe\(\s*" + re.escape(receiver) + r"\b")
+        assert guard.search(code, start, call.start()), (
+            f"line {line}: {receiver}.{method} without _moduleParseSafe({receiver})"
+        )
+        sites.append(f"{receiver}.{method}")
+    # The known sites: _findExport, _linkerExports, the cronet export/symbol
+    # helpers, the mbedTLS walk + ctor target, the linker symbol lookup.
+    assert sorted(set(sites)) == [
+        "_mbedTargetModule.findExportByName",
+        "linker.enumerateSymbols",
+        "m.enumerateExports",
+        "m.findExportByName",
+        "mod.enumerateExports",
+        "mod.enumerateSymbols",
+    ]
+    assert len(sites) == 7
+
+
+_NODE_MODULE_GUARD = r"""
+const fs = require('fs');
+const sent = [];
+globalThis.send = m => sent.push(m);
+globalThis.FLAGS = {};
+globalThis.FLAG_LISTENERS = [];
+globalThis.NULL = 'NULL';
+globalThis.Process = {
+    pointerSize: 8, pageSize: 4096, enumerateRanges: fakeRanges,
+    enumerateModules: () => MODULES.filter(m => m.visible),
+    findModuleByName: n => MODULES.find(m => m.visible && m.name === n) || null,
+};
+let NOW = 1e6;
+Date.now = () => NOW;
+(0, eval)(fs.readFileSync(process.argv[2], 'utf8'));
+const app = '/data/app/~~a/com.example-1/lib/arm64/';
+function check(m, later) {
+    NOW += later === undefined ? 1000 : later;
+    const before = m.headerReads;
+    return { ok: _moduleParseSafe(m), read: m.headerReads > before };
+}
+function settled(m) { return Object.keys(_modSafeCache).some(k => k.indexOf(m.path + '@') === 0); }
+const R = {};
+const good = fakeModule('libgood.so', app + 'libgood.so', { exports: ['f'] });
+const noHole = fakeModule('libnohole.so', app + 'libnohole.so', { exports: ['f'], hole: 'none' });
+const partial = fakeModule('libpartial.so', app + 'libpartial.so', { state: 'partial', exports: ['f'] });
+const loading = fakeModule('libloading.so', app + 'libloading.so', { state: 'loading' });
+const dex = fakeModule('libpacked.so', app + 'libpacked.so', { magic: 'dex\n' });
+const odex = fakeModule('split_DynamiteLoader_installtime.odex',
+    '/data/app/~~y/com.google.android.gms-z/oat/arm64/split_DynamiteLoader_installtime.odex',
+    { state: 'partial' });
+const headerless = fakeModule('libheaderless.so', app + 'libheaderless.so', { state: 'headerless' });
+const strHole = fakeModule('libstrhole.so', app + 'libstrhole.so', { strtab: 0x1800 });
+const strOut = fakeModule('libstrout.so', app + 'libstrout.so', { strtab: 0x100000 });
+R.good = [check(good), check(good)];
+R.noHole = check(noHole).ok;
+R.partial = [];
+for (let i = 0; i < 35; i++) R.partial.push(check(partial));
+const late = fakeModule('liblate.so', app + 'liblate.so', { state: 'loading' });
+R.retrySpacing = [check(late), check(late, 10), check(late, 10), check(late, 200)].map(c => c.read);
+check(late);
+late.setState('healthy');
+NOW += 10;  // within the spacing: only a fresh check sees it is mapped now
+R.fresh = [_moduleParseSafe(late), _moduleParseSafe(late, { fresh: true })];
+R.loading = [check(loading).ok, settled(loading)];
+loading.setState('healthy');
+R.loading.push(check(loading).ok);
+R.dex = [check(dex), check(dex)];
+R.odex = check(odex);
+R.headerless = [check(headerless).ok, check(headerless).ok, settled(headerless)];
+R.strHole = [check(strHole).ok, settled(strHole)];
+R.strOut = [check(strOut), check(strOut)];
+R.findGood = String(_findExport('libgood.so', 'f'));
+R.findPartial = _findExport('libpartial.so', 'f');
+fakeModule('linker64', '/apex/com.android.runtime/bin/linker64',
+    { exports: ['__loader_dlopen', '__loader_android_dlopen_ext', '__loader_dlsym'] });
+fakeModule('linker_stub', app + 'linker_stub', { state: 'partial', exports: ['dlopen_x'] });
+fakeModule('libdl.so', '/apex/com.android.runtime/lib64/bionic/libdl.so', { exports: ['dlopen'] });
+R.linker = _linkerExports('dlopen').map(e => e.name);
+R.reports = sent.filter(m => m.hook === 'module-guard')
+    .map(m => [m.module.split('/').pop(), m.reason, m.retry]);
+R.unsafeParses = PARSES.filter(p => p.state !== 'healthy');
+R.uncheckedParses = PARSES.filter(p => !p.checked);
+console.log(JSON.stringify(R));
+"""
+
+
+def _run_node(tmp_path: Path, harness: str, payload: str, *args: str) -> dict:
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed; JS behaviour check skipped")
+    (tmp_path / "payload.js").write_text(payload)
+    (tmp_path / "harness.js").write_text(_NODE_FAKE_ELF + harness)
+    proc = subprocess.run(
+        [node, str(tmp_path / "harness.js"), str(tmp_path / "payload.js"), *args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_module_guard_refuses_partly_mapped_loading_and_non_elf_modules(
+    tmp_path,
+) -> None:
+    from sandroid.analysis.detection_bypass import _PREAMBLE_HELPERS_JS
+
+    r = _run_node(tmp_path, _NODE_MODULE_GUARD, _PREAMBLE_HELPERS_JS)
+    # Healthy: allowed, with PROT_NONE padding or nothing between segments;
+    # the verdict is cached (the second call reads no memory).
+    assert r["good"] == [{"ok": True, "read": True}, {"ok": True, "read": False}]
+    assert r["noHole"] is True
+    # Partly mapped (a segment missing): refused, re-checked on later calls,
+    # settled after _MODSAFE_MAX_TRIES (30) re-checks.
+    assert [c["ok"] for c in r["partial"]] == [False] * 35
+    assert [c["read"] for c in r["partial"]] == [True] * 30 + [False] * 5
+    # Re-checked at most every _MODSAFE_RETRY_MS (100 ms): a scan burst
+    # (one lookup per symbol) costs one check.
+    assert r["retrySpacing"] == [True, False, False, True]
+    # ... except a fresh check (the linker's one-shot constructor call).
+    assert r["fresh"] == [False, True]
+    # Still loading (the PROT_NONE reservation): refused but not settled, and
+    # allowed once the linker has mapped it.
+    assert r["loading"] == [False, False, True]
+    # Not ELF: refused once and for all; .odex refused by name, no read at all.
+    assert r["dex"] == [{"ok": False, "read": True}, {"ok": False, "read": False}]
+    assert r["odex"] == {"ok": False, "read": False}
+    # Header page not mapped: refused, retried.
+    assert r["headerless"] == [False, False, False]
+    # A dynamic table in the hole between segments / outside the module.
+    assert r["strHole"] == [False, False]
+    assert r["strOut"] == [{"ok": False, "read": True}, {"ok": False, "read": False}]
+    # _findExport parses only the safe module.
+    assert r["findGood"] != "null"
+    assert r["findPartial"] is None
+    # _linkerExports = ApiResolver 'exports:linker*!*dlopen*', guarded.
+    assert r["linker"] == [
+        "/apex/com.android.runtime/bin/linker64!__loader_dlopen",
+        "/apex/com.android.runtime/bin/linker64!__loader_android_dlopen_ext",
+    ]
+    # One debug report per refused module; none for name-only skips.
+    reported = {name: (reason, retry) for name, reason, retry in r["reports"]}
+    assert len(r["reports"]) == len(reported)
+    assert reported["libpartial.so"] == ("segment not (yet) mapped", True)
+    assert reported["libloading.so"] == ("segment not (yet) mapped", True)
+    assert reported["libpacked.so"] == ("not ELF", False)
+    assert "split_DynamiteLoader_installtime.odex" not in reported
+    assert r["unsafeParses"] == []
+    assert r["uncheckedParses"] == []
+
+
+_NODE_MODULE_WALK = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const sent = [];
+function deep(name) {
+    const target = function () {};
+    return new Proxy(target, {
+        get(t, k) {
+            if (k === Symbol.toPrimitive) return () => 0;
+            if (k === 'toString' || k === 'valueOf') return () => '';
+            if (k === 'then') return undefined;
+            if (k === 'length') return 0;
+            if (k === Symbol.iterator) return function* () {};
+            return deep(name + '.' + String(k));
+        },
+        set() { return true; },
+        apply() { return deep(name + '()'); },
+        construct() { return deep('new ' + name); },
+        has() { return true; },
+    });
+}
+for (const g of ['Stalker', 'Thread', 'ObjC', 'Script', 'Socket', 'File', 'Kernel', 'Memory', 'Module',
+                 'Instruction', 'Backtracer', 'hexdump', 'recv', 'CModule', 'Arm64Writer', 'X86Writer']) {
+    globalThis[g] = deep(g);
+}
+globalThis.Java = new Proxy(deep('Java'), { get(t, k) {
+    if (k === 'perform' || k === 'performNow') return fn => { try { fn(); } catch (e) { sent.push({ javaError: '' + e }); } };
+    if (k === 'available') return true;
+    return t[k];
+} });
+globalThis.ptr = () => deep('ptr');
+globalThis.NULL = 'NULL';
+globalThis.int64 = () => deep('int64'); globalThis.uint64 = () => deep('uint64');
+globalThis.NativeFunction = function () { return () => 0; };
+globalThis.NativeCallback = function (fn) { return fn; };
+globalThis.SystemFunction = function () { return () => ({ value: 0, errno: 0 }); };
+globalThis.send = m => sent.push(m);
+globalThis.rpc = { exports: {} };
+let now = 0, seq = 0;
+const timers = [];
+globalThis.setTimeout = (fn, d) => { const id = ++seq; timers.push({ id, t: now + (d || 0), fn }); return id; };
+globalThis.clearTimeout = id => { const i = timers.findIndex(x => x.id === id); if (i !== -1) timers.splice(i, 1); };
+globalThis.setImmediate = fn => setTimeout(fn, 0);
+globalThis.setInterval = () => 0; globalThis.clearInterval = () => {};
+Date.now = () => now;
+const listeners = [];
+globalThis.Interceptor = new Proxy(deep('Interceptor'), { get(t, k) {
+    if (k === 'attach') return (addr, cb) => {
+        const l = { addr: String(addr), cb, on: true };
+        listeners.push(l);
+        return { detach() { l.on = false; } };
+    };
+    if (k === 'replace' || k === 'revert' || k === 'flush') return () => {};
+    return t[k];
+} });
+const gms = '/data/app/~~g/com.google.android.gms-1/';
+const linker = fakeModule('linker64', '/apex/com.android.runtime/bin/linker64', {
+    exports: ['__loader_dlopen', '__loader_android_dlopen_ext', '__loader_dlsym'],
+    symbols: ['__dl__ZN6soinfo17call_constructorsEv'] });
+fakeModule('libc.so', '/apex/com.android.runtime/lib64/bionic/libc.so', { anyExport: true });
+fakeModule('libssl.so', '/apex/com.android.conscrypt/lib64/libssl.so', { exports: ['SSL_CTX_set_verify'] });
+fakeModule('stable_cronet_libssl.so', gms + 'lib/arm64/stable_cronet_libssl.so',
+    { exports: ['SSL_set_custom_verify', 'SSL_get_verify_result'], hole: 'none' });
+fakeModule('split_DynamiteLoader_installtime.odex', gms + 'oat/arm64/split_DynamiteLoader_installtime.odex',
+    { state: 'partial', exports: ['oatdata'] });
+fakeModule('libbrokenssl.so', '/data/app/~~w/com.weather.Weather-1/lib/arm64/libbrokenssl.so',
+    { state: 'partial', exports: ['mbedtls_x509_crt_verify', 'SSL_set_custom_verify'] });
+const startup = fakeModule('libstartup.so', '/data/app/~~s/com.facebook.stella-1/lib/arm64/libstartup.so',
+    { state: 'loading', exports: ['mbedtls_x509_crt_verify', 'mbedtls_ssl_conf_authmode'] });
+globalThis.Process = new Proxy(deep('Process'), { get(t, k) {
+    if (k === 'pointerSize') return 8;
+    if (k === 'pageSize') return 4096;
+    if (k === 'arch') return 'arm64';
+    if (k === 'enumerateRanges') return fakeRanges;
+    if (k === 'enumerateModules') return () => MODULES.filter(m => m.visible);
+    if (k === 'findModuleByName') return n => MODULES.find(m => m.visible && m.name === n) || null;
+    if (k === 'findModuleByAddress') return () => ({ path: '/data/app/x/lib/arm64/libapp.so' });
+    return t[k];
+} });
+function call(names, hook) {
+    const addrs = names.map(n => String(linker.addr(n)));
+    listeners.filter(l => l.on && addrs.includes(l.addr) && l.cb[hook])
+        .forEach(l => l.cb[hook].call({}, hook === 'onEnter' ? [] : { replace() {} }));
+}
+function linkerEvent() {  // a library's constructors run, then dlopen returns
+    call(['__dl__ZN6soinfo17call_constructorsEv'], 'onEnter');
+    call(['__loader_dlopen', '__loader_android_dlopen_ext'], 'onLeave');
+}
+(0, eval)(src);
+if (rpc.exports.setFlags) rpc.exports.setFlags({});
+timers.push({ id: ++seq, t: 100, fn: linkerEvent });          // libstartup still loading
+// A dlopen return just before libstartup's constructors: its debounced walk
+// refuses libstartup (still loading) 20 ms before the one-shot ctor call.
+timers.push({ id: ++seq, t: 1470, fn: () => call(['__loader_dlopen'], 'onLeave') });
+timers.push({ id: ++seq, t: 1500, fn: () => { startup.setState('healthy'); linkerEvent(); } });
+for (let steps = 0; timers.length && steps < 5000; steps++) {
+    timers.sort((a, b) => a.t - b.t || a.id - b.id);
+    const x = timers.shift();
+    if (x.t > 15000) break;
+    now = x.t;
+    try { x.fn(); } catch (e) { sent.push({ harnessError: '' + e.stack }); }
+}
+console.log(JSON.stringify({
+    unsafeParses: PARSES.filter(p => p.state !== 'healthy'),
+    uncheckedParses: PARSES.filter(p => !p.checked),
+    parsed: [...new Set(PARSES.map(p => p.module))].sort(),
+    info: sent.filter(m => m && m.type === 'info').map(m => m.hook),
+    errors: sent.filter(m => m && (m.merge_error || m.harnessError)),
+    guard: sent.filter(m => m && m.hook === 'module-guard').map(m => m.module.split('/').pop()).sort(),
+}));
+"""
+
+
+@pytest.mark.parametrize("on", [["ssl"], None], ids=["ssl-only", "all-categories"])
+def test_bypass_bundle_never_parses_a_partly_mapped_or_loading_module(
+    tmp_path, monkeypatch, on
+) -> None:
+    """The merged script on a process with a partly mapped GMS .odex, a partly
+    mapped app library that matches both native SSL tiers, and libstartup.so
+    still being mapped at the first scans: none of those is parsed while
+    unsafe, and the healthy libraries get the same hooks as before.
+    """
+    r = _run_node(tmp_path, _NODE_MODULE_WALK, _merged_bundle(monkeypatch, on))
+    assert r["errors"] == []
+    assert r["unsafeParses"] == []
+    assert r["uncheckedParses"] == []
+    assert "split_DynamiteLoader_installtime.odex" not in r["parsed"]
+    assert "libbrokenssl.so" not in r["parsed"]
+    assert {"libstartup.so", "stable_cronet_libssl.so", "linker64"} <= set(r["parsed"])
+    info = r["info"]
+    # libstartup.so: hooked once fully mapped, by the pre-init ctor path ...
+    assert "mbedtls:early-ctor-install@libstartup.so" in info
+    mbed = [h for h in info if h.startswith("mbedtls:MNS:")]
+    assert mbed
+    assert "mbedtls_x509_crt_verify" in mbed[0]
+    assert "mbedtls_ssl_conf_authmode" in mbed[0]
+    # ... the cronet BoringSSL module and the system libssl as before.
+    assert (
+        "cronet:stable_cronet_libssl.so:SSL_set_custom_verify+SSL_get_verify_result"
+        in info
+    )
+    assert "libssl.so:SSL_CTX_set_verify" in info
+    assert "cronet:early-ctor-install@libssl.so" in info
+    assert r["guard"] == ["libbrokenssl.so", "libstartup.so"]

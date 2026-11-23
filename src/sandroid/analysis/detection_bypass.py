@@ -171,10 +171,307 @@ function _installEnabledCategories() {
     }
 }
 
+// --- Module parse guard ------------------------------------------------------
+// Frida parses a module's ELF straight from memory, with no fault guard,
+// whenever a script asks for its exports or symbols (findExportByName on a
+// module without a dlopen handle, enumerateExports, enumerateSymbols,
+// ApiResolver('module')). It trusts the program headers: its bounds checks
+// use the span the PT_LOAD segments claim, not what is mapped. A module that
+// is only partly mapped (GmsCore's DynamiteLoader maps
+// split_DynamiteLoader_installtime.odex in pieces) or still being mapped by
+// the linker (its segments still the PROT_NONE reservation) makes it read an
+// unmapped page: SIGSEGV on the agent thread, and the app dies.
+//
+// _moduleParseSafe(m) decides first, with fault-guarded JS reads and the
+// process's range list only:
+//   * name: never .odex/.oat/.vdex/.art/.dex/.jar/.apk/.zip (ART files and
+//     archives mapped like modules);
+//   * ELF header readable, magic \x7fELF, this process's class, little endian;
+//   * program headers readable; every PT_LOAD [vaddr, vaddr + memsz) mapped,
+//     and readable when PF_R. Holes BETWEEN segments are fine: 16 KB-aligned
+//     libraries keep PROT_NONE padding there on 4 KB pages;
+//   * PT_DYNAMIC readable, and every table Frida reads through it (strtab,
+//     symtab, versym, SysV/GNU hash with its chains) inside the module and
+//     readable.
+// Verdicts are cached per path + base + size. A module that fails a memory
+// check may still be loading, so it is checked again on a later call (the
+// dlopen re-scans and timers come back), at most once per _MODSAFE_RETRY_MS
+// and _MODSAFE_MAX_TRIES times in all; calls in between get the refusal,
+// unless they pass ctx.fresh (a one-shot moment such as the linker's
+// constructor call, which must not miss a library that just finished).
+// Every module parse goes through this guard (tests enforce it).
+var _MODSAFE_SKIP_EXT = ['.odex', '.oat', '.vdex', '.art', '.dex', '.jar',
+                         '.apk', '.zip'];
+var _MODSAFE_RETRY_MS = 100;
+var _MODSAFE_MAX_TRIES = 30;
+var _MODSAFE_MAX_REPORTS = 40;
+var _modSafeCache = {};   // key -> true | false (settled)
+var _modSafeTries = {};   // key -> {n: failed memory checks, at: last one (ms)}
+var _modSafeReported = {};
+var _modSafeReports = 0;
+
+function _modSafeNum(p) { return parseInt(p.toString(), 16); }
+
+// The process's ranges as sorted [{b, e, r (readable), m (mapped)}], numbers.
+function _modSafeRanges(ctx) {
+    if (ctx.ranges) return ctx.ranges;
+    var rs = Process.enumerateRanges('---');
+    var out = [];
+    var sorted = true;
+    for (var i = 0; i < rs.length; i++) {
+        var p = rs[i].protection || '---';
+        var b = _modSafeNum(rs[i].base);
+        if (out.length && b < out[out.length - 1].b) sorted = false;
+        out.push({b: b, e: b + rs[i].size, r: p.charAt(0) === 'r', m: p !== '---'});
+    }
+    if (!sorted) out.sort(function (x, y) { return x.b - y.b; });
+    ctx.ranges = out;
+    return out;
+}
+
+// Is [start, end) covered without a hole, by readable (or at least mapped) ranges?
+function _modSafeCovered(ctx, start, end, needRead) {
+    if (!(end > start)) return end === start;
+    var rs = _modSafeRanges(ctx);
+    var lo = 0, hi = rs.length - 1, i = -1;
+    while (lo <= hi) {
+        var mid = (lo + hi) >> 1;
+        if (rs[mid].b <= start) { i = mid; lo = mid + 1; } else { hi = mid - 1; }
+    }
+    if (i < 0) return false;
+    var cur = start;
+    while (cur < end) {
+        if (i >= rs.length) return false;
+        var r = rs[i];
+        if (r.b > cur || r.e <= cur) return false;
+        if (needRead ? !r.r : !r.m) return false;
+        cur = r.e;
+        i++;
+    }
+    return true;
+}
+
+// [ok, settled, reason]; settled verdicts are cached, the rest retried.
+function _modSafeVerdict(m, ctx) {
+    var name = ('' + (m.name || '')).toLowerCase();
+    for (var x = 0; x < _MODSAFE_SKIP_EXT.length; x++) {
+        var ext = _MODSAFE_SKIP_EXT[x];
+        if (name.length >= ext.length && name.slice(-ext.length) === ext) {
+            return [false, true, 'not a library (' + ext + ')'];
+        }
+    }
+    var base = m.base;
+    if (!base || base.isNull()) return [false, false, 'no base address'];
+    var W = Process.pointerSize;
+    var wide = W === 8;
+    function word(p) { return wide ? p.readU64().toNumber() : p.readU32(); }
+    var phoff, phentsize, phnum;
+    try {
+        if (base.readU32() !== 0x464c457f) return [false, true, 'not ELF'];
+        if (base.add(4).readU8() !== (wide ? 2 : 1) || base.add(5).readU8() !== 1) {
+            return [false, true, 'foreign ELF class'];
+        }
+        phoff = wide ? base.add(32).readU64().toNumber() : base.add(28).readU32();
+        phentsize = base.add(wide ? 54 : 42).readU16();
+        phnum = base.add(wide ? 56 : 44).readU16();
+    } catch (e) {
+        return [false, false, 'ELF header unreadable'];
+    }
+    if (phentsize !== (wide ? 56 : 32) || phnum === 0 || phnum > 256) {
+        return [false, true, 'bad program header table'];
+    }
+    var loads = [], dyn = null, pref = null;
+    try {
+        for (var i = 0; i < phnum; i++) {
+            var ph = base.add(phoff + i * phentsize);
+            var type = ph.readU32();
+            if (type !== 1 && type !== 2) continue;  // PT_LOAD, PT_DYNAMIC
+            var off, vaddr, filesz, memsz, flags;
+            if (wide) {
+                flags = ph.add(4).readU32();
+                off = word(ph.add(8));
+                vaddr = word(ph.add(16));
+                filesz = word(ph.add(32));
+                memsz = word(ph.add(40));
+            } else {
+                off = ph.add(4).readU32();
+                vaddr = ph.add(8).readU32();
+                filesz = ph.add(16).readU32();
+                memsz = ph.add(20).readU32();
+                flags = ph.add(24).readU32();
+            }
+            if (type === 1) {
+                loads.push({vaddr: vaddr, memsz: memsz, flags: flags});
+                if (off === 0 && pref === null) pref = vaddr;
+            } else if (dyn === null) {
+                dyn = {vaddr: vaddr, filesz: filesz};
+            }
+        }
+    } catch (e) {
+        return [false, false, 'program headers unreadable'];
+    }
+    if (!loads.length) return [false, true, 'no PT_LOAD'];
+    if (pref === null) pref = 0;  // Frida's preferred address
+    var highest = 0;
+    loads.forEach(function (l) { highest = Math.max(highest, l.vaddr + l.memsz); });
+    var b0 = _modSafeNum(base);
+    var top = b0 + (highest - pref);
+    // Where Frida reads the in-memory copy of the ELF virtual address v.
+    function online(v) { return b0 + (v - pref); }
+    function inside(a, len) { return a >= b0 && a + len <= top; }
+    for (var j = 0; j < loads.length; j++) {
+        var l = loads[j];
+        if (!l.memsz) continue;
+        if (l.vaddr < pref) return [false, true, 'segment below the load base'];
+        if (!_modSafeCovered(ctx, online(l.vaddr), online(l.vaddr) + l.memsz,
+                             (l.flags & 4) !== 0)) {
+            return [false, false, 'segment not (yet) mapped'];
+        }
+    }
+    if (dyn === null) return [true, true, 'ok'];
+    var dynAt = online(dyn.vaddr);
+    var entSize = 2 * W;
+    var n = Math.floor(dyn.filesz / entSize);
+    if (!inside(dynAt, n * entSize)) return [false, true, 'dynamic section outside the module'];
+    if (!_modSafeCovered(ctx, dynAt, dynAt + n * entSize, true)) {
+        return [false, false, 'dynamic section unreadable'];
+    }
+    var tabs = {};
+    var adjusted = false;
+    var hashTag = null;  // the first hash table in dynamic order wins, as in Frida
+    try {
+        for (var k = 0; k < n; k++) {
+            var d = base.add(dynAt - b0 + k * entSize);
+            var tag = d.readU32();
+            if (wide && d.add(4).readU32() !== 0) continue;  // a tag we never read
+            var val = word(d.add(W));
+            if (tag === 5 || tag === 6) adjusted = adjusted || val > b0;  // STRTAB, SYMTAB
+            if ((tag === 4 || tag === 0x6ffffef5) && hashTag === null) hashTag = tag;
+            // DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT, DT_GNU_HASH, DT_VERSYM
+            if ([4, 5, 6, 10, 11, 0x6ffffef5, 0x6ffffff0].indexOf(tag) !== -1 &&
+                    !(tag in tabs)) {
+                tabs[tag] = val;
+            }
+        }
+    } catch (e) {
+        return [false, false, 'dynamic section unreadable'];
+    }
+    function at(tag) { return adjusted ? tabs[tag] : online(tabs[tag]); }
+    function readable(a, len) {
+        if (!inside(a, len)) return 'outside';
+        return _modSafeCovered(ctx, a, a + len, true) ? 'ok' : 'unreadable';
+    }
+    var checks = [];  // [what, address, length]
+    if (5 in tabs) checks.push(['string table', at(5), (10 in tabs) ? tabs[10] : 1]);
+    var count = 1;
+    try {
+        if (hashTag === 4) {
+            var h = at(4);
+            var hs = readable(h, 8);
+            if (hs !== 'ok') return [false, hs === 'outside', 'SysV hash ' + hs];
+            count = base.add(h - b0 + 4).readU32();
+        } else if (hashTag === 0x6ffffef5) {
+            var g = at(0x6ffffef5);
+            var gs = readable(g, 16);
+            if (gs !== 'ok') return [false, gs === 'outside', 'GNU hash ' + gs];
+            var gp = base.add(g - b0);
+            var nbuckets = gp.readU32(), symoffset = gp.add(4).readU32();
+            var bloom = gp.add(8).readU32();
+            var bucketsAt = g + 16 + bloom * W;
+            var chainAt = bucketsAt + nbuckets * 4;
+            var bs = readable(g, chainAt - g + 4);
+            if (bs !== 'ok') return [false, bs === 'outside', 'GNU hash buckets ' + bs];
+            var highestIdx = 0;
+            if (nbuckets) {
+                var buckets = new Uint32Array(base.add(bucketsAt - b0).readByteArray(nbuckets * 4));
+                for (var q = 0; q < buckets.length; q++) {
+                    if (buckets[q] > highestIdx) highestIdx = buckets[q];
+                }
+            }
+            if (highestIdx >= symoffset) {
+                for (var steps = 0; ; steps++) {
+                    var ca = chainAt + (highestIdx - symoffset) * 4;
+                    if (steps > 1000000 || readable(ca, 4) !== 'ok') {
+                        return [false, true, 'GNU hash chain runs off'];
+                    }
+                    if (base.add(ca - b0).readU32() & 1) break;
+                    highestIdx++;
+                }
+            }
+            count = highestIdx + 1;
+        }
+    } catch (e) {
+        return [false, false, 'hash table unreadable'];
+    }
+    var syment = (11 in tabs) ? tabs[11] : (wide ? 24 : 16);
+    if (6 in tabs) checks.push(['symbol table', at(6), Math.max(count, 1) * syment]);
+    if (0x6ffffff0 in tabs) checks.push(['version table', at(0x6ffffff0), Math.max(count, 1) * 2]);
+    for (var c = 0; c < checks.length; c++) {
+        var st = readable(checks[c][1], checks[c][2]);
+        if (st !== 'ok') return [false, st === 'outside', checks[c][0] + ' ' + st];
+    }
+    return [true, true, 'ok'];
+}
+
+// May Frida parse module `m`'s ELF (exports, symbols) without faulting?
+// `ctx` (optional, {}) shares one range snapshot across a walk of many
+// modules; {fresh: true} re-checks a refused module even within the spacing.
+function _moduleParseSafe(m, ctx) {
+    try {
+        if (!m) return false;
+        var key = (m.path || m.name) + '@' + m.base + '+' + m.size;
+        var known = _modSafeCache[key];
+        if (known !== undefined) return known;
+        var tries = _modSafeTries[key];
+        var now = Date.now();
+        var spaced = !tries || now - tries.at >= _MODSAFE_RETRY_MS;
+        if (!spaced && !(ctx && ctx.fresh)) return false;
+        var v = _modSafeVerdict(m, ctx || {});
+        if (v[1]) {
+            _modSafeCache[key] = v[0];
+        } else if (spaced) {
+            tries = _modSafeTries[key] = {n: (tries ? tries.n : 0) + 1, at: now};
+            if (tries.n >= _MODSAFE_MAX_TRIES) _modSafeCache[key] = false;
+        }
+        if (!v[0] && v[2].indexOf('not a library') !== 0 && !_modSafeReported[key] &&
+                _modSafeReports < _MODSAFE_MAX_REPORTS) {
+            _modSafeReported[key] = true;
+            _modSafeReports++;
+            send({type: 'debug', hook: 'module-guard', module: '' + (m.path || m.name),
+                  reason: v[2], retry: !v[1]});
+        }
+        return v[0];
+    } catch (e) {
+        return false;
+    }
+}
+
+// The exports of the `linker*` modules whose name contains `part`: what
+// ApiResolver('module').enumerateMatches('exports:linker*!*<part>*') gave,
+// through the guard.
+function _linkerExports(part) {
+    var out = [];
+    var ctx = {};
+    Process.enumerateModules().forEach(function (m) {
+        if (('' + m.name).indexOf('linker') !== 0) return;
+        if (!_moduleParseSafe(m, ctx)) return;
+        var seen = {};
+        try {
+            m.enumerateExports().forEach(function (e) {
+                if (e.name.indexOf(part) === -1 || seen[e.name]) return;
+                seen[e.name] = true;
+                out.push({name: m.path + '!' + e.name, address: e.address});
+            });
+        } catch (e) {}
+    });
+    return out;
+}
+
 function _findExport(lib, name) {
     try {
         var m = Process.findModuleByName(lib);
         if (m === null) return null;
+        if (!_moduleParseSafe(m)) return null;
         return m.findExportByName(name);
     } catch (e) {
         return null;

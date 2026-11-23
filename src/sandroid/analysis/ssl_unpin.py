@@ -418,10 +418,12 @@ function _suJavaTier() {
 
     function exportAddrMap(mod) {
         var map = {};
+        if (!_moduleParseSafe(mod)) return map;
         try { mod.enumerateExports().forEach(function(e) { map[e.name] = e.address; }); } catch (e) {}
         return map;
     }
     function symbolAddr(mod, name) {
+        if (!_moduleParseSafe(mod)) return null;
         try {
             var syms = mod.enumerateSymbols();
             for (var i = 0; i < syms.length; i++) {
@@ -431,8 +433,12 @@ function _suJavaTier() {
         return null;
     }
 
-    function hookModule(mod) {
+    // Both parse the module's ELF: only after the shared guard (preamble's
+    // _moduleParseSafe) says it is fully mapped. Not latched when it is not,
+    // so a later re-scan retries a library that was still loading.
+    function hookModule(mod, ctx) {
         if (!mod || hookedModules[mod.name]) return false;
+        if (!_moduleParseSafe(mod, ctx)) return false;
         var em = exportAddrMap(mod);
         var setCV    = em['SSL_set_custom_verify']     || symbolAddr(mod, 'SSL_set_custom_verify');
         var setCtxCV = em['SSL_CTX_set_custom_verify'] || symbolAddr(mod, 'SSL_CTX_set_custom_verify');
@@ -513,8 +519,9 @@ function _suJavaTier() {
         ['_ZN3net21CertVerifyProcAndroid14VerifyInternalEPNS_15X509CertificateERKNSt4__Cr12basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEESB_SB_iPNS_16CertVerifyResultERKNS_16NetLogWithSourceE', 'CertVerifyProcAndroid::VerifyInternal'],
         ['_ZN3net21CertVerifyProcBuiltin14VerifyInternalEPNS_15X509CertificateERKNSt4__Cr12basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEESB_SB_iPNS_16CertVerifyResultERKNS_16NetLogWithSourceE', 'CertVerifyProcBuiltin::VerifyInternal']
     ];
-    function hookNetCertVerify(mod) {
+    function hookNetCertVerify(mod, ctx) {
         if (!mod || hookedNetVerify[mod.name]) return false;
+        if (!_moduleParseSafe(mod, ctx)) return false;
         var done = [];
         NET_VERIFY_SYMS.forEach(function(pair) {
             var addr = symbolAddr(mod, pair[0]);
@@ -631,6 +638,7 @@ function _suJavaTier() {
     }
 
     function scanModules() {
+        var ctx = {};   // one range snapshot for the whole walk
         try {
             Process.enumerateModules().forEach(function(m) {
                 var n = m.name.toLowerCase();
@@ -639,8 +647,8 @@ function _suJavaTier() {
                     n.indexOf('boring') !== -1 || n.indexOf('chrome') !== -1 ||
                     n.indexOf('monochrome') !== -1 || n.indexOf('crypto') !== -1;
                 if (!looksRelevant) return;
-                if (!hookedModules[m.name]) hookModule(m);
-                if (!hookedNetVerify[m.name]) hookNetCertVerify(m);
+                if (!hookedModules[m.name]) hookModule(m, ctx);
+                if (!hookedNetVerify[m.name]) hookNetCertVerify(m, ctx);
                 // Stripped static BoringSSL inside cronet (no symbols at all): a
                 // SEPARATE, additive path from the symbol gate in hookModule() above,
                 // for symbol-less cronet libs it necessarily misses. Keyed on per-load
@@ -680,7 +688,7 @@ function _suJavaTier() {
         // header) — coalesce the cold-spawn dlopen-storm into one scan after the
         // linker goes quiet.
         try {
-            new ApiResolver('module').enumerateMatches('exports:linker*!*dlopen*').forEach(function(d) {
+            _linkerExports('dlopen').forEach(function(d) {
                 Interceptor.attach(d.address, {
                     onLeave: function() { _SU_debounce('cronet', scanModules, 50); }
                 });
@@ -773,7 +781,9 @@ function _suJavaTier() {
     // (split_DynamiteLoader_installtime.odex) only partly, and parsing it
     // SIGSEGVed the gum-js-loop thread ~1 s after every spawn, killing the app
     // (the "spawns 4 times then closes" loop). .odex/.oat/.vdex/.art/.jar and
-    // platform paths are therefore skipped.
+    // platform paths are therefore skipped. This scope filter also keeps the
+    // walk cheap; under it, the shared guard (_moduleParseSafe) still refuses
+    // any app library that is partly mapped or still loading.
     var _MBED_SKIP_DIRS = ['/system/', '/apex/', '/vendor/', '/product/',
                            '/system_ext/', '/odm/'];
     function _mbedCandidate(m) {
@@ -789,13 +799,16 @@ function _suJavaTier() {
     function resolveAnyExport(name) {
         var addr = null;
         if (_mbedTargetModule) {
+            if (!_moduleParseSafe(_mbedTargetModule)) return null;
             try { var a0 = _mbedTargetModule.findExportByName(name); if (a0 && !a0.isNull()) return a0; }
             catch (e) {}
             return null;   // ctor path: don't fall back to a full enumerate in the hot path
         }
+        var ctx = {};   // one range snapshot for the whole walk
         try {
             Process.enumerateModules().some(function(m) {
                 if (!_mbedCandidate(m)) return false;
+                if (!_moduleParseSafe(m, ctx)) return false;
                 try { var a = m.findExportByName(name); if (a && !a.isNull()) { addr = a; return true; } }
                 catch (e) {}
                 return false;
@@ -1023,6 +1036,7 @@ function _suJavaTier() {
             linker = Process.findModuleByName('linker64') || Process.findModuleByName('linker');
         } catch (e) {}
         if (!linker) return false;   // no-op: fall back to debounced dlopen path
+        if (!_moduleParseSafe(linker)) return false;
 
         var ctorAddr = null;
         try {
@@ -1066,6 +1080,7 @@ function _suJavaTier() {
         // Install the right tier's hooks TARGETED to module `mod` (pre-init window).
         function _earlyInstall(mod, tier) {
             try {
+                if (!_moduleParseSafe(mod)) return false;
                 if (tier === 'mbedtls') {
                     _mbedTargetModule = mod;            // cheap findExportByName on this module
                     try { installMbedtlsHooks(); } finally { _mbedTargetModule = null; }
@@ -1095,10 +1110,14 @@ function _suJavaTier() {
                         if (_earlyDoneSet[t.name]) continue;
                         var mod = null;
                         try { mod = Process.findModuleByName(t.name); } catch (e) {}
-                        if (mod) {
+                        // fresh: this ctor call may be the module's only pre-init
+                        // moment, so re-check one a walk refused a moment ago.
+                        if (mod && _moduleParseSafe(mod, {fresh: true})) {
                             _earlyDoneSet[t.name] = _earlyInstall(mod, t.tier) || true;
                         } else {
-                            allDone = false;   // may still load on a later ctor call
+                            // Not loaded, or not fully mapped yet (the guard
+                            // refuses to parse it): try again on a later ctor call.
+                            allDone = false;
                         }
                     }
                     // Detach the (hot) ctor caller once either every target has loaded
@@ -1151,8 +1170,7 @@ function _suJavaTier() {
         // DataGateway opens its gateway.facebook.com TLS very early after libstartup
         // loads, so a longer delay would let that handshake race ahead of the bypass.
         try {
-            new ApiResolver('module')
-                .enumerateMatches('exports:linker*!*dlopen*')
+            _linkerExports('dlopen')
                 .forEach(function(d) {
                     Interceptor.attach(d.address, {
                         onLeave: function() { _SU_debounce('mbedtls', installMbedtlsHooks, 10); }
