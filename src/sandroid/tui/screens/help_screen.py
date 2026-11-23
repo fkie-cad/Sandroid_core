@@ -336,6 +336,8 @@ _HAND_SECTIONS: dict[str, list[tuple[str, str, tuple[str, ...]]]] = {
             ("enter",),
         ),
         ("Esc", "Close (asks once when nothing is selected)", ("escape",)),
+        ("Show", "App's folders / Custom paths / Whole device (by owner)", ()),
+        ("Runs", "All / in every run / not in every run (N of M)", ()),
     ],
     # z on a database's Content tab (modals/db_browser_modal.py).
     "Database browser (z on a database)": [
@@ -368,6 +370,12 @@ _CHAT_PREFIX = "AI chat "
 #: A note in the detail pane under a section's keys (what the view shows,
 #: not keys). Plain words, from the view's owner.
 _SECTION_NOTES: dict[str, str] = {
+    "Files lens": (
+        "Android's /data system folders are grouped rows (Enter opens one); "
+        "/proc, /sys, /dev and /system are hidden (R rules, N raw). "
+        "Inspector Versions: J or a click on 'In N recordings' opens the "
+        "newest recording with the file (Before, After, After (replay 1...n))."
+    ),
     "Network lens": (
         "Columns: Time, App (which app sent the flow), Recipient, Request, "
         "TLS (TLS / plain / TLS failed), Identity, Status, Size (sent / "

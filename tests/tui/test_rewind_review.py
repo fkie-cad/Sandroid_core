@@ -2697,9 +2697,11 @@ async def test_show_runs_and_name_labels_sit_beside_their_fields():
         await settle(pilot)
         row = modal.query_one("#review-scope-row")
         show, scope, runs_label, runs = list(row.children)
-        assert runs_label.display and runs.display  # two runs: "Runs" shows
+        assert runs_label.display  # two runs: "Runs" shows
+        assert runs.display
         for label, field in ((show, scope), (runs_label, runs)):
-            assert isinstance(label, Label) and isinstance(field, Select)
+            assert isinstance(label, Label)
+            assert isinstance(field, Select)
             assert label.content_region.y == field.content_region.y
             assert label.content_region.right <= field.region.x
         name = modal.query_one("#review-name-row Label", Label)

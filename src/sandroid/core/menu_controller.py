@@ -130,7 +130,9 @@ class MenuController:
             ["forensic", "malware"],
             description=(
                 "Save a start point and record what you do on the device (any "
-                "lens); r again stops and opens Review"
+                "lens; no app or monitor needed, lists the whole device's "
+                "files); r again stops and opens Review. Every recording "
+                "appears in Sessions"
             ),
             inline_text="[r]ecord an action",
         )
@@ -230,7 +232,11 @@ class MenuController:
             "o",
             ActionCategory.FILES,
             ["forensic"],
-            description="Monitor filesystem changes",
+            description=(
+                "Monitor file changes: App, Path or Whole device (every "
+                "process, /data and shared storage; kprobe only). Only files "
+                "(on by default) leaves out sockets, pipes, /proc, /sys, /dev"
+            ),
             inline_text="[o]bserve filesystem changes",
         )
         self._register(

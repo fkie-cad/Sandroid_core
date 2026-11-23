@@ -1066,7 +1066,8 @@ def test_failed_after_replay_says_not_copied_and_a_plain_rewind_hides_it(files_r
 
 def test_a_plain_rewind_after_replays_never_says_no_replay_yet(files_root):
     """E2E: a plain Rewind on a recording with replays said "no replay yet"
-    (it looked at the latest run only)."""
+    (it looked at the latest run only).
+    """
     path = "/data/data/p/files/w.txt"
     rec = rewind.Recording(rec_id="rec-1", name="R", pkg="p", serial="s")
     rec.set_role(path, "before", _version(path, "v001_10-00-00", b"a\n"))

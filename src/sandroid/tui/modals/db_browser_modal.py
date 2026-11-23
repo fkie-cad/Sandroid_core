@@ -597,8 +597,13 @@ class DbBrowserModal(ForensicModal[str | None]):
         self._open_input("search", self._needle)
 
     def action_query(self) -> None:
+        # Only the editable default of the query field; the query itself runs
+        # read-only through the browser's authorizer.
+        quoted = '"' + self._table.replace('"', '""') + '"' if self._table else ""
         default = self._last_sql or (
-            f'SELECT * FROM "{self._table}" LIMIT 100' if self._table else "SELECT "
+            f"SELECT * FROM {quoted} LIMIT 100"  # nosec B608
+            if self._table
+            else "SELECT "
         )
         self._open_input("sql", default)
 
