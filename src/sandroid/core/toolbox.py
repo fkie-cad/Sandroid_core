@@ -118,6 +118,10 @@ def _service(name: str):
     return getattr(svc_module, name)()
 
 
+#: ``Toolbox.is_dexray_insight_available`` (None: not looked up yet).
+_dexray_insight_available: bool | None = None
+
+
 class Toolbox(metaclass=_ToolboxMeta):
     """Stateless delegation facade for Android forensic analysis utilities.
 
@@ -361,15 +365,24 @@ class Toolbox(metaclass=_ToolboxMeta):
     def is_dexray_insight_available() -> bool:
         """Check if dexray-insight package is installed.
 
-        Returns:
-            True if dexray-insight is importable, False otherwise
-        """
-        try:
-            from dexray_insight import asam
+        Looks the package up without importing it: the ``a`` key checks
+        this on the UI thread (``MenuController.validate_action``), and
+        importing Insight there froze the UI (and waited on any background
+        thread importing it). Cached after the first lookup.
 
-            return asam is not None
-        except ImportError:
-            return False
+        Returns:
+            True if dexray-insight is installed, False otherwise
+        """
+        global _dexray_insight_available
+        if _dexray_insight_available is None:
+            import importlib.util
+
+            try:
+                found = importlib.util.find_spec("dexray_insight") is not None
+            except (ImportError, ValueError):
+                found = False
+            _dexray_insight_available = found
+        return _dexray_insight_available
 
     # ==================== Setup & Checks ====================
 

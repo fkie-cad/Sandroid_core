@@ -92,6 +92,24 @@ DEVICE_POLL_SECONDS = 10.0
 #: unambiguous auto-reconnect -- snapshot load, emulator restart -- a chance).
 DETACHED_DEVICES_DELAY = 4.0
 
+#: Threads of the app loop's default executor. Every ``run_worker(...,
+#: thread=True)`` runs in it (Textual: ``loop.run_in_executor(None, ...)``),
+#: and asyncio's default (min(32, CPUs + 4): 14 on a 10-core Mac) is shared
+#: by every polling, pulling, installing or modal-waiting worker: once they
+#: hold every thread, a key's action worker (the ``a`` dialog) queued behind
+#: them for ~20 s. Threads start on demand, so the cap costs nothing idle.
+WORKER_THREADS = 64
+
+
+def install_worker_pool(loop, max_workers: int = WORKER_THREADS) -> None:
+    """Give ``loop`` a default executor with ``max_workers`` threads."""
+    loop.set_default_executor(
+        concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="tui-worker"
+        )
+    )
+
+
 # Module-level reference for cross-thread access (ContextVars don't work across threads).
 _current_tui_app: Optional["SandroidTUI"] = None
 
@@ -654,6 +672,12 @@ class SandroidTUI(App):
         global _current_tui_app
         _current_tui_app = self
         logger.debug("[APP MOUNT] Starting Sandroid TUI app mount")
+        try:
+            import asyncio
+
+            install_worker_pool(asyncio.get_running_loop())
+        except Exception:
+            logger.debug("worker pool not installed", exc_info=True)
         self._modal_manager = ModalManager(self)
         self._modal_manager.activate()
         self._apply_theme(self._sandroid_theme)

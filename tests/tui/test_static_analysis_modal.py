@@ -261,3 +261,88 @@ def test_app_picker_esc_is_a_cancel(monkeypatch) -> None:
     )
     result = asyncio.run(cmd.execute(CommandContext(toolbox=object())))
     assert result.error == "cancelled"
+
+
+# --------------------------------------------------------------------------
+# the dialog appears at once: nothing slow before it (key -> worker -> modal)
+# --------------------------------------------------------------------------
+
+
+def test_dexray_check_looks_the_package_up_without_importing_it(monkeypatch) -> None:
+    # validate_action runs this on the UI thread for the ``a`` key.
+    import importlib.util
+
+    from sandroid.core import toolbox
+
+    looked_up: list[str] = []
+
+    def find_spec(name, *args):
+        looked_up.append(name)
+        return object()
+
+    monkeypatch.setattr(toolbox, "_dexray_insight_available", None)
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    assert toolbox.Toolbox.is_dexray_insight_available()
+    assert toolbox.Toolbox.is_dexray_insight_available()
+    assert looked_up == ["dexray_insight"]  # top level only: no import, cached
+    monkeypatch.setattr(toolbox, "_dexray_insight_available", None)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None)
+    assert not toolbox.Toolbox.is_dexray_insight_available()
+
+
+class _PoolHarness(App):
+    def on_mount(self) -> None:
+        import asyncio
+
+        from sandroid.tui.app import install_worker_pool
+
+        install_worker_pool(asyncio.get_running_loop())
+
+
+async def test_an_action_worker_starts_while_many_workers_block() -> None:
+    # With asyncio's default executor (min(32, CPUs + 4) threads, shared by
+    # every thread worker) the key's worker queued behind blocked ones: the
+    # ``a`` dialog took ~20 s to appear.
+    import os
+    import threading
+    import time
+
+    from sandroid.tui.app import WORKER_THREADS
+
+    busy = min(32, (os.cpu_count() or 1) + 4)
+    assert busy + 1 < WORKER_THREADS
+    release = threading.Event()
+    started = threading.Event()
+    app = _PoolHarness()
+    async with app.run_test() as pilot:
+        for _ in range(busy):
+            app.run_worker(lambda: release.wait(10), thread=True)
+        t0 = time.monotonic()
+        app.run_worker(started.set, thread=True)
+        ok = await until(pilot, started.is_set, timeout=5)
+        waited = time.monotonic() - t0
+        release.set()
+    assert ok
+    assert waited < 2.0
+
+
+def test_a_late_action_worker_is_logged(caplog) -> None:
+    import logging
+    import time
+    from types import SimpleNamespace
+
+    from sandroid.tui.screens import main_screen
+
+    screen = SimpleNamespace(
+        _controller=SimpleNamespace(
+            get_action_by_name=lambda name: None,
+            execute_action=lambda name, queue: None,
+        ),
+        app=SimpleNamespace(call_from_thread=lambda *a, **kw: None),
+        _refresh_after_action=lambda: None,
+    )
+    with caplog.at_level(logging.WARNING, logger=main_screen.__name__):
+        main_screen.MainScreen._execute_action_sync(
+            screen, "static_analysis", None, queued_at=time.monotonic() - 18.0
+        )
+    assert "Action static_analysis waited 18" in caplog.text

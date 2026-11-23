@@ -7,6 +7,7 @@ Enter→Inspector hook, scope, badges, log drawer) are documented in
 
 import itertools
 import logging
+import time
 from typing import TYPE_CHECKING
 
 from textual.app import ComposeResult
@@ -55,6 +56,10 @@ if TYPE_CHECKING:
     from sandroid.core.actionQ import ActionQ
 
 logger = logging.getLogger(__name__)
+
+#: An action worker starting later than this after its key is logged (the
+#: app's worker threads were all busy; see ``tui.app.WORKER_THREADS``).
+ACTION_START_WARN_S = 2.0
 
 #: Task sources whose TASK_OUTPUT events must NOT reach Background Activity
 #: because they already have their own dedicated display surface (monitor's
@@ -3238,7 +3243,10 @@ class MainScreen(Screen):
 
             self.run_worker(
                 functools.partial(
-                    self._execute_action_sync, action_name, self.action_queue
+                    self._execute_action_sync,
+                    action_name,
+                    self.action_queue,
+                    queued_at=time.monotonic(),
                 ),
                 name=f"action_{action_name}",
                 exclusive=False,
@@ -3257,7 +3265,12 @@ class MainScreen(Screen):
                 )
             )
 
-    def _execute_action_sync(self, action_name: str, action_queue: "ActionQ") -> None:
+    def _execute_action_sync(
+        self,
+        action_name: str,
+        action_queue: "ActionQ",
+        queued_at: float | None = None,
+    ) -> None:
         """Execute an action synchronously (runs in worker thread).
 
         This runs in a thread pool worker, allowing the main Textual thread
@@ -3266,7 +3279,15 @@ class MainScreen(Screen):
         Args:
             action_name: Name of the action to execute
             action_queue: ActionQ instance
+            queued_at: ``time.monotonic()`` when the key queued the worker; a
+                late start (every worker thread busy) is logged.
         """
+        if queued_at is not None:
+            waited = time.monotonic() - queued_at
+            if waited > ACTION_START_WARN_S:
+                logger.warning(
+                    "Action %s waited %.1f s for a worker thread", action_name, waited
+                )
         try:
             # Get command result from execution
             from sandroid.core.actionq_commands import (
