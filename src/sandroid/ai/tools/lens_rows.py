@@ -1819,7 +1819,13 @@ MAX_AUTO_PLACES = 10
 #: ``where`` fields that name a place inside a row (the others, such as
 #: method, status, host or ops, have none).
 _PLACE_FIELDS = {
-    "network": ("header_contains", "body_contains", "text", "url_regex"),
+    "network": (
+        "header_contains",
+        "body_contains",
+        "text",
+        "url_regex",
+        "content_type_glob",
+    ),
     "files": ("content_contains",),
 }
 
@@ -1996,6 +2002,22 @@ def _body_places(detail: Any, row: Any, needle: _Needle, masked: bool) -> list[d
                 places = [{"part": "body", "side": side, "text": found}]
         out.extend(places)
     return out
+
+
+def _content_type_places(row: Any, patterns: list[str]) -> list[dict]:
+    """The Content-Type header of each side whose type matches *patterns*
+    (the row's request / response type, as ``content_type_glob`` matched it).
+    """
+    from sandroid.services import content_marks as cm
+
+    if not isinstance(row, Mapping):
+        return []
+    fields = {"request": "req_type", "response": "resp_type"}
+    return [
+        {"part": "header", "side": side, "name": "content-type"}
+        for side in cm.SIDES
+        if row.get(fields[side]) and _glob_any(str(row.get(fields[side])), patterns)
+    ]
 
 
 def _url_places(row: Any, needle: _Needle, masked: bool) -> list[dict]:
@@ -2195,12 +2217,16 @@ def _where_marks(
     """
     where = dict(where or {})
     regex = bool(where.get("regex"))
-    needles: list[tuple[str, _Needle, str]] = []
+    needles: list[tuple[str, Any, str]] = []
     for field in _PLACE_FIELDS[lens]:
         value = where.get(field)
         if value is None or value == [] or value == "":
             continue
-        needle = _Needle(value, regex or field == "url_regex", field)
+        if field == "content_type_glob":
+            # A glob, not a needle: it marks the matching Content-Type header.
+            needle: Any = [str(p) for p in _as_list(value)]
+        else:
+            needle = _Needle(value, regex or field == "url_regex", field)
         needles.append((field, needle, _where_words(field, value, regex)))
     if not needles:
         return None
@@ -2218,6 +2244,8 @@ def _where_marks(
                 got = _body_places(source(), row, needle, masked)
             elif field == "content_contains":
                 got = _file_places(source, needle, masked)
+            elif field == "content_type_glob":
+                got = _content_type_places(row, needle)
             else:
                 got = _url_places(row, needle, masked)
             places.extend((place, reason) for place in got)
@@ -2296,9 +2324,8 @@ def _store_auto_marks(
         "filters (fields, globs, literal text; no model). Sees exactly the "
         "rows the lens shows (TLS failures included); scope='all' adds the "
         "rows its filters hide. apply=highlight or filter highlights the "
-        "matches in the lens (or shows only them) and marks where text / "
-        "*_contains matched (header, query parameter, JSON field, prefs key, "
-        "text); never copy keys around. Returns N of M, "
+        "matches in the lens (or shows only them) and marks the matched "
+        "places inside rows (see apply); never copy keys around. Returns N of M, "
         "hidden_by_lens_filters and at most 50 keys. Use "
         "classify_rows when matching needs judgement. With apply, pass label "
         "(the ask) and short (1-3 words)."
@@ -2314,7 +2341,12 @@ def _store_auto_marks(
                 "enum": ["none", "highlight", "filter"],
                 "description": (
                     "none (default) only reports; highlight tints the matches; "
-                    "filter shows only them (the lens's AI filter)."
+                    "filter shows only them (the lens's AI filter). Both also "
+                    "mark where these where fields matched inside each row: "
+                    "header_contains (header), body_contains (JSON field, form "
+                    "field, text), text / url_regex (query parameter, URL), "
+                    "content_type_glob (the Content-Type header), Files "
+                    "content_contains (JSON field, prefs key, text)."
                 ),
                 "default": "none",
             },

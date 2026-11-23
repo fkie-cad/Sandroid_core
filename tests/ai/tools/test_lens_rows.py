@@ -2160,6 +2160,16 @@ def _set_detail(flow_dir, fid, **parts):
         ),
         ({"text": "imei"}, "a1", {"part": "query", "name": "imei"}),
         ({"url_regex": "/login$"}, "a3", {"part": "url"}),
+        (
+            {"content_type_glob": "image/*"},
+            "a2",
+            {"part": "header", "side": "response", "name": "content-type"},
+        ),
+        (
+            {"content_type_glob": ["*form*"]},
+            "a3",
+            {"part": "header", "side": "request", "name": "content-type"},
+        ),
     ],
 )
 def test_find_rows_apply_marks_the_matched_place(store, flow_dir, where, key, anchor):
@@ -2170,7 +2180,45 @@ def test_find_rows_apply_marks_the_matched_place(store, flow_dir, where, key, an
     assert "marked" in result["summary"]
     (mark,) = [m for m in store.marks_for("network", key) if dict(m.anchor) == anchor]
     assert mark.group == result["highlight_id"]
-    assert mark.reason.split(" ")[0] in {"headers", "body", "text", "URL"}
+    assert mark.reason.split(" ")[0] in {"headers", "body", "text", "URL", "content"}
+
+
+def test_find_rows_content_type_glob_marks_each_matching_side(store, flow_dir):
+    """Request and response both JSON: both Content-Type headers are marked;
+    a side whose type does not match is not.
+    """
+    result = lens_rows.find_rows(
+        "network", {"content_type_glob": "application/json"}, apply="highlight"
+    )
+    assert result["keys"] == ["a1"]
+    assert _anchors("network", "a1") == [
+        {"part": "header", "side": "request", "name": "content-type"},
+        {"part": "header", "side": "response", "name": "content-type"},
+    ]
+    (reason,) = {m.reason for m in store.marks_for("network", "a1")}
+    assert reason == "content type application/json"
+    images = lens_rows.find_rows(
+        "network", {"content_type_glob": "image/png"}, apply="filter"
+    )
+    assert images["keys"] == ["a2"]
+    assert _anchors("network", "a2") == [
+        {"part": "header", "side": "response", "name": "content-type"}
+    ]
+
+
+def test_find_rows_apply_describes_the_fields_that_mark_places():
+    spec = get_tool_registry().get_spec("find_rows")
+    apply_words = spec.parameters["properties"]["apply"]["description"]
+    for field in (
+        "header_contains",
+        "body_contains",
+        "text",
+        "url_regex",
+        "content_type_glob",
+        "content_contains",
+    ):
+        assert field in apply_words
+    assert "see apply" in spec.description
 
 
 def test_find_rows_marks_only_with_apply_and_place_fields(store, flow_dir):
