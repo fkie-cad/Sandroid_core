@@ -5,7 +5,9 @@ Network and Files lenses show) and without a device resource:
 
 * ``find_rows`` -- deterministic ``where`` predicates over the lens rows; with
   ``apply`` it creates (or extends) a highlight set or an AI filter itself, so
-  key lists never travel through the model.
+  key lists never travel through the model, and marks where the text fields
+  matched (header, query parameter, JSON / form field, prefs key, text; at
+  most 5 a row).
 * ``classify_rows`` -- judgement queries ("personal data"): the batched model
   classifier of :mod:`sandroid.ai.row_classifier`, run through the chat
   session's client (non-reserved gateway slots), rows lighting up per batch.
@@ -49,6 +51,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import json
 import logging
 import re
 import time
@@ -1803,6 +1806,436 @@ def _existing_set(store: Any, lens: str, set_id: str) -> Any:
 
 
 # =============================================================================
+# Automatic marks (find_rows / classify_rows with apply)
+# =============================================================================
+
+#: Marks stored per row by ``find_rows`` / ``classify_rows`` with apply.
+MAX_AUTO_MARKS = 5
+#: Places looked for (``find_rows``) or taken from a verdict
+#: (``classify_rows``) per row; the first :data:`MAX_AUTO_MARKS` that
+#: resolve are stored.
+MAX_AUTO_PLACES = 10
+#: ``where`` fields that name a place inside a row (the others, such as
+#: method, status, host or ops, have none).
+_PLACE_FIELDS = {
+    "network": ("header_contains", "body_contains", "text", "url_regex"),
+    "files": ("content_contains",),
+}
+
+
+class _Needle:
+    """One ``where`` field's text, located inside a row: a case-insensitive
+    literal or the field's guarded regex (as its predicate matched it).
+    """
+
+    __slots__ = ("literal", "pattern", "value")
+
+    def __init__(self, value: Any, regex: bool, field: str) -> None:
+        self.value = str(value)
+        self.literal = None if regex else self.value.lower()
+        self.pattern = _compile_regex(self.value, field) if regex else None
+
+    def find(self, text: Any, cap: int = HAYSTACK_CAP) -> str | None:
+        """The first matched text in *text* (its first *cap* characters).
+
+        A regex runs line by line (each line at most
+        :data:`CONTENT_REGEX_WINDOW` characters) within
+        :data:`REGEX_ROW_BUDGET_S`, as the content predicate does.
+        """
+        s = str(text or "")[:cap]
+        if self.pattern is None:
+            if self.literal and self.literal in s.lower():
+                return self.value
+            return None
+        if len(s) <= CONTENT_REGEX_WINDOW and "\n" not in s:
+            found = self.pattern.search(s)
+            return found.group(0) if found else None
+        deadline = time.monotonic() + REGEX_ROW_BUDGET_S
+        for line in s.splitlines():
+            found = self.pattern.search(line[:CONTENT_REGEX_WINDOW])
+            if found:
+                return found.group(0)
+            if time.monotonic() > deadline:
+                break
+        return None
+
+    def text_anchor(self, text: Any, cap: int = HAYSTACK_CAP) -> str | None:
+        """The matched text as a ``text`` anchor (3-200 characters), or None."""
+        from sandroid.services import content_marks as cm
+
+        got = self.find(text, cap)
+        if got is None or not cm.TEXT_MIN <= len(got) <= cm.TEXT_MAX:
+            return None
+        return got
+
+
+def _sensitive(name: Any) -> bool:
+    """A name whose value masking reduces (secret or personal data)."""
+    from sandroid.ai import row_classifier as rc
+
+    return rc.is_sensitive_name(name) or rc.is_secret_field(name)
+
+
+def _shown_as_is(value: str) -> bool:
+    """Whether masking leaves *value* exactly as it is (nothing reduced)."""
+    from sandroid.ai import row_classifier as rc
+
+    try:
+        return rc.mask_text(value) == value and rc._mask(value) == value
+    except Exception:
+        return False
+
+
+def _pair_hit(needle: _Needle, name: Any, value: Any, masked: bool, sep: str) -> bool:
+    """Whether a named place (header, parameter, field, key) holds the needle.
+
+    With ``ai.mask_sensitive`` on, a match in the name always counts (names
+    are shown); a match that needs the value only when the name is not
+    secret or personal and masking leaves the value as it is, so a mark
+    never tells where a masked value matched.
+    """
+    name, value = str(name), str(value)
+    if needle.find(name) is not None:
+        return True
+    if needle.find(f"{name}{sep}{value}") is None:
+        return False
+    return not masked or (not _sensitive(name) and _shown_as_is(value))
+
+
+def _leaf_text(text: str, node: Any) -> str:
+    """The value of a scanned JSON leaf (a string decoded)."""
+    raw = text[node.start : node.end]
+    if node.kind != "string":
+        return raw
+    if node.closed:
+        try:
+            value = json.loads(raw)
+            return value if isinstance(value, str) else raw
+        except ValueError:
+            return raw[1:-1]
+    return raw[1:]
+
+
+def _json_places(text: str, needle: _Needle, masked: bool) -> list[str]:
+    """JSON paths of the members / leaves of *text* that hold the needle
+    (a member whose key matches, a string or scalar leaf whose value does).
+    """
+    from sandroid.services import content_marks as cm
+
+    out: list[str] = []
+    for node in cm.scan_json(text):
+        if not node.path:
+            continue
+        last = node.path[-1]
+        name = last if isinstance(last, str) else ""
+        if masked and any(
+            isinstance(seg, str) and _sensitive(seg) for seg in node.path[:-1]
+        ):
+            continue  # inside a masked member: nothing of it is shown
+        if name and needle.find(name) is not None:
+            hit = True
+        elif node.kind in ("string", "scalar"):
+            value = _leaf_text(text, node)
+            hit = needle.find(value) is not None and (
+                not masked or (not _sensitive(name) and _shown_as_is(value))
+            )
+        else:
+            hit = False
+        if hit:
+            path = cm.format_json_path(node.path)
+            if path not in out:
+                out.append(path)
+            if len(out) >= MAX_AUTO_PLACES:
+                break
+    return out
+
+
+def _header_places(detail: Any, needle: _Needle, masked: bool) -> list[dict]:
+    from sandroid.services import content_marks as cm
+
+    return [
+        {"part": "header", "side": side, "name": name}
+        for side in cm.SIDES
+        for name, value in cm.headers_of(detail, side)
+        if _pair_hit(needle, name, value, masked, ": ")
+    ]
+
+
+def _body_places(detail: Any, row: Any, needle: _Needle, masked: bool) -> list[dict]:
+    """A JSON body: the paths holding the needle; a form body: the fields;
+    else (or when no field holds it) the matched text.
+    """
+    from sandroid.services import content_marks as cm
+
+    out: list[dict] = []
+    for side in cm.SIDES:
+        body = cm.body_of(detail, side)
+        if cm.body_problem(body):
+            continue
+        text = str(body.get("content") or "")[: cm.BODY_SCAN_CAP]
+        if needle.find(text) is None:
+            continue
+        places: list[dict] = []
+        if text.lstrip()[:1] in ("{", "["):
+            places = [
+                {"part": "body", "side": side, "json": path}
+                for path in _json_places(text, needle, masked)
+            ]
+        elif "x-www-form-urlencoded" in cm.content_type(detail, side, row).lower():
+            places = [
+                {"part": "body", "side": side, "form": name}
+                for name, value in cm.form_pairs(text)
+                if _pair_hit(needle, name, value, masked, "=")
+            ]
+        if not places:
+            found = needle.text_anchor(text)
+            if found:
+                places = [{"part": "body", "side": side, "text": found}]
+        out.extend(places)
+    return out
+
+
+def _url_places(row: Any, needle: _Needle, masked: bool) -> list[dict]:
+    """The query parameters holding the needle, else the URL itself."""
+    from sandroid.services import content_marks as cm
+
+    url = cm.flow_url(row)
+    if not url:
+        return []
+    out: list[dict] = []
+    for name, value, start, _value_start, end in cm.query_spans(url):
+        if _pair_hit(needle, name, value, masked, "=") or (
+            needle.find(url[start:end]) is not None
+            and (not masked or (not _sensitive(name) and _shown_as_is(value)))
+        ):
+            out.append({"part": "query", "name": name})
+    if not out and needle.find(url) is not None:
+        head = url.split("?", 1)[0]
+        shown = head if needle.find(head) is not None else url
+        if not masked or _shown_as_is(shown):
+            out.append({"part": "url"})
+    return out
+
+
+def _file_places(resolver: Any, needle: _Needle, masked: bool) -> list[dict]:
+    """A JSON file: the paths holding the needle; prefs / XML: the keys;
+    else (or when none holds it) the matched text of a text file.
+    """
+    kind = resolver.kind
+    out: list[dict] = []
+    if kind == "json":
+        out = [{"json": path} for path in _json_places(resolver.text(), needle, masked)]
+    elif kind in ("xml", "abx"):
+        from sandroid.core import file_inspect as fi
+
+        root = fi._xml_root_from_file(resolver.copy, kind)
+        for key, (_tag, value) in fi.flatten_xml(root).items():
+            shown = (
+                value
+                if isinstance(value, str)
+                else json.dumps(value, ensure_ascii=False)
+            )
+            if _pair_hit(needle, key, shown, masked, " = "):
+                out.append({"key": key})
+                if len(out) >= MAX_AUTO_PLACES:
+                    break
+    if not out and kind in ("text", "json", "xml"):
+        found = needle.text_anchor(resolver.text(), CONTENT_SEARCH_CAP)
+        if found:
+            out.append({"text": found})
+    return out
+
+
+class _AutoMarks:
+    """Marks of the rows of one ``find_rows`` / ``classify_rows`` apply.
+
+    Places are resolved exactly as ``highlight_rows`` resolves marks
+    (:func:`~sandroid.services.content_marks.resolve_network`, the
+    :class:`~sandroid.services.content_marks.FileResolver` of the row's
+    local copy), so the masking rules hold; at most :data:`MAX_AUTO_MARKS`
+    are kept per row. A place that does not resolve is counted
+    (``unresolved``), never an error.
+    """
+
+    def __init__(self, lens: str, details: _Details) -> None:
+        self.lens = lens
+        self.details = details
+        self.masked = details.masked
+        #: key -> stored marks (resolved).
+        self.stored: dict[str, list[dict]] = {}
+        self.unresolved = 0
+
+    def _canonical(self, places: list[tuple[Any, str]]) -> list[tuple[dict, str]]:
+        from sandroid.services import content_marks as cm
+
+        out: list[tuple[dict, str]] = []
+        seen: set[str] = set()
+        for place, reason in places[:MAX_AUTO_PLACES]:
+            try:
+                if self.lens == "files":
+                    anchor = cm.canonical_files_anchor(place)
+                else:
+                    if cm.is_files_place(place):
+                        raise cm.MarkError(FILES_PLACE_ON_NETWORK)
+                    anchor = cm.canonical_network_anchor(place)
+            except (cm.MarkError, TypeError, ValueError):
+                self.unresolved += 1
+                continue
+            aid = cm.anchor_id(anchor)
+            if aid not in seen:
+                seen.add(aid)
+                out.append((anchor, reason))
+        return out
+
+    def add(
+        self,
+        row: Mapping[str, Any],
+        places: list[tuple[Any, str]] | None = None,
+        locate: Callable[[Mapping[str, Any], Any], list] | None = None,
+    ) -> None:
+        """Resolve the *places* (``[(place, reason)]``) of one row, or the
+        ones ``locate(row, source)`` finds in the flow detail (Network) or
+        the file resolver (Files). Never raises.
+        """
+        try:
+            if self.lens == "files":
+                self._add_file(row, places or [], locate)
+            else:
+                self._add_network(row, places or [], locate)
+        except Exception:
+            logger.debug("automatic marks of %s failed", row.get("key"), exc_info=True)
+
+    def _add_network(self, row: Mapping[str, Any], places: list, locate: Any) -> None:
+        from sandroid.services import content_marks as cm
+
+        detail = self.details.flow(row)
+        if locate is not None:
+            places = locate(row, detail)
+        now = time.time()
+        kept: list[dict] = []
+        for anchor, reason in self._canonical(places):
+            if len(kept) >= MAX_AUTO_MARKS:
+                break
+            ok, found, _why, _has = cm.resolve_network(anchor, detail, row, self.masked)
+            if not ok:
+                self.unresolved += 1
+                continue
+            kept.append(cm.make_mark(anchor, reason, found=found, at=now))
+        if kept:
+            self.stored[str(row["key"])] = kept
+
+    def _add_file(self, row: Mapping[str, Any], places: list, locate: Any) -> None:
+        from sandroid.services import content_marks as cm
+
+        key = str(row["key"])
+        items = self._canonical(places)
+        copy = cm.local_copy(key, scope=row.get("scope"))
+        if copy is None:
+            self.unresolved += len(items)
+            return
+        info = copy.info()
+        now = time.time()
+        kept: list[dict] = []
+        with _file_resolver(copy.file, items, self.masked) as resolver:
+            if locate is not None:
+                items = self._canonical(locate(row, resolver))
+            for anchor, reason in items:
+                if len(kept) >= MAX_AUTO_MARKS:
+                    break
+                got = resolver.resolve(anchor)
+                if not got.ok:
+                    self.unresolved += 1
+                    continue
+                kept.append(
+                    cm.make_mark(
+                        got.anchor or anchor, reason, found=got.found, at=now, copy=info
+                    )
+                )
+        if kept:
+            self.stored[key] = kept
+
+    def apply(self, store: Any, set_id: str, generation: int) -> dict[str, int]:
+        """Store the marks of the rows that are in the set (never adds rows).
+
+        Raises:
+            HighlightError: The set is gone (or the session switched).
+        """
+        hs = store.get(set_id)
+        if hs is None:
+            raise HighlightError(f"unknown highlight set {set_id!r}")
+        marks = {k: v for k, v in self.stored.items() if k in hs.reasons}
+        self.stored = {}
+        if not marks:
+            return {"applied": 0, "rows": 0, "capped": 0}
+        return store.apply_marks(set_id, marks, action="add", generation=generation)
+
+
+def _where_marks(
+    lens: str, where: Mapping[str, Any] | None, details: _Details, rows: list[dict]
+) -> _AutoMarks | None:
+    """``find_rows`` apply: the places the ``where`` text fields matched in
+    each of *rows* (None: no field of *where* names a place).
+    """
+    where = dict(where or {})
+    regex = bool(where.get("regex"))
+    needles: list[tuple[str, _Needle, str]] = []
+    for field in _PLACE_FIELDS[lens]:
+        value = where.get(field)
+        if value is None or value == [] or value == "":
+            continue
+        needle = _Needle(value, regex or field == "url_regex", field)
+        needles.append((field, needle, _where_words(field, value, regex)))
+    if not needles:
+        return None
+    auto = _AutoMarks(lens, details)
+    masked = auto.masked
+
+    def locate(row: Mapping[str, Any], source: Any) -> list[tuple[dict, str]]:
+        places: list[tuple[dict, str]] = []
+        for field, needle, reason in needles:
+            if field == "header_contains":
+                got = _header_places(source, needle, masked)
+            elif field == "body_contains":
+                got = _body_places(source, row, needle, masked)
+            elif field == "content_contains":
+                got = _file_places(source, needle, masked)
+            else:
+                got = _url_places(row, needle, masked)
+            places.extend((place, reason) for place in got)
+        return places
+
+    for row in rows:
+        auto.add(row, locate=locate)
+    return auto
+
+
+def _store_auto_marks(
+    result: dict[str, Any],
+    store: Any,
+    auto: _AutoMarks | None,
+    rows: int,
+    generation: int,
+) -> None:
+    """Store a ``find_rows`` apply's marks into its set; ``marks`` in the result."""
+    set_id = result.get("highlight_id")
+    if auto is None or not set_id:
+        return
+    try:
+        out = auto.apply(store, set_id, generation)
+    except HighlightError:
+        result["note"] = _set_lost(store, set_id, generation)
+        return
+    result["marks"] = {
+        "applied": int(out.get("applied", 0)),
+        "rows": int(out.get("rows", 0)),
+        "rows_without_marks": max(0, rows - int(out.get("rows", 0))),
+        "capped": int(out.get("capped", 0)),
+    }
+    if out.get("applied"):
+        result["summary"] += f"; marked {out['applied']} places in {out['rows']} rows"
+
+
+# =============================================================================
 # find_rows
 # =============================================================================
 
@@ -1812,14 +2245,14 @@ def _existing_set(store: Any, lens: str, set_id: str) -> Any:
     description=(
         "Find rows of the Network or Files lens with deterministic 'where' "
         "filters (fields, globs, literal text; no model). Sees exactly the "
-        "rows the lens shows (TLS-failure rows included); scope='all' adds "
-        "the rows its filters hide. With apply=highlight or filter it "
-        "highlights the matches in the lens itself (or shows only them); "
-        "never copy keys around. Returns N of M, hidden_by_lens_filters "
-        "(matching rows the lens hides, with a hint) and at most 50 keys. "
-        "Use classify_rows when matching needs judgement. With apply, pass "
-        "label (the ask) and short (1-3 words for the lens column, e.g. "
-        "'POST api.x')."
+        "rows the lens shows (TLS failures included); scope='all' adds the "
+        "rows its filters hide. apply=highlight or filter highlights the "
+        "matches in the lens (or shows only them) and marks where text / "
+        "*_contains matched (header, query parameter, JSON field, prefs key, "
+        "text); never copy keys around. Returns N of M, "
+        "hidden_by_lens_filters and at most 50 keys. Use "
+        "classify_rows when matching needs judgement. With apply, pass label "
+        "(the ask) and short (1-3 words)."
     ),
     parameters={
         "type": "object",
@@ -1904,7 +2337,12 @@ def find_rows(
             "so fewer rows match, then apply again.",
             matched=len(matches),
         )
+    # Marks for the matched places, resolved before the set is touched.
+    auto = None
+    if apply != "none" and matches and len(matches) <= MAX_KEYS_PER_SET:
+        auto = _where_marks(lens, where, details, matches)
     if apply != "none" and highlight_id:
+        gen = _store().generation
         _extend_set(
             result,
             lens,
@@ -1917,6 +2355,7 @@ def find_rows(
             label,
             judged={r["key"] for r in scoped},
         )
+        _store_auto_marks(result, _store(), auto, len(matches), gen)
     elif apply != "none" and matches:
         store = _store()
         gen = store.generation
@@ -1943,6 +2382,7 @@ def find_rows(
             f"{'Filtered to' if apply == 'filter' else 'Highlighted'} "
             f"{len(matches)} of {len(scoped)} {lens} rows ({set_id})"
         )
+        _store_auto_marks(result, store, auto, len(matches), gen)
         _audit(
             f"{result['summary']}: {label or summary}",
             {"lens": lens, "set": set_id, "matched": len(matches), "where": summary},

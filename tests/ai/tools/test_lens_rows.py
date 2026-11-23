@@ -2113,3 +2113,212 @@ def test_get_rows_lists_marks(store, flow_dir):
         {"highlight_id": "h1", "where": "header authorization", "reason": "token"}
     ]
     assert "marks" not in rows["rows"][1]
+
+
+# -- automatic marks (find_rows / classify_rows with apply) ---------------------------
+
+
+def _anchors(lens, key):
+    return [dict(m.anchor) for m in rh.get_row_highlights().marks_for(lens, key)]
+
+
+def _set_detail(flow_dir, fid, **parts):
+    path = flow_dir / "details" / f"{fid}.json"
+    detail = json.loads(path.read_text())
+    detail.update(parts)
+    path.write_text(json.dumps(detail))
+
+
+@pytest.mark.parametrize(
+    ("where", "key", "anchor"),
+    [
+        (
+            {"header_contains": "bearer"},
+            "a1",
+            {"part": "header", "side": "request", "name": "authorization"},
+        ),
+        (
+            {"body_contains": "alice"},
+            "a1",
+            {"part": "body", "side": "request", "json": "$.email"},
+        ),
+        (
+            {"body_contains": "hunter2"},
+            "a3",
+            {"part": "body", "side": "request", "form": "pass"},
+        ),
+        (
+            {"body_contains": "denied"},
+            "a3",
+            {"part": "body", "side": "response", "text": "denied"},
+        ),
+        (
+            {"body_contains": r"al\w+e@", "regex": True},
+            "a1",
+            {"part": "body", "side": "request", "json": "$.email"},
+        ),
+        ({"text": "imei"}, "a1", {"part": "query", "name": "imei"}),
+        ({"url_regex": "/login$"}, "a3", {"part": "url"}),
+    ],
+)
+def test_find_rows_apply_marks_the_matched_place(store, flow_dir, where, key, anchor):
+    result = lens_rows.find_rows("network", where, apply="highlight", label="x")
+    assert key in result["keys"]
+    assert anchor in _anchors("network", key)
+    assert result["marks"]["applied"] >= 1
+    assert "marked" in result["summary"]
+    (mark,) = [m for m in store.marks_for("network", key) if dict(m.anchor) == anchor]
+    assert mark.group == result["highlight_id"]
+    assert mark.reason.split(" ")[0] in {"headers", "body", "text", "URL"}
+
+
+def test_find_rows_marks_only_with_apply_and_place_fields(store, flow_dir):
+    plain = lens_rows.find_rows("network", {"header_contains": "bearer"})
+    assert "marks" not in plain
+    assert store.sets() == []
+    structural = lens_rows.find_rows("network", {"method": ["POST"]}, apply="highlight")
+    assert "marks" not in structural
+    assert _anchors("network", "a1") == []
+    # Extending a set marks its matched rows too.
+    more = lens_rows.find_rows(
+        "network",
+        {"header_contains": "authorization"},
+        apply="highlight",
+        highlight_id=structural["highlight_id"],
+    )
+    assert more["marks"]["applied"] == 1
+    assert _anchors("network", "a1") == [
+        {"part": "header", "side": "request", "name": "authorization"}
+    ]
+    reason = store.marks_for("network", "a1")[0].reason
+    assert reason == "headers contains “authorization”"
+
+
+def test_find_rows_marks_at_most_five_per_row(store, flow_dir):
+    body = {f"f{i}": f"needle-{i}" for i in range(8)}
+    _set_detail(flow_dir, "a1", request_body=_body(json.dumps(body)))
+    result = lens_rows.find_rows(
+        "network", {"body_contains": "needle"}, apply="highlight"
+    )
+    assert result["marks"] == {
+        "applied": 5,
+        "rows": 1,
+        "rows_without_marks": 0,
+        "capped": 0,
+    }
+    assert [a["json"] for a in _anchors("network", "a1")] == [
+        f"$.f{i}" for i in range(5)
+    ]
+
+
+def test_find_rows_marks_never_point_at_masked_values(store, flow_dir, monkeypatch):
+    monkeypatch.setattr("sandroid.ai.row_classifier.mask_enabled", lambda: True)
+    body = {"password": "hunter2abc", "note": "hunter2abc is fine", "id": 7}
+    _set_detail(flow_dir, "a1", request_body=_body(json.dumps(body)))
+    # The header value is a secret: the row matches, no place is marked.
+    secret = lens_rows.find_rows(
+        "network", {"header_contains": "s3cr3t"}, apply="highlight"
+    )
+    assert secret["matched"] == 1
+    assert secret["marks"]["applied"] == 0
+    assert secret["marks"]["rows_without_marks"] == 1
+    # A secret-named field never gets the mark; an ordinary one does.
+    found = lens_rows.find_rows(
+        "network", {"body_contains": "hunter2abc"}, apply="highlight"
+    )
+    assert [a.get("json") for a in _anchors("network", "a1")] == ["$.note"]
+    assert found["marks"]["applied"] == 1
+    # The name itself is shown: a match in it is marked.
+    lens_rows.find_rows("network", {"header_contains": "authoriz"}, apply="highlight")
+    assert {"part": "header", "side": "request", "name": "authorization"} in (
+        _anchors("network", "a1")
+    )
+    # A masked e-mail address: neither its field nor its text is marked.
+    _set_detail(
+        flow_dir, "a1", request_body=_body(json.dumps({"to": "alice@example.com"}))
+    )
+    store.clear()
+    mailed = lens_rows.find_rows(
+        "network", {"body_contains": "alice@"}, apply="highlight"
+    )
+    assert mailed["matched"] == 1
+    assert mailed["marks"]["applied"] == 0
+    assert _anchors("network", "a1") == []
+    # Query values under secret names stay unmarked; their names do not.
+    assert lens_rows._url_places(
+        {"url": "h.com/x?token=abc123&q=abc"},
+        lens_rows._Needle("abc", False, "t"),
+        True,
+    ) == [{"part": "query", "name": "q"}]
+
+
+def test_find_rows_files_content_contains_marks(store, files_lens, monkeypatch):
+    from sandroid.ai import row_classifier
+    from sandroid.core import watchlist_store
+
+    f_json = "/sdcard/cfg.json"
+    d = watchlist_store.quicklook_dir(f_json)
+    d.mkdir(parents=True)
+    (d / "cfg.json").write_text(
+        json.dumps({"user": {"mail": "a@x.org", "id": 3}, "nick": "a@x.org"})
+    )
+    (d / "acquisition.json").write_text(
+        json.dumps({"pulled_at": "2026-11-23T10:00:00+00:00"})
+    )
+    files_lens.append(_files_row(f_json))
+    texts = {
+        F_DB: "users: id=42; email=a@x.org",
+        F_PREFS: "uid = u-1",
+        F_TXT: "one\ntwo\nthree",
+        F_NONE: "two a@x.org u-1",
+        f_json: '{"user": {"mail": "a@x.org"}, "nick": "a@x.org"}',
+    }
+    monkeypatch.setattr(
+        row_classifier,
+        "file_content",
+        lambda key, **kw: row_classifier.FileContent("d", texts[key], "content"),
+    )
+    out = lens_rows.find_rows(
+        "files", {"content_contains": "a@x.org"}, apply="highlight"
+    )
+    assert set(out["keys"]) == {F_DB, F_NONE, f_json}
+    assert _anchors("files", f_json) == [{"json": "$.user.mail"}, {"json": "$.nick"}]
+    # A database has no text place; a row without a local copy no mark.
+    assert _anchors("files", F_DB) == []
+    assert _anchors("files", F_NONE) == []
+    assert out["marks"]["rows_without_marks"] == 2
+    store.clear()
+    lens_rows.find_rows("files", {"content_contains": "u-1"}, apply="highlight")
+    assert _anchors("files", F_PREFS) == [{"key": "uid"}]
+    mark = store.marks_for("files", F_PREFS)[0]
+    assert mark.copy["source"] == "quicklook"
+    lens_rows.find_rows("files", {"content_contains": "two"}, apply="highlight")
+    assert _anchors("files", F_TXT) == [{"text": "two"}]
+
+
+def test_files_auto_marks_masked_keep_secret_values_unmarked(store, files_lens):
+    from sandroid.core import watchlist_store
+
+    watchlist_store.quicklook_file(F_PREFS).write_text(
+        '<?xml version="1.0"?>\n<map>\n<string name="auth_token">tok-123</string>\n'
+        '<string name="uid">tok-123</string>\n</map>\n'
+    )
+    details = lens_rows._Details(masked=True)
+    rows = [r for r in files_lens if r["key"] == F_PREFS]
+    by_value = lens_rows._where_marks(
+        "files", {"content_contains": "tok-123"}, details, rows
+    )
+    # The ordinary key is marked, the secret-named one never.
+    assert [m["anchor"] for m in by_value.stored[F_PREFS]] == [{"key": "uid"}]
+    by_name = lens_rows._where_marks(
+        "files", {"content_contains": "auth_tok"}, details, rows
+    )
+    assert [m["anchor"] for m in by_name.stored[F_PREFS]] == [{"key": "auth_token"}]
+
+
+def test_needle_regex_locates_line_by_line():
+    needle = lens_rows._Needle(r"tok-\d+", True, "content_contains")
+    text = "a\n" * 10 + "x tok-42 y\n" + "b" * 70_000
+    assert needle.find(text, lens_rows.CONTENT_SEARCH_CAP) == "tok-42"
+    assert needle.text_anchor("no match here") is None
+    assert lens_rows._Needle("ab", False, "t").text_anchor("xaby") is None  # < 3
