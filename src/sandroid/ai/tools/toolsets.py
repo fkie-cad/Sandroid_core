@@ -122,6 +122,7 @@ TOOLSET_TABLE: dict[str, ToolsetEntry] = {
     "start_spotlight_app": _e("apps", timeout_s=_LONG),
     "is_package_installed": _e("apps"),
     "list_exported_components": _e("apps"),
+    "get_static_privacy": _e("apps"),
     "install_apk": _e("apps", timeout_s=_LONG, permission_key="apk_path"),
     "uninstall_apk": _e("apps", timeout_s=180, permission_key="package_name"),
     # processes

@@ -5,10 +5,14 @@ Thin wrappers: the logic lives in :mod:`sandroid.services.app_info_service`
 only adds tool-input handling (package-name resolution/validation, string
 boolean coercion) and maps service errors to :class:`ToolExecutionError`.
 
-Importing this module registers all six tools into the
+Importing this module registers all seven tools into the
 :class:`~sandroid.ai.tools.registry.ToolRegistry` singleton as a side effect
 (see the ``@sandroid_tool`` decorator). All tools in this module are
 ``RiskTier.READ_ONLY`` and ``category="app_query"``.
+
+``get_static_privacy`` reads the cached static privacy summary (Dexray
+Insight's ``privacy_analysis``, see :mod:`sandroid.services.static_privacy`)
+and never pulls or analyses anything.
 
 ``list_exported_components`` pulls the app's real APK(s) and decodes the
 manifest via ``androguard``: ``dumpsys package <pkg>`` carries no
@@ -260,3 +264,103 @@ def list_exported_components(package_name: str | None = None) -> dict[str, Any]:
         _pull_and_parse_manifests(pkg)
     )
     return {"package_name": pkg, **summary}
+
+
+def _static_for(pkg: str) -> tuple[Any, str]:
+    """The app's cached static facts and how they were matched.
+
+    Tries the installed APK's hash first (no pull); without a device (or
+    when hashing failed) the newest cache entry of the package is used,
+    marked ``package_name``.
+    """
+    static = None
+    try:
+        static = app_info_service.AppInfoService().static_overview(
+            pkg, allow_pull=False
+        )
+    except Exception:
+        logger.debug("static overview failed for %s", pkg, exc_info=True)
+    if static is not None and static.key:
+        return static, "apk_hash"
+    for _key, meta in app_info_service.ApkCache().find(pkg):
+        insight = app_info_service.load_insight_results(meta)
+        if insight is not None:
+            fallback = app_info_service.StaticOverview(package=pkg, meta=meta)
+            fallback.set_insight(insight)
+            return fallback, "package_name"
+    return static, "apk_hash"
+
+
+@sandroid_tool(
+    name="get_static_privacy",
+    description=(
+        "Static privacy analysis of an app (Dexray Insight, cached per APK): "
+        "the draft Data safety label -- data types the code can access or "
+        "bundled SDKs document collecting, with call sites, SDKs, consent "
+        "mechanisms and findings -- next to what the privacy scan saw at "
+        "runtime. Static results say what the app may collect, never what it "
+        "does. Omit package_name to use the analyst's current spotlight app."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {"package_name": PACKAGE_NAME_PARAM},
+        "required": [],
+    },
+    risk=RiskTier.READ_ONLY,
+    category="app_query",
+)
+def get_static_privacy(package_name: str | None = None) -> dict[str, Any]:
+    """The cached static privacy summary of an app, joined with runtime hits.
+
+    Never runs an analysis or pulls an APK. Values are sent as they are (no
+    masking); runtime findings carry marker ids, never canary values.
+
+    Args:
+        package_name: Fully qualified package name, or ``None`` for the
+            current spotlight app.
+
+    Returns:
+        ``{"analysed": True, "package", "insight_version",
+        "catalogue_version", "rows", "sdks", "consent", "findings",
+        "coverage", "disclaimer", "matched_by"}`` (``rows``: up to 5 call
+        sites each), or ``{"analysed": False, "state", "reason"}``.
+    """
+    from sandroid.services import static_privacy as sp
+
+    pkg = resolve_package_name(package_name)
+    static, matched_by = _static_for(pkg)
+    state, words = sp.privacy_state(static)
+    if state == "no_insight":
+        reason = (
+            "no Dexray Insight result is cached for this app; static analysis "
+            "(a in the App lens) creates one"
+        )
+        why = getattr(static, "reason", None)
+        if why and not getattr(static, "key", None):
+            reason += f" (cache lookup: {why})"
+        return {"analysed": False, "state": state, "reason": reason}
+    if state != "analysed":
+        return {"analysed": False, "state": state, "reason": words}
+    summary = sp.summary_of(static) or {}
+    snap = sp.runtime_snapshot(pkg)
+    seen = sp.join(
+        summary, snap.hits, pkg, snap.observable, snap.scan_active, snap.vid_kinds
+    )
+    consent = dict(summary.get("consent") or {})
+    consent["verdict_words"] = sp.consent_text(summary)
+    return {
+        "analysed": True,
+        "package": pkg,
+        "insight_version": summary.get("insight_version"),
+        "catalogue_version": summary.get("catalogue_version"),
+        "status": summary.get("status"),
+        "partial": words or None,
+        "rows": sp.report_rows(summary, seen, max_sites=5),
+        "sdks": list(summary.get("sdks") or []),
+        "consent": consent,
+        "findings": list(summary.get("findings") or []),
+        "coverage": summary.get("coverage"),
+        "truncated": bool(summary.get("truncated")),
+        "disclaimer": sp.DISCLAIMER,
+        "matched_by": matched_by,
+    }

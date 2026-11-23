@@ -16,6 +16,9 @@ fallback monkeypatch ``sandroid.services.get_spotlight_service`` instead --
 the same convention ``tests/ai/test_context.py`` uses for sibling accessors.
 """
 
+import json
+import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +28,8 @@ from sandroid.ai.errors import ToolExecutionError
 from sandroid.ai.tools import app_query
 from sandroid.ai.tools._shared import parse_pm_path_output
 from sandroid.core.adb import Adb
+from sandroid.services import app_info_service as ais
+from sandroid.services import static_privacy as sp
 
 # -- get_foreground_app -------------------------------------------------------
 
@@ -466,3 +471,130 @@ def test_parse_pm_path_output_multiple_splits():
 
 def test_parse_pm_path_output_empty_when_not_installed():
     assert parse_pm_path_output("") == []
+
+
+# -- get_static_privacy ---------------------------------------------------------
+
+_PKG = "com.example.scooter"
+_FIXTURES = Path(__file__).resolve().parents[2] / "fixtures" / "insight"
+_BANNED = re.compile(
+    r"\b(collects|collected|shares|shared|sends|sent|reads|are read|passes)\b",
+    re.IGNORECASE,
+)
+_HEDGES = ("can", "may", "code that", "documents", "documentation", "declared")
+
+
+def _claims(text: str) -> list[str]:
+    out = []
+    for match in _BANNED.finditer(text or ""):
+        window = " ".join(text[: match.start()].lower().split()[-3:])
+        if not any(re.search(rf"\b{re.escape(w)}\b", window) for w in _HEDGES):
+            out.append(f"{match.group(0)!r} in {text!r}")
+    return out
+
+
+def _strings(value, skip=("seen", "recipients", "sdk_match", "compliance_refs")):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if k not in skip:
+                yield from _strings(v, skip)
+    elif isinstance(value, list):
+        for v in value:
+            yield from _strings(v, skip)
+    elif isinstance(value, str):
+        yield value
+
+
+@pytest.fixture
+def static_cache(monkeypatch, tmp_path):
+    """An APK cache with the fixture section recorded for ``_PKG``; no device
+    (the hash lookup fails), an empty runtime snapshot.
+    """
+    monkeypatch.setattr(ais, "default_apk_cache_root", lambda: tmp_path / "cache")
+    monkeypatch.setattr(ais, "device_split_hashes", lambda package, serial=None: [])
+    monkeypatch.setattr(
+        sp, "runtime_snapshot", lambda package: sp.RuntimeSnapshot(scan_active=True)
+    )
+    sp.reset_privacy_layer_cache()
+    yield
+    sp.reset_privacy_layer_cache()
+
+
+def _record(section) -> str:
+    results = {"apk_overview": {"general_info": {"package_name": _PKG}}}
+    if section is not None:
+        results["privacy_analysis"] = section
+    return ais.record_insight_result(["7" * 64], results)
+
+
+def _fixture_section() -> dict:
+    data = json.loads((_FIXTURES / "privacy_section.json").read_text())
+    return data["privacy_analysis"]
+
+
+def test_static_privacy_is_read_only_and_not_core():
+    from sandroid.ai.tools.registry import RiskTier, get_tool_registry
+    from sandroid.ai.tools.toolsets import TOOLSET_TABLE
+
+    tool = get_tool_registry().get_spec("get_static_privacy")
+    assert tool is not None
+    assert tool.risk == RiskTier.READ_ONLY
+    assert tool.category == "app_query"
+    assert TOOLSET_TABLE["get_static_privacy"].core is False
+    assert not _claims(tool.description)
+
+
+def test_static_privacy_by_apk_hash(static_cache, monkeypatch):
+    key = _record(_fixture_section())
+
+    def overview(self, package, *, allow_pull=True):
+        assert allow_pull is False
+        static = ais.StaticOverview(package=package, key=key)
+        meta = ais.ApkCache().read_meta(key)
+        static.meta = meta
+        static.set_insight(ais.load_insight_results(meta))
+        return static
+
+    monkeypatch.setattr(ais.AppInfoService, "static_overview", overview)
+    out = app_query.get_static_privacy(_PKG)
+    assert out["analysed"] is True
+    assert out["matched_by"] == "apk_hash"
+    assert out["package"] == _PKG
+    assert out["catalogue_version"] == "2026.11.0"
+    assert len(out["rows"]) == 12
+    assert all(len(r["call_sites"]) <= 5 for r in out["rows"])
+    ids = next(r for r in out["rows"] if r["data_type"] == "identifiers.other")
+    assert ids["static"] == "SDK documents it"
+    assert ids["seen"] == "no profile value"
+    assert out["consent"]["verdict_words"] == "TCF keys read only"
+    assert [f["id"] for f in out["findings"]][0] == "no_consent_mechanism"
+    assert out["disclaimer"] == sp.DISCLAIMER
+    problems = [p for t in _strings(out) for p in _claims(t)]
+    assert not problems, problems
+    json.dumps(out)  # serialisable
+
+
+def test_static_privacy_falls_back_to_the_package_without_a_device(static_cache):
+    _record(_fixture_section())
+    # No device: hashing fails, the newest cache entry of the package is used.
+    out = app_query.get_static_privacy(_PKG)
+    assert out["analysed"] is True
+    assert out["matched_by"] == "package_name"
+
+
+def test_static_privacy_not_analysed_with_insight_2_1_1(static_cache):
+    _record(None)
+    out = app_query.get_static_privacy(_PKG)
+    assert out == {
+        "analysed": False,
+        "state": "not_analysed",
+        "reason": "privacy not analysed in the last static analysis; it needs a "
+        "Dexray Insight with the privacy layer (the installed one has none)",
+    }
+
+
+def test_static_privacy_without_any_insight_result(static_cache):
+    out = app_query.get_static_privacy(_PKG)
+    assert out["analysed"] is False
+    assert out["state"] == "no_insight"
+    assert "static analysis" in out["reason"]
