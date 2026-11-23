@@ -13,7 +13,11 @@ source). A lens shows them with
   ``N new since`` / ``N not judged`` (rows the lens hid when the set was
   made, so the tools left them out, now in view) in words, and the keys
   (``Shift+H filter · Shift+X clear``),
-* an "AI highlight" section per set in the Inspector Summary,
+* an "AI highlight" section per set in the Inspector Summary (with a
+  ``marks:`` line naming the set's content marks of the row in words),
+* content marks inside a row (:func:`mark_style`: the slot colour as a
+  background, plus ``Style.meta["ai_mark"]`` so the Inspector can find and
+  step through them),
 * the *AI filter* (``H`` cycles off -> set 1 -> ... -> off; Esc leaves it):
   applied inside the lens's own row filter through
   ``registry().passes(lens, key)``, so follow counts see only shown rows.
@@ -43,6 +47,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from rich.style import Style
 from rich.text import Text
 from textual.widgets import Static
 
@@ -121,6 +126,27 @@ def _heading_style(pal: Any) -> str:
 
 def slot_role(slot: int) -> str:
     return f"highlight_{slot}"
+
+
+#: Background strength of a content mark (row tints use 0.18).
+MARK_TINT = 0.30
+
+
+def mark_style(slot: int, mark_id: int | None = None) -> Style:
+    """The style of a marked place: the slot colour blended into the lens
+    background, and ``meta={"ai_mark": slot}`` (plus ``"ai_mark_id"`` when
+    given, one id per mark, so the Inspector steps mark by mark).
+    """
+    meta: dict[str, Any] = {"ai_mark": slot}
+    if mark_id is not None:
+        meta["ai_mark_id"] = mark_id
+    role = slot_role(slot) if slot else "warn"
+    return Style(bgcolor=row_tint(role, MARK_TINT), meta=meta)
+
+
+def mark_name_style(slot: int) -> str:
+    """The style of a mark's words (legend, tab strip): the slot colour."""
+    return f"bold {role_color(slot_role(slot) if slot else 'warn')}"
 
 
 def _clip(text: str, width: int) -> str:
@@ -302,6 +328,16 @@ class HighlightView:
             return Text("")
         return Text(f"{n} inside", style=lens_palette().muted, no_wrap=True)
 
+    def marks(self, key: str | None) -> tuple:
+        """The row's content marks (``PlacedMark``s, by slot)."""
+        store = self.store
+        if store is None or not key:
+            return ()
+        try:
+            return tuple(store.marks_for(self.lens, key))
+        except Exception:
+            return ()
+
     def sections(
         self, key: str | None, *, last_change: float | None = None
     ) -> list[tuple[str, Any]]:
@@ -309,7 +345,13 @@ class HighlightView:
 
         ``last_change`` (Files: the row's last activity, epoch seconds) adds
         "changed after the AI looked at it" when it is after the judgement.
+        A set with content marks of the row adds a ``marks:`` line in words.
         """
+        from sandroid.services.content_marks import mark_words
+
+        by_set: dict[str, list[str]] = {}
+        for m in self.marks(key):
+            by_set.setdefault(m.group, []).append(mark_words(m.anchor))
         hits = self.ordered(key)
         if not hits:
             return []
@@ -331,6 +373,11 @@ class HighlightView:
             if reason:
                 who = "AI: " if getattr(hs, "origin", "ai") == "ai" else ""
                 text.append(f"\n{who}{reason}")
+            words = by_set.get(sid)
+            if words:
+                shown = ", ".join(words[:6])
+                more = f" and {len(words) - 6} more" if len(words) > 6 else ""
+                text.append(f"\nmarks: {shown}{more}")
             basis = (getattr(hs, "basis", None) or {}) if hs is not None else {}
             judged = basis.get("judged_at")
             meta = []

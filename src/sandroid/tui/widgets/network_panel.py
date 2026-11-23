@@ -88,7 +88,6 @@ from urllib.parse import parse_qsl
 
 from rich.markup import escape as rich_escape
 from rich.style import Style
-from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 from textual.binding import Binding
@@ -96,11 +95,13 @@ from textual.containers import Vertical
 from textual.widget import Widget
 from textual.widgets import DataTable, Input, Static
 
+from sandroid.services import content_marks as cm
 from sandroid.services.row_highlights import RowSnapshot, tls_row_key
 from sandroid.tui.row_annotations import (
     LENS_NETWORK,
     AnnotationFeed,
     AnnotationTintMixin,
+    registry,
 )
 from sandroid.tui.themes import lens_palette
 from sandroid.tui.utils.markup import escape
@@ -112,6 +113,8 @@ from sandroid.tui.widgets.highlight_bar import (
     HighlightBar,
     HighlightView,
     flow_snapshot,
+    mark_name_style,
+    mark_style,
 )
 from sandroid.tui.widgets.lens_shell import InspectorContent, is_shown
 from sandroid.tui.widgets.mitmproxy_panel import MitmproxyPanel
@@ -753,27 +756,106 @@ def _grid() -> Table:
     return grid
 
 
-def _headers_renderable(headers: Any) -> RenderableType:
-    if not headers:
-        return Text("none", style=lens_palette().dim)
-    grid = Table.grid(padding=(0, 1))
-    grid.add_column(style=lens_palette().muted, no_wrap=True)
-    grid.add_column(overflow="fold")
-    for i, pair in enumerate(headers):
-        if i >= 60:
-            grid.add_row(
-                "…", Text(f"{len(headers) - 60} more", style=lens_palette().dim)
-            )
-            break
+#: Header rows shown before "N more" (marked rows past it are still shown).
+HEADERS_SHOWN = 60
+#: Characters of a header / field value shown.
+VALUE_SHOWN = 300
+
+#: ``(name, index or None, style)``: a marked name in a headers-style grid.
+NameMark = tuple[str, "int | None", Style]
+
+
+def _pairs(headers: Any) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    if isinstance(headers, dict):
+        headers = list(headers.items())
+    for pair in headers or ():
         try:
-            name, value = pair[0], pair[1]
+            out.append((str(pair[0]), str(pair[1])))
         except (IndexError, TypeError, KeyError):
             continue
-        value = str(value)
-        if len(value) > 300:
-            value = value[:299] + "…"
-        grid.add_row(Text(str(name)), Text(value))
+    return out
+
+
+def _headers_renderable(
+    headers: Any, marks: Any = (), *, case_blind: bool = True
+) -> RenderableType:
+    """Name / value rows (headers, query parameters, form fields).
+
+    ``marks``: ``(name, index or None, style)`` per marked name (header
+    names compare case-blind, form fields and parameters exactly); a
+    marked row is drawn in its style, also past the first 60 rows.
+    """
+    pal = lens_palette()
+    pairs = _pairs(headers)
+    if not pairs:
+        return Text("none", style=pal.dim)
+    seen: dict[str, int] = {}
+    styles: list[Style | None] = []
+    for name, _value in pairs:
+        k = name.lower() if case_blind else name
+        nth = seen.get(k, 0)
+        seen[k] = nth + 1
+        style = None
+        for mname, mindex, mstyle in marks or ():
+            if mname == k and (mindex is None or mindex == nth):
+                style = mstyle
+        styles.append(style)
+    grid = Table.grid(padding=(0, 1))
+    grid.add_column(style=pal.muted, no_wrap=True)
+    grid.add_column(overflow="fold")
+
+    def add(i: int) -> None:
+        name, value = pairs[i]
+        if len(value) > VALUE_SHOWN:
+            value = value[: VALUE_SHOWN - 1] + "…"
+        style = styles[i] or ""
+        grid.add_row(Text(name, style=style), Text(value, style=style))
+
+    for i in range(min(len(pairs), HEADERS_SHOWN)):
+        add(i)
+    if len(pairs) > HEADERS_SHOWN:
+        late = [i for i in range(HEADERS_SHOWN, len(pairs)) if styles[i] is not None]
+        for i in late:
+            add(i)
+        rest = len(pairs) - HEADERS_SHOWN - len(late)
+        if rest:
+            grid.add_row("…", Text(f"{rest} more", style=pal.dim))
     return grid
+
+
+def pretty_json(value: Any, marks: Any = ()) -> Text:
+    """Pretty JSON in the lens colours, path-aware.
+
+    The text is exactly ``json.dumps(value, indent=2, ensure_ascii=False)``
+    (written by the same encoder, ``JSONEncoder(indent=2,
+    ensure_ascii=False).iterencode``); every value's path comes from
+    scanning it (:func:`~sandroid.services.content_marks.scan_json`). Keys
+    are ``title``, strings ``ok``, numbers / true / false / null ``warn``,
+    punctuation ``dim``. ``marks``: ``(parsed path, style)``; a marked
+    node is drawn in its style from its key to its end.
+    """
+    pal = lens_palette()
+    encoder = json.JSONEncoder(indent=2, ensure_ascii=False)
+    pretty = "".join(encoder.iterencode(value))
+    text = Text(pretty, style=pal.dim)
+    nodes = cm.scan_json(pretty)
+    for nd in nodes:
+        if nd.key_start is not None:
+            text.stylize(pal.title, nd.key_start, nd.key_end)
+        if nd.kind == "string":
+            text.stylize(pal.ok, nd.start, nd.end)
+        elif nd.kind == "scalar":
+            text.stylize(pal.warn, nd.start, nd.end)
+    _stylize_json_marks(text, nodes, marks)
+    return text
+
+
+def _stylize_json_marks(text: Text, nodes: list, marks: Any) -> None:
+    for pattern, style in marks or ():
+        for nd in cm.json_matches(nodes, pattern):
+            start = nd.key_start if nd.key_start is not None else nd.start
+            text.stylize(style, start, nd.end)
 
 
 def _hex_preview(raw: bytes, limit: int = 128, per_line: int = 8) -> Text:
@@ -789,8 +871,15 @@ def _hex_preview(raw: bytes, limit: int = 128, per_line: int = 8) -> Text:
     return out
 
 
-def body_renderable(body: Any, content_type: str | None) -> RenderableType:
-    """Decoded, capped body: pretty JSON, form fields, text, or a hex note."""
+def body_renderable(
+    body: Any, content_type: str | None, marks: Any = ()
+) -> RenderableType:
+    """Decoded, capped body: pretty JSON, form fields, text, or a hex note.
+
+    ``marks``: ``(canonical body anchor, style)`` pairs of this side; JSON
+    paths colour the field (a truncated body: on its captured prefix), form
+    fields their row, text every occurrence. A binary body takes none.
+    """
     if not isinstance(body, dict) or not body.get("size_bytes"):
         return Text("empty", style=lens_palette().dim)
     size = int(body.get("size_bytes") or 0)
@@ -830,31 +919,201 @@ def body_renderable(body: Any, content_type: str | None) -> RenderableType:
                 note or f"showing {human_size(BODY_DISPLAY_CAP)} of {human_size(size)}"
             )
         stripped = text.lstrip()
+        json_marks = [
+            (cm.parse_json_path(a["json"]), st) for a, st in marks if "json" in a
+        ]
+        form_marks = [(a["form"], None, st) for a, st in marks if "form" in a]
+        text_marks = [(a["text"], st) for a, st in marks if "text" in a]
         rendered: RenderableType | None = None
-        if "json" in ctype or stripped.startswith(("{", "[")):
+        is_json = "json" in ctype or stripped.startswith(("{", "["))
+        if is_json:
             try:
-                pretty = json.dumps(json.loads(text), indent=2, ensure_ascii=False)
-                rendered = Syntax(
-                    pretty,
-                    "json",
-                    theme="ansi_dark",
-                    word_wrap=True,
-                    background_color="default",
-                )
-            except ValueError:
+                rendered = pretty_json(json.loads(text), json_marks)
+            except (ValueError, RecursionError):
                 rendered = None
         if rendered is None and "x-www-form-urlencoded" in ctype:
             pairs = parse_qsl(text, keep_blank_values=True)
             if pairs:
-                rendered = _headers_renderable(pairs)
+                rendered = _headers_renderable(pairs, form_marks, case_blind=False)
         if rendered is None:
-            rendered = Text(text)
+            plain_text = Text(text)
+            if is_json and json_marks:
+                # Cut or broken JSON: mark the fields on the captured prefix.
+                _stylize_json_marks(plain_text, cm.scan_json(text), json_marks)
+            rendered = plain_text
+        if text_marks:
+            from sandroid.tui.widgets.file_inspect import MatchHighlight
+
+            for needle, style in text_marks:
+                rendered = MatchHighlight(rendered, [needle], style=style)
         parts.append(rendered)
     if note:
         parts.append(Text(note, style=lens_palette().dim))
     from rich.console import Group
 
     return Group(*parts)
+
+
+# --------------------------------------------------------------------------
+# AI content marks of a flow (legend, URL spans, query section)
+# --------------------------------------------------------------------------
+
+#: Lines of an "AI marks" legend before "and N more".
+LEGEND_LINES = 12
+#: Characters of a marked value in the legend.
+LEGEND_VALUE = 300
+
+
+class FlowMarks:
+    """The content marks of one flow, ready for its Inspector tabs.
+
+    Built from ``registry().marks_for("network", flow_id)`` (AI highlight
+    sets now, other sources later); each mark gets its own id in the
+    ``ai_mark_id`` style meta so the Inspector steps mark by mark.
+    """
+
+    def __init__(
+        self, placed: Any, detail: dict | None, row: FlowRow | None = None
+    ) -> None:
+        self.detail = detail
+        self.row = row
+        self.items: list[tuple[Any, Style]] = [
+            (m, mark_style(m.slot, i)) for i, m in enumerate(placed or ())
+        ]
+
+    def __bool__(self) -> bool:
+        return bool(self.items)
+
+    def _row_dict(self) -> dict[str, Any]:
+        row = self.row
+        if row is None:
+            return {}
+        return {"url": row.url(), "kind": row.kind}
+
+    def of(self, part: str, side: str | None = None) -> list[tuple[dict, Style]]:
+        """``(anchor, style)`` of the marks of one part (and side)."""
+        return [
+            (m.anchor, st)
+            for m, st in self.items
+            if m.anchor.get("part") == part
+            and (side is None or m.anchor.get("side") == side)
+        ]
+
+    def name_marks(self, part: str, side: str | None = None) -> list[NameMark]:
+        return [(a["name"], a.get("index"), st) for a, st in self.of(part, side)]
+
+    def tabs(self) -> dict[str, int]:
+        """Tab name -> slot of its first mark (the tab strip colours them)."""
+        out: dict[str, int] = {}
+        for m, _st in self.items:
+            out.setdefault(cm.mark_tab(m.anchor), m.slot)
+            if m.anchor.get("part") == "query":
+                out.setdefault("Summary", m.slot)
+        return out
+
+    def value(self, anchor: dict) -> str | None:
+        """The marked value in this flow (None: not found here)."""
+        part = anchor.get("part")
+        if part == "url":
+            return self.row.url() if self.row is not None else None
+        if part == "query":
+            url = self._row_dict().get("url", "")
+            values = [v for n, v, *_r in cm.query_spans(url) if n == anchor["name"]]
+            return _pick_values(values, anchor.get("index"))
+        if part == "header":
+            values = [
+                v
+                for n, v in cm.headers_of(self.detail, anchor["side"])
+                if n.lower() == anchor["name"]
+            ]
+            return _pick_values(values, anchor.get("index"))
+        body = cm.body_of(self.detail, anchor.get("side", "request"))
+        if cm.body_problem(body):
+            return None
+        content = str(body.get("content") or "")[: cm.BODY_SCAN_CAP]
+        if "json" in anchor:
+            found = cm.json_matches(
+                cm.scan_json(content), cm.parse_json_path(anchor["json"])
+            )
+            if not found:
+                return None
+            return ", ".join(content[nd.start : nd.end] for nd in found[:3])
+        if "form" in anchor:
+            values = [v for n, v in cm.form_pairs(content) if n == anchor["form"]]
+            return _pick_values(values, None)
+        needle = str(anchor.get("text") or "")
+        return needle if needle.lower() in content.lower() else None
+
+    def legend(self, tab: str) -> Text | None:
+        """The tab's "AI marks" legend: place · value · reason per mark."""
+        pal = lens_palette()
+        mine = [
+            m
+            for m, _st in self.items
+            if cm.mark_tab(m.anchor) == tab
+            or (tab == "Summary" and m.anchor.get("part") == "query")
+        ]
+        if not mine:
+            return None
+        text = Text()
+        for i, m in enumerate(mine[:LEGEND_LINES]):
+            if i:
+                text.append("\n")
+            text.append(cm.mark_words(m.anchor), style=mark_name_style(m.slot))
+            value = self.value(m.anchor)
+            text.append(" · ", style=pal.dim)
+            if value is None:
+                text.append("not found in this flow", style=pal.dim)
+            else:
+                value = " ".join(value.split())
+                if len(value) > LEGEND_VALUE:
+                    value = value[: LEGEND_VALUE - 1] + "…"
+                text.append(value, style=pal.text)
+            if m.reason:
+                text.append(" · ", style=pal.dim)
+                text.append(m.reason, style=pal.muted)
+        if len(mine) > LEGEND_LINES:
+            text.append(f"\nand {len(mine) - LEGEND_LINES} more", style=pal.dim)
+        return text
+
+    def body_marks(self, side: str) -> list[tuple[dict, Style]]:
+        return self.of("body", side)
+
+
+def _pick_values(values: list[str], index: int | None) -> str | None:
+    if index is not None:
+        values = values[index : index + 1]
+    if not values:
+        return None
+    return ", ".join(values)
+
+
+def url_text(url: str, marks: FlowMarks | None = None) -> Text:
+    """The URL, with a marked URL or marked query parameters coloured."""
+    text = Text(url, style=lens_palette().text)
+    if not marks:
+        return text
+    for _anchor, style in marks.of("url"):
+        text.stylize(style, 0, len(url))
+    query = marks.of("query")
+    if query:
+        seen: dict[str, int] = {}
+        for name, _value, start, _vstart, end in cm.query_spans(url):
+            nth = seen.get(name, 0)
+            seen[name] = nth + 1
+            for anchor, style in query:
+                if anchor["name"] == name and anchor.get("index") in (None, nth):
+                    text.stylize(style, start, end)
+    return text
+
+
+def query_renderable(url: str, marks: FlowMarks | None = None) -> RenderableType:
+    """The Request tab's Query section: one row per parameter (or "none")."""
+    pairs = [(n, v) for n, v, *_rest in cm.query_spans(url)]
+    if not pairs:
+        return Text("none", style=lens_palette().dim)
+    name_marks = marks.name_marks("query") if marks else []
+    return _headers_renderable(pairs, name_marks, case_blind=False)
 
 
 # --------------------------------------------------------------------------
@@ -2685,38 +2944,90 @@ class NetworkPanel(Widget):
             f"{human_size(row.resp_bytes)}"
             + (f" · {row.resp_type}" if row.resp_type else ""),
         )
-        summary = [("", grid), ("URL", Text(row.url(), style=lens_palette().text))]
+        marks = self._flow_marks(row, detail)
+        summary = [("", grid), ("URL", url_text(row.url(), marks))]
         summary += self._hl.sections(row.flow_id)
+        query = ("Query", query_renderable(row.url(), marks))
         if detail is None:
             missing = Text(
                 "details not stored (trimmed by retention or never captured)",
                 style=lens_palette().dim,
             )
-            request = [("", missing)]
+            request = [query, ("", missing)]
             response = [("", missing)]
         else:
             request = [
-                ("Headers", _headers_renderable(detail.get("request_headers"))),
-                ("Body", body_renderable(detail.get("request_body"), row.req_type)),
+                query,
+                (
+                    "Headers",
+                    _headers_renderable(
+                        detail.get("request_headers"),
+                        marks.name_marks("header", "request"),
+                    ),
+                ),
+                (
+                    "Body",
+                    body_renderable(
+                        detail.get("request_body"),
+                        row.req_type,
+                        marks.body_marks("request"),
+                    ),
+                ),
             ]
             response = [
-                ("Headers", _headers_renderable(detail.get("response_headers"))),
-                ("Body", body_renderable(detail.get("response_body"), row.resp_type)),
+                (
+                    "Headers",
+                    _headers_renderable(
+                        detail.get("response_headers"),
+                        marks.name_marks("header", "response"),
+                    ),
+                ),
+                (
+                    "Body",
+                    body_renderable(
+                        detail.get("response_body"),
+                        row.resp_type,
+                        marks.body_marks("response"),
+                    ),
+                ),
             ]
             if detail.get("error"):
                 response.insert(
                     0, ("Error", Text(str(detail["error"]), style=lens_palette().bad))
                 )
         tabs = [("Summary", summary), ("Request", request), ("Response", response)]
+        if marks:
+            # The legend comes first in each tab: it also lists marks past the
+            # display caps (16 kB body, 60 headers) and marks not found.
+            tabs = [
+                (
+                    (name, [("AI marks", legend), *sections])
+                    if (legend := marks.legend(name)) is not None
+                    else (name, sections)
+                )
+                for name, sections in tabs
+            ]
         tabs += self._identity_tabs(row)
         return InspectorContent(
             title=f"{row.method} {label}",
             subtitle=rich_escape(_ellipsize(row.host + row.path, 300)),
             tabs=tabs,
-            footer="Left/Right tab",
+            footer="Left/Right tab" + (" · ' next mark" if marks else ""),
             key=key,
             lens=LENS_ID,
+            marked_tabs=marks.tabs() if marks else {},
         )
+
+    @staticmethod
+    def _flow_marks(row: FlowRow, detail: dict | None) -> FlowMarks:
+        """The flow's content marks (every annotation source's)."""
+        if not row.flow_id:
+            return FlowMarks((), detail, row)
+        try:
+            placed = registry().marks_for(LENS_ID, row.flow_id)
+        except Exception:
+            placed = []
+        return FlowMarks(placed, detail, row)
 
     def status_content(self) -> InspectorContent:
         """The "Network status" page: Mitmproxy and friTap tabs."""

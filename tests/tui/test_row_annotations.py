@@ -153,3 +153,23 @@ def test_feed_stale_post_unblocks(monkeypatch):
     feed._posted_at -= 10  # the hop was lost (owner unmounted)
     reg.notify("network", ["f3"])
     assert len(posts) == 2
+
+
+def test_marks_for_is_optional_and_looked_up_with_getattr():
+    class _WithMarks(_Provider):
+        def marks_for(self, lens, key):
+            return ["m1"] if key == "f1" else []
+
+    class _Broken(_Provider):
+        def marks_for(self, lens, key):
+            raise RuntimeError("boom")
+
+    reg = RowAnnotationRegistry()
+    reg.register(_Provider("plain", 1, {"f1"}))  # no marks_for: skipped
+    reg.register(_WithMarks("ai", 2, {"f1"}))
+    reg.register(_Broken("bad", 3, ()))
+    assert reg.marks_for("network", "f1") == ["m1"]
+    assert reg.marks_for("network", "f2") == []
+    # The Protocol does not require it.
+    assert isinstance(_Provider("x", 1, []), RowAnnotationProvider)
+    assert "marks_for" not in RowAnnotationProvider.__dict__

@@ -1793,17 +1793,24 @@ class MatchHighlight:
     broken across two lines is not marked.
     """
 
-    def __init__(self, inner: Any, needles: list[str]) -> None:
+    def __init__(
+        self, inner: Any, needles: list[str], style: Style | None = None
+    ) -> None:
         self.inner = inner
         self.needles = [n.lower() for n in needles if n]
+        #: The marking style (default: the warn background); an AI content
+        #: mark passes its own (slot colour + ``ai_mark`` meta).
+        self.style = style
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
         from sandroid.tui.themes import lens_palette
 
-        pal = lens_palette()
-        mark = Style(color=pal.bg, bgcolor=pal.warn, bold=True)
+        mark = self.style
+        if mark is None:
+            pal = lens_palette()
+            mark = Style(color=pal.bg, bgcolor=pal.warn, bold=True)
         lines = console.render_lines(self.inner, options, pad=False)
         for i, line in enumerate(lines):
             if i:

@@ -101,6 +101,15 @@ binding on the same key would win while the lens has focus and silently
 change what the key does; ``click(active tab name, body line) -> handled`` receives
 clicks in the body (line 0 = first line of the tab's first section).
 
+AI content marks (optional): ``marked_tabs`` maps a tab name (``""`` for
+content without tabs) to the colour slot of its first mark. The tab strip
+draws marked tabs in that colour; the first time a marked tab of a content
+key is shown the Inspector scrolls to its first mark (never again on a
+refresh of the same content and tab), and ``'`` (``MainScreen``) steps to
+the next mark, then on to the next marked tab. Marks are found in the
+rendered lines by their style's ``meta["ai_mark"]`` (one
+``meta["ai_mark_id"]`` per mark; see ``highlight_bar.mark_style``).
+
 * ``MainScreen.open_inspector(content)`` -- opens the side slot (closing the
   AI chat if it was there) or replaces the content in place.
 * ``MainScreen.update_inspector(content)`` -- replace in place, only if the
@@ -311,6 +320,8 @@ class InspectorContent:
     click: Callable[[str | None, int], bool] | None = field(default=None, compare=False)
     #: Filled in by ``MainScreen.open_inspector`` (the active lens id).
     lens: str | None = field(default=None, compare=False)
+    #: Tab name (``""``: no tabs) -> colour slot of its first AI content mark.
+    marked_tabs: Mapping[str, int] = field(default_factory=dict, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1051,6 +1062,12 @@ class Inspector(Vertical):
         super().__init__(**kwargs)
         self.content: InspectorContent | None = None
         self.tab_index = 0
+        #: AI marks: the content key the bookkeeping below belongs to, the
+        #: (key, tab) pairs already scrolled to once, and the current mark.
+        self._mark_key: Any = None
+        self._mark_seen: set[tuple[Any, str]] = set()
+        self._mark_pos = -1
+        self._mark_tab: int | None = None
 
     def on_mount(self) -> None:
         try:
@@ -1104,15 +1121,20 @@ class Inspector(Vertical):
             pass
         self.set_class(bool(content.tabs), "-tabbed")
         c = lens_palette()
+        marked = content.marked_tabs or {}
         if content.tabs:
             self.tab_index %= len(content.tabs)
             strip = Text()
             for i, (name, _sections) in enumerate(content.tabs):
-                style = (
-                    f"bold {c.accent_text} on {c.accent}"
-                    if i == self.tab_index
-                    else c.muted
-                )
+                if i == self.tab_index:
+                    style = f"bold {c.accent_text} on {c.accent}"
+                elif name in marked:
+                    # A tab with AI marks: its first mark's colour, no count.
+                    from sandroid.tui.widgets.highlight_bar import mark_name_style
+
+                    style = mark_name_style(marked[name])
+                else:
+                    style = c.muted
                 strip.append(f" {name} ", style=style)
                 strip.append("  ")
             try:
@@ -1122,6 +1144,16 @@ class Inspector(Vertical):
             sections = content.tabs[self.tab_index][1]
         else:
             sections = content.sections
+        try:
+            self.query_one("#inspector-body", Static).update(self._body(sections))
+        except Exception:
+            pass
+        self._auto_scroll_to_mark()
+
+    @staticmethod
+    def _body(sections: Sequence[Section]) -> Group:
+        """One tab's sections as the body renderable (headings, blank lines)."""
+        c = lens_palette()
         parts: list[RenderableType] = []
         for heading, body in sections:
             if parts:
@@ -1129,10 +1161,146 @@ class Inspector(Vertical):
             if heading:
                 parts.append(Text(heading, style=f"bold {c.muted}"))
             parts.append(_as_renderable(body))
+        return Group(*parts)
+
+    # -- AI content marks -----------------------------------------------------
+
+    @property
+    def has_marks(self) -> bool:
+        """The content has AI content marks (``'`` steps through them)."""
+        return bool(self.content is not None and self.content.marked_tabs)
+
+    def _tab_key(self, index: int | None = None) -> str:
+        content = self.content
+        if content is None or not content.tabs:
+            return ""
+        i = self.tab_index if index is None else index
+        return content.tabs[i % len(content.tabs)][0]
+
+    def _auto_scroll_to_mark(self) -> None:
+        """Scroll to the first mark once per (content key, tab)."""
+        content = self.content
+        if content is None:
+            return
+        if content.key != self._mark_key:
+            self._mark_key = content.key
+            self._mark_seen = set()
+            self._mark_pos, self._mark_tab = -1, None
+        tab = self._tab_key()
+        if tab not in (content.marked_tabs or {}):
+            return
+        seen = (content.key, tab)
+        if seen in self._mark_seen:
+            return
+        self._mark_seen.add(seen)
+        index = self.tab_index
+
+        def scroll() -> None:
+            if self.content is content and self.tab_index == index:
+                lines = self.mark_lines()
+                if lines:
+                    self._goto_mark(lines, 0)
+
+        self.call_after_refresh(scroll)
+
+    def mark_lines(self, index: int | None = None) -> list[int]:
+        """Body lines where the marks of a tab start (one per mark, in order).
+
+        Renders the tab's sections at the body's width and looks for
+        segments whose style carries ``meta["ai_mark"]`` (the pattern of the
+        zoom view's search: ``console.render_lines``).
+        """
+        content = self.content
+        if content is None:
+            return []
+        if content.tabs:
+            i = self.tab_index if index is None else index
+            sections = content.tabs[i % len(content.tabs)][1]
+        else:
+            sections = content.sections
         try:
-            self.query_one("#inspector-body", Static).update(Group(*parts))
+            body = self.query_one("#inspector-body", Static)
+            width = body.content_region.width or self.content_region.width
         except Exception:
-            pass
+            width = 0
+        try:
+            console = self.app.console
+        except Exception:
+            return []
+        options = console.options.update_width(max(20, width or 60))
+        lines = console.render_lines(self._body(sections), options, pad=False)
+        firsts: dict[Any, int] = {}
+        prev = False
+        for y, line in enumerate(lines):
+            here = False
+            for seg in line:
+                meta = seg.style.meta if seg.style is not None else None
+                if not meta or "ai_mark" not in meta:
+                    continue
+                here = True
+                mark_id = meta.get("ai_mark_id")
+                if mark_id is None:
+                    # No id: a run of marked lines is one mark.
+                    mark_id = None if prev else ("line", y)
+                if mark_id is not None and mark_id not in firsts:
+                    firsts[mark_id] = y
+            prev = here
+        return sorted(set(firsts.values()))
+
+    def _goto_mark(self, lines: list[int], pos: int) -> None:
+        self._mark_pos = pos
+        self._mark_tab = self.tab_index
+        try:
+            scroll = self.query_one("#inspector-scroll", VerticalScroll)
+        except Exception:
+            return
+        scroll.scroll_to(y=max(0, lines[pos] - 3), animate=False)
+
+    def step_mark(self, delta: int = 1) -> bool:
+        """Scroll to the next (``delta`` 1) or previous mark.
+
+        Past the last mark of the tab it moves on to the next marked tab
+        (wrapping around); returns False when there is no mark to go to.
+        """
+        content = self.content
+        if content is None or not content.marked_tabs:
+            return False
+        sign = 1 if delta >= 0 else -1
+        marked = content.marked_tabs
+        current = self._tab_key()
+        if current in marked:
+            lines = self.mark_lines()
+            pos = self._mark_pos if self._mark_tab == self.tab_index else -1
+            if pos == -1 and sign < 0:
+                pos = len(lines)
+            nxt = pos + sign
+            if 0 <= nxt < len(lines):
+                self._goto_mark(lines, nxt)
+                return True
+        if not content.tabs:
+            lines = self.mark_lines()
+            if not lines:
+                return False
+            self._goto_mark(lines, 0 if sign > 0 else len(lines) - 1)
+            return True
+        n = len(content.tabs)
+        for step in range(1, n + 1):
+            index = (self.tab_index + sign * step) % n
+            name = content.tabs[index][0]
+            if name not in marked:
+                continue
+            lines = self.mark_lines(index)
+            if not lines:
+                continue
+            # Stepping chooses the mark: no auto-scroll on top of it.
+            self._mark_seen.add((content.key, name))
+            if index != self.tab_index:
+                self.select_tab(index)
+            pos = 0 if sign > 0 else len(lines) - 1
+            self._mark_pos, self._mark_tab = pos, index
+            self.call_after_refresh(self._goto_mark, lines, pos)
+            return True
+        return False
 
     @property
     def tab_name(self) -> str | None:

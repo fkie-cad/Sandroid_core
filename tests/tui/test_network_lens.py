@@ -2989,3 +2989,138 @@ def test_activity_log_shows_tool_lines_without_markers():
     log = ActivityLog()
     log.log_message("[*] Android dynamic loader hooked.", "friTap")
     assert log._plain_lines[-1].endswith("friTap: Android dynamic loader hooked.")
+
+
+# --------------------------------------------------------------------------
+# AI content marks: JSON printer, headers, Query section, body marks
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"a": {"b": 1, "c": [1, 2.5, None, True, False]}, "d": 'x"y\\z'},
+        {"émoji": "ü € 漢字 \U0001f600", "list": [[], {}, [{}]], "e": {}},
+        [],
+        {},
+        "plain",
+        12,
+        [float("nan"), float("inf"), float("-inf")],
+        {"deep": [{"k": [{"l": [1, {"m": None}]}]}]},
+    ],
+)
+def test_pretty_json_text_is_json_dumps(value):
+    text = np_mod.pretty_json(value)
+    assert text.plain == json.dumps(value, indent=2, ensure_ascii=False)
+
+
+def _meta_spans(text) -> list[tuple[str, dict]]:
+    out = []
+    for span in text.spans:
+        style = span.style
+        if hasattr(style, "meta") and style.meta and "ai_mark" in style.meta:
+            out.append((text.plain[span.start : span.end], style.meta))
+    return out
+
+
+def test_pretty_json_marks_carry_the_ai_mark_meta():
+    from sandroid.services.content_marks import parse_json_path
+    from sandroid.tui.widgets.highlight_bar import mark_style
+
+    value = {"user": {"email": "a@b.c", "tags": ["x", "y"]}, "id": 7}
+    text = np_mod.pretty_json(
+        value,
+        [
+            (parse_json_path("$.user.email"), mark_style(2, 0)),
+            (parse_json_path("$.user.tags[*]"), mark_style(3, 1)),
+        ],
+    )
+    spans = _meta_spans(text)
+    assert ('"email": "a@b.c"', {"ai_mark": 2, "ai_mark_id": 0}) in spans
+    assert ('"x"', {"ai_mark": 3, "ai_mark_id": 1}) in spans
+    assert ('"y"', {"ai_mark": 3, "ai_mark_id": 1}) in spans
+    assert not any("id" in s and "7" in s for s, _m in spans)
+
+
+def _lines_with_meta(renderable, width=100) -> list[str]:
+    from rich.console import Console
+
+    console = Console(width=width, color_system=None)
+    lines = console.render_lines(renderable, console.options, pad=False)
+    out = []
+    for line in lines:
+        if any(
+            seg.style is not None and seg.style.meta and "ai_mark" in seg.style.meta
+            for seg in line
+        ):
+            out.append(" ".join("".join(seg.text for seg in line).split()))
+    return out
+
+
+def test_marked_header_rows_past_the_cap_are_still_shown():
+    from sandroid.tui.widgets.highlight_bar import mark_style
+
+    headers = [[f"x-h{i}", f"v{i}"] for i in range(70)]
+    headers.append(["Authorization", "Bearer abc"])
+    grid = np_mod._headers_renderable(
+        headers, [("authorization", None, mark_style(1, 0))]
+    )
+    from rich.console import Console
+
+    console = Console(width=100, record=True, color_system=None)
+    console.print(grid)
+    out = console.export_text()
+    assert "Authorization Bearer abc" in out
+    assert "x-h69" not in out
+    assert "10 more" in out
+    assert _lines_with_meta(grid) == ["Authorization Bearer abc"]
+
+
+def test_query_section_and_url_spans():
+    from sandroid.services.content_marks import PlacedMark
+
+    url = "https://api.x/v1?q=1&imei=3567&q=2"
+    marks = np_mod.FlowMarks(
+        [
+            PlacedMark({"part": "query", "name": "q", "index": 1}, "second q", 2),
+            PlacedMark({"part": "query", "name": "imei"}, "device id", 1),
+        ],
+        None,
+    )
+    query = np_mod.query_renderable(url, marks)
+    assert _lines_with_meta(query) == ["imei 3567", "q 2"]
+    text = np_mod.url_text(url, marks)
+    assert [s for s, _m in _meta_spans(text)] == ["imei=3567", "q=2"]
+    none = np_mod.query_renderable("https://api.x/v1", marks)
+    assert none.plain == "none"
+
+
+def test_body_renderable_marks_form_text_and_truncated_json():
+    from sandroid.tui.widgets.highlight_bar import mark_style
+
+    form = body_renderable(
+        _body("event=INSTALL&advertiser_id=3b9f"),
+        "application/x-www-form-urlencoded",
+        [
+            (
+                {"part": "body", "side": "request", "form": "advertiser_id"},
+                mark_style(1, 0),
+            )
+        ],
+    )
+    assert _lines_with_meta(form) == ["advertiser_id 3b9f"]
+    text = body_renderable(
+        _body("hello token=abc123 world"),
+        "text/plain",
+        [({"part": "body", "side": "request", "text": "abc123"}, mark_style(1, 0))],
+    )
+    assert _lines_with_meta(text) == ["hello token=abc123 world"]
+    cut = _body('{"a": {"b": 1, "c": "lon')
+    cut["truncated"] = True
+    cut["size_bytes"] = 999
+    out = body_renderable(
+        cut,
+        "application/json",
+        [({"part": "body", "side": "request", "json": "$.a.b"}, mark_style(1, 0))],
+    )
+    assert _lines_with_meta(out) == ['{"a": {"b": 1, "c": "lon']
