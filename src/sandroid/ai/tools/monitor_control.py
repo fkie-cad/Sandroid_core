@@ -269,7 +269,10 @@ def stop_file_monitor() -> dict[str, Any]:
     name="get_file_monitor_status",
     description=(
         "Get the filesystem monitor's current running state, resolved "
-        "backend (kprobe/fsmon), mode, and target path(s)/pid."
+        "backend (kprobe/fsmon), mode, and target path(s)/pid. "
+        "'last_refusal' says why the last start was refused (e.g. a "
+        "pending Whole device start that could not run); null if it "
+        "was not."
     ),
     parameters={"type": "object", "properties": {}, "required": []},
     risk=RiskTier.READ_ONLY,
@@ -285,7 +288,7 @@ def get_file_monitor_status() -> dict[str, Any]:
         ``{"running": bool, "backend": str | None, "mode": str | None,
         "target_path": str | None, "target_paths": list[str],
         "target_pid": int | None, "app_name": str | None, "whole_device":
-        bool, "files_only": bool | None}``.
+        bool, "files_only": bool | None, "last_refusal": str | None}``.
     """
     controller = _require_monitor_controller()
     return controller.get_status()

@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
 import threading
 import time
@@ -292,6 +293,13 @@ class Recording:
         return self.stopped is not None
 
     def to_dict(self) -> dict[str, Any]:
+        # A Rewind's worker may grow a dict of this recording while another
+        # thread saves it (a rename): try again on "changed size".
+        for _ in range(4):
+            try:
+                return asdict(self)
+            except RuntimeError:
+                time.sleep(0.01)
         return asdict(self)
 
     @classmethod
@@ -312,13 +320,14 @@ class Recording:
         """Keep ``version`` as ``role`` of ``path``; ``run`` (the run's
         ``n``) goes with an ``after_replay`` entry (:meth:`replay_runs_of`).
         """
-        roles = self.versions.setdefault(path, {})
-        if role == "after_replay":
-            older = self.replay_runs_of(path, skip=run)  # aligned before it
-            roles.setdefault("after_replay", []).append(version)
-            self.replay_runs[path] = [*older, run]
-        else:
-            roles[role] = version
+        with _SAVE_LOCK:  # never while save_recording copies the recording
+            roles = self.versions.setdefault(path, {})
+            if role == "after_replay":
+                older = self.replay_runs_of(path, skip=run)  # aligned before it
+                roles.setdefault("after_replay", []).append(version)
+                self.replay_runs[path] = [*older, run]
+            else:
+                roles[role] = version
 
     def replay_runs_of(self, path: str, skip: int | None = None) -> list[int | None]:
         """The run ``n`` of each ``after_replay`` entry of ``path``.
@@ -711,6 +720,20 @@ LIST_PRUNE = "/data/user/0"
 LIST_FEW_LINES = 1000
 #: First line of a kept whole device list (v2: eight columns).
 LIST_HEADER = "#sandroid-files v2"
+
+
+def app_dirs_list_command(pkg: str) -> str:
+    """Device shell command listing the app's own folders
+    (:func:`app_dirs`) in :func:`file_list_command`'s format: the fallback
+    when the whole device list is short (no adb root). Missing folders are
+    skipped quietly.
+    """
+    dirs = " ".join(shlex.quote(d) for d in app_dirs(pkg))
+    return (
+        f'for d in {dirs}; do [ -d "$d" ] && '
+        'find "$d" -type f -print0 2>/dev/null | '
+        "xargs -0 stat -c '%s|%Y|%y|%z|%i|%u|%a|%n' 2>/dev/null; done"
+    )
 
 
 def file_list_command() -> str:
@@ -1626,7 +1649,7 @@ def left_out_words(run: dict[str, Any]) -> str | None:
     result = run.get("result") or "stopped"
     if result in COUNTED_RESULTS:
         if not isinstance(run.get("changed_paths"), list):
-            return "has no file list"
+            return NO_FILE_LIST
         return None
     if result == DIVERGED:
         return result_words(run)
@@ -1718,17 +1741,38 @@ def filter_by_count(
     return entries
 
 
+#: :func:`left_out_words` of a replay made before file lists were kept.
+NO_FILE_LIST = "has no file list"
+
+
 def left_out_lines(left_out: Iterable[Any]) -> list[str]:
     """``Replay 3 diverged at step 2: left out of the counts.`` per replay
     (``left_out``: ``(replay, why)`` pairs or the Sessions row's dicts).
+    The replays without a file list (an older Sandroid made them) share
+    one plain line.
     """
     out = []
+    unlisted: list[Any] = []
     for item in left_out:
         if isinstance(item, dict):
             i, why = item.get("replay"), item.get("why")
         else:
             i, why = item
+        if why == NO_FILE_LIST:
+            unlisted.append(i)
+            continue
         out.append(f"Replay {i} {why}: left out of the counts.")
+    if len(unlisted) == 1:
+        out.append(
+            f"Replay {unlisted[0]} was made by an older Sandroid without a "
+            "file list: left out of the counts."
+        )
+    elif unlisted:
+        names = ", ".join(str(i) for i in unlisted[:-1]) + f" and {unlisted[-1]}"
+        out.append(
+            f"Replays {names} were made by an older Sandroid without file "
+            "lists: left out of the counts."
+        )
     return out
 
 

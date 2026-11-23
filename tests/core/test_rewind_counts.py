@@ -90,6 +90,22 @@ def test_diverged_stopped_and_unlisted_replays_are_left_out_and_named():
     assert rewind.left_out_lines(counts.left_out)[0] == (
         "Replay 1 diverged at step 2: left out of the counts."
     )
+    assert rewind.left_out_lines(counts.left_out)[-1] == (
+        "Replay 4 was made by an older Sandroid without a file list: left out "
+        "of the counts."
+    )
+
+
+def test_old_replays_without_file_lists_share_one_line():
+    lines = rewind.left_out_lines(
+        [(1, "has no file list"), (2, "stopped"), (3, "has no file list"),
+         {"replay": 4, "why": "has no file list"}]
+    )  # fmt: skip
+    assert lines == [
+        "Replay 2 stopped: left out of the counts.",
+        "Replays 1, 3 and 4 were made by an older Sandroid without file lists: "
+        "left out of the counts.",
+    ]
 
 
 def test_count_words_and_the_runs_filter():

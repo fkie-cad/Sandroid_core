@@ -987,6 +987,9 @@ class FilesPanel(Widget):
         #: A file to inspect (Versions tab) once a run's scope has loaded
         #: ("In N recordings" opened the run).
         self._pending_inspect: str | None = None
+        #: The recording copy (version folder) to select once the run of
+        #: ``_pending_inspect`` loaded (``reveal`` of a Rewind copy).
+        self._pending_copy: str | None = None
         self._rows: list[_Row] = []
         self._dirty = True
         self._path_width = 0
@@ -1179,6 +1182,7 @@ class FilesPanel(Widget):
     def on_scope_changed(self, message: ScopeChanged) -> None:
         if message.run_id is None:
             self._pending_inspect = None
+            self._pending_copy = None
         self._scope = message.run_id
         self._scope_label = message.label
         self._review_rows = []
@@ -1687,8 +1691,27 @@ class FilesPanel(Widget):
         self._dirty = True
         self.refresh_rows()
         pending, self._pending_inspect = self._pending_inspect, None
+        copy, self._pending_copy = self._pending_copy, None
         if pending:
+            if copy:
+                self._select_pending_copy(pending, copy)
             self._inspect_pending(pending, unique.get(pending))
+
+    def _select_pending_copy(self, path: str, version: str) -> None:
+        """Select the recording's copy ``version`` of ``path`` in this run's
+        Versions tab; a plain notice when the run does not list it.
+        """
+        rec = self._review_rec()
+        copies = file_inspect.recording_copies(rec, path) if rec is not None else []
+        for i, c in enumerate(copies):
+            if c.version is not None and c.version.name == version:
+                file_inspect.state_for(f"{self._scope}|{path}").copy_index = i
+                return
+        self.app.notify(
+            "This recording does not list that copy; showing its copies.",
+            severity="warning",
+            timeout=4,
+        )
 
     def _inspect_pending(self, path: str, row: _Row | None) -> None:
         """The run opened from "In N recordings": ``path`` under the cursor,
@@ -2578,7 +2601,12 @@ class FilesPanel(Widget):
 
         Used by the Timeline lens's ``J``. Leaves a mark segment or a filter
         that hides the row. False when the lens does not know the file.
+        A recording's copy (a Rewind pull) is not in the LIVE list: its
+        recording's run opens with that copy selected.
         """
+        rec_id = self._recording_copy_of(path, version)
+        if rec_id is not None:
+            return self._open_recording(path, rec_id=rec_id, version=version)
         if self.review:
             self.app.notify("Files lens is in REVIEW (L goes back to live).")
             return False
@@ -3913,14 +3941,37 @@ class FilesPanel(Widget):
             return
         self._open_recording(row.key)
 
-    def _open_recording(self, path: str) -> bool:
+    @staticmethod
+    def _recording_copy_of(path: str, version: str | None) -> str | None:
+        """The recording ``version`` of ``path`` was pulled for, when that
+        copy is not in the LIVE Versions list (None: a live copy, unknown).
+        """
+        if not version:
+            return None
+        try:
+            for v in file_inspect.load_versions(path):
+                if v.name == version:
+                    if v.rec_id is None:
+                        return None
+                    live = {x.name for x in file_inspect.live_versions(path)}
+                    return None if version in live else v.rec_id
+        except Exception:
+            logger.debug("FilesPanel: version lookup failed", exc_info=True)
+        return None
+
+    def _open_recording(
+        self, path: str, rec_id: str | None = None, version: str | None = None
+    ) -> bool:
         """Switch to the run of the newest recording that copied ``path``
-        (MainScreen.set_scope) and inspect ``path`` there once it loads.
+        (or of ``rec_id``; MainScreen.set_scope) and inspect ``path`` there
+        once it loads, with the copy ``version`` (a folder name) selected.
         """
         from sandroid.core import run_history
 
-        rec_ids = file_inspect.recordings_of(path)
-        rec = file_inspect.recording_for(rec_ids[-1]) if rec_ids else None
+        if rec_id is None:
+            rec_ids = file_inspect.recordings_of(path)
+            rec_id = rec_ids[-1] if rec_ids else None
+        rec = file_inspect.recording_for(rec_id)
         run_id = ""
         if rec is not None:
             run_id = rec.run_id or (rec.runs[-1].get("run_id") if rec.runs else "")
@@ -3936,6 +3987,7 @@ class FilesPanel(Widget):
         if ms is None:
             return False
         self._pending_inspect = path
+        self._pending_copy = version
         ms.set_scope(run_history.scope_for_run(run_id), rec.name)
         return True
 
@@ -4075,8 +4127,14 @@ class FilesPanel(Widget):
             return None
         try:
             from sandroid.config import update_config
+            from sandroid.config.schema import FILES_RULES_VERSION
 
-            update_config({"tui.files_noise_rules": self.activity.rules.saved_list()})
+            update_config(
+                {
+                    "tui.files_noise_rules": self.activity.rules.saved_list(),
+                    "tui.files_noise_rules_version": FILES_RULES_VERSION,
+                }
+            )
         except Exception as exc:
             logger.warning(f"Could not save the Files rules: {exc}")
             return str(exc)

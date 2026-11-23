@@ -1867,6 +1867,7 @@ def test_get_status_when_not_running_is_all_empty():
         "app_name": None,
         "whole_device": False,
         "files_only": None,
+        "last_refusal": None,
     }
 
 
@@ -1906,6 +1907,7 @@ def test_get_status_reads_running_config():
         "app_name": "com.example.app",
         "whole_device": False,
         "files_only": True,
+        "last_refusal": None,
     }
 
 
@@ -3414,6 +3416,7 @@ def test_kprobe_setup_whole_device_is_path_mode_over_the_storage(monkeypatch):
     )
     controller = _make_controller()
     monkeypatch.setattr(controller, "_write_scope", lambda paths: None)
+    monkeypatch.setattr(controller, "_notrace_supported", lambda: True)
     config = MonitorConfig(
         mode="path",
         target_path="/data",
@@ -3434,6 +3437,96 @@ def test_kprobe_setup_whole_device_is_path_mode_over_the_storage(monkeypatch):
         MonitorConfig(mode="path", target_path="/data/x", files_only=False)
     )
     assert sessions == [False, True]
+
+
+def _whole_device_setup(monkeypatch, *, notrace: bool, devs: list[int]):
+    """``_kprobe_setup`` of a Whole device session with this kernel's
+    notrace support and these storage devs (a real KprobeTracer state).
+    """
+    started: list = []
+    monkeypatch.setattr(
+        KprobeTracer,
+        "run_by_path",
+        classmethod(lambda cls, path: started.append(path) or object()),
+    )
+    notes: list[str] = []
+    controller = _make_controller()
+    monkeypatch.setattr(
+        controller, "_watch_note", lambda text, level, when: notes.append(text)
+    )
+
+    def _scope(paths):
+        KprobeTracer._files_devs = list(devs)
+
+    monkeypatch.setattr(controller, "_write_scope", _scope)
+    monkeypatch.setattr(controller, "_notrace_supported", lambda: notrace)
+    return controller, started, notes
+
+
+def _whole(files_only: bool) -> MonitorConfig:
+    return MonitorConfig(
+        mode="path",
+        target_path="/data",
+        target_paths=["/data", "/sdcard"],
+        whole_device=True,
+        files_only=files_only,
+    )
+
+
+def test_whole_device_without_notrace_keeps_only_files_on(monkeypatch):
+    """An old kernel (no set_event_notrace_pid): "Only files" off would
+    trace the reader's own pipe; the storage filter stays on instead.
+    """
+    controller, started, notes = _whole_device_setup(
+        monkeypatch, notrace=False, devs=[42]
+    )
+    config = _whole(files_only=False)
+    try:
+        setup = controller._kprobe_setup(config)
+        assert setup is not None
+        assert started == [["/data", "/sdcard"]]
+        assert KprobeTracer._files_only is True
+        assert KprobeTracer._files_devs == [42]
+        assert KprobeTracer._exclude_self is False
+        assert config.files_only is True
+        assert "also pipes" not in setup[2]
+        assert any('keeps "Only files" on' in n for n in notes)
+    finally:
+        KprobeTracer.configure_session(True)
+
+
+def test_whole_device_without_a_filter_uses_notrace(monkeypatch):
+    controller, started, _notes = _whole_device_setup(
+        monkeypatch, notrace=True, devs=[]
+    )
+    try:
+        assert controller._kprobe_setup(_whole(files_only=True)) is not None
+        assert started == [["/data", "/sdcard"]]
+        assert KprobeTracer._exclude_self is True
+    finally:
+        KprobeTracer.configure_session(True)
+
+
+@pytest.mark.parametrize("files_only", [True, False])
+def test_whole_device_with_no_filter_and_no_notrace_is_refused(monkeypatch, files_only):
+    controller, started, notes = _whole_device_setup(
+        monkeypatch, notrace=False, devs=[]
+    )
+    errors: list[str] = []
+    controller._log_error = errors.append
+    try:
+        assert controller._kprobe_setup(_whole(files_only=files_only)) is None
+        assert started == []
+        assert controller.last_refusal == controller.WHOLE_DEVICE_NO_FILTER
+        assert notes == [controller.WHOLE_DEVICE_NO_FILTER]
+        assert controller.get_status()["last_refusal"] == (
+            controller.WHOLE_DEVICE_NO_FILTER
+        )
+        # The finalize shows no second, generic error.
+        assert controller._finish_kprobe_launch(_whole(files_only), None) is False
+        assert errors == []
+    finally:
+        KprobeTracer.configure_session(True)
 
 
 def test_whole_device_never_falls_back_to_fsmon(monkeypatch):

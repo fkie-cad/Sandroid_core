@@ -660,15 +660,48 @@ class RecordingController:
         owners = rewind.parse_packages_list(packages)
         if owners:
             rec.owners = {str(k): v for k, v in owners.items()}
-        if len(facts) < rewind.LIST_FEW_LINES and not replay:
-            self._ui(
-                self._log_warning,
-                f"The file list has only {len(facts)} files: adb may not run as "
-                "root, so most of the device is missing from Review.",
-            )
+        if len(facts) < rewind.LIST_FEW_LINES:
+            few = len(facts)
+            added = self._app_dirs_list(rec, facts)
+            if not replay:
+                self._ui(
+                    self._log_warning,
+                    f"The file list has only {few} files: adb may not run as "
+                    "root, so most of the device is missing from Review."
+                    + (
+                        " The app's own folders were listed as well."
+                        if added is not None
+                        else ""
+                    ),
+                )
         with contextlib.suppress(Exception):
             rewind.write_file_list(rewind.recording_dir(rec.rec_id) / name, facts)
         return facts
+
+    def _app_dirs_list(self, rec: Any, facts: dict) -> int | None:
+        """A short whole device list (no adb root): add the app's own
+        folders (``rewind.app_dirs``; shared storage is readable without
+        root) to ``facts``. Every list of a recording falls back the same
+        way, and with root the app's folders are in the list already.
+        Returns how many files were added (None: no app, or it failed).
+        """
+        from sandroid.core import rewind
+
+        if not rec.pkg:
+            return None
+        try:
+            command = rewind.app_dirs_list_command(rec.pkg)
+            text = self._shell(rec.serial, timeout=120)(command)
+        except Exception:
+            logger.debug("app folders list failed", exc_info=True)
+            return None
+        extra = rewind.parse_file_list(text)
+        added = 0
+        for path, fact in extra.items():
+            if path not in facts:
+                facts[path] = fact
+                added += 1
+        return added
 
     def _replay_list(self, rec: Any, stage: str, run: int) -> dict | None:
         """A Rewind + Replay's file list: ``start`` right after the load,
@@ -876,7 +909,7 @@ class RecordingController:
         self._spawn(lambda: self._stop_worker(rec, open_review), "rewind_record_stop")
         return True
 
-    def _stop_worker(self, rec: Any, open_review: bool = True) -> dict[str, Any]:
+    def _stop_worker(self, rec: Any, open_review: bool = True) -> None:
         """Worker: release the lease, second file list, the Review list."""
         from sandroid.core import rewind
 
@@ -926,7 +959,6 @@ class RecordingController:
                 name="rewind-privacy-sweep",
                 daemon=True,
             ).start()
-        return self.review_dict(rec)
 
     def _privacy_sweep(
         self, rec: Any, run_id: str | None = None, *, after_stop: bool = False
@@ -1077,22 +1109,19 @@ class RecordingController:
         if rec is None or not name.strip():
             return
         rec.name = name.strip()[:80]
-        with contextlib.suppress(Exception):
-            rewind.save_recording(rec)
-        if not rec.run_id:
-            return
-        # The Sessions row's label lives outside its bundle (which may be
-        # sealed). The name field calls this on every key: one worker
-        # writes, always ending with the newest name.
+        # recording.json (large for a whole device recording) and the
+        # Sessions row's label (outside its bundle, which may be sealed) are
+        # written off the UI thread. The name field calls this on every
+        # key: one worker writes, always ending with the newest name.
         with self._label_lock:
-            self._label_pending = (rec.run_id, rec.name)
+            self._label_pending = (rec, rec.run_id or "", rec.name)
             if self._label_busy:
                 return
             self._label_busy = True
         self._spawn(self._label_worker, "rewind_rename")
 
     def _label_worker(self) -> None:
-        from sandroid.core import run_history
+        from sandroid.core import rewind, run_history
 
         while True:
             with self._label_lock:
@@ -1100,8 +1129,15 @@ class RecordingController:
                 if item is None:
                     self._label_busy = False
                     return
+            rec, run_id, name = item
             try:
-                run_history.update_label(*item)
+                rewind.save_recording(rec)
+            except Exception:
+                logger.debug("saving the renamed recording failed", exc_info=True)
+            if not run_id:
+                continue
+            try:
+                run_history.update_label(run_id, name)
             except Exception:
                 logger.debug("renaming the Sessions row failed", exc_info=True)
 
@@ -1640,14 +1676,17 @@ class RecordingController:
     )
 
     @staticmethod
-    def _row_id(rec: Any) -> str:
+    def _row_id(rec: Any) -> str | None:
         """The run id the next save of ``rec``'s Sessions row uses: its own,
         or a new one when it has none yet or its bundle was sealed (a report
-        was written for it).
+        was written for it). None: the user deleted the row (it stays
+        deleted, nothing is saved).
         """
         from sandroid.core import run_history
 
         run_id = rec.run_id
+        if run_id and run_history.was_deleted(run_id):
+            return None
         if not run_id or run_history.is_sealed(run_id):
             run_id = run_history.new_run_id()
         return run_id
@@ -1671,13 +1710,16 @@ class RecordingController:
 
         with self._list_lock:
             try:
+                if rec.run_id and run_history.was_deleted(rec.run_id):
+                    # The user deleted its Sessions row: it stays deleted.
+                    rewind.save_recording(rec)
+                    return None
                 run_id = run_id or self._row_id(rec)
-                record, verdicts = self._row_record(rec, run_id)
+                if run_id is None:
+                    return None
+                record, _verdicts = self._row_record(rec, run_id)
                 run_history.save_run(record)
                 rec.run_id = run_id
-                if rec.runs:
-                    rec.runs[-1]["run_id"] = run_id
-                    rec.runs[-1]["verdicts"] = verdicts
                 rewind.save_recording(rec)
                 self._last_run_id = run_id
             except Exception as exc:
@@ -1705,6 +1747,10 @@ class RecordingController:
             verdicts[fr.path] = fr.verdict
             if fr.volatile:
                 volatile[fr.path] = fr.volatile
+        if last is not None:
+            # Before the row is built: its rewind["runs"] carries them.
+            last["run_id"] = run_id
+            last["verdicts"] = verdicts
         # Compared files carry their result lines; the rest are bare paths.
         changed: list[Any] = [{p: lines} for p, lines in compared.items()]
         new: list[str] = []
@@ -1877,6 +1923,7 @@ class RecordingController:
         self._tick_stop.set()
         rec = self._rec
         self._stop_worker(rec, open_review=False)
+        # Computed once, here, with the caller's scope.
         return {"success": True, **self.review_dict(rec, scope=scope)}
 
     def start_rewind_chat(
@@ -1973,6 +2020,25 @@ class RecordingController:
         monitor = rewind.monitor_words(rec.monitor_on, rec.monitor_on_stop)
         if monitor:
             notes.append(monitor)
+        requests = [
+            (
+                {**r, "seen_in_runs": counts.requests.get(rewind.request_key(r), 1)}
+                if many
+                else r
+            )
+            for r in rec.requests[: self.AI_ROWS]
+        ]
+        if len(rec.requests) > len(requests):
+            notes.append(
+                f"Only the first {len(requests)} of {len(rec.requests)} "
+                "requests are listed."
+            )
+        runs = [self._ai_run(r) for r in rec.runs]
+        if any(r.get("verdicts_total") for r in runs):
+            notes.append(
+                f"Each run lists at most {self.AI_ROWS} file verdicts "
+                "(verdicts_total and verdict_counts cover them all)."
+            )
         return {
             "rec_id": rec.rec_id,
             "name": rec.name,
@@ -1998,32 +2064,10 @@ class RecordingController:
                 "runs": counts.total,
                 "left_out": rewind.left_out_lines(counts.left_out),
             },
-            "requests": [
-                (
-                    {**r, "seen_in_runs": counts.requests.get(rewind.request_key(r), 1)}
-                    if many
-                    else r
-                )
-                for r in rec.requests
-            ],
+            "requests": requests,
+            "requests_total": len(rec.requests),
             "selected_requests": rec.selected_flows,
-            "runs": [
-                {
-                    k: r.get(k)
-                    for k in (
-                        "n",
-                        "kind",
-                        "result",
-                        "error",
-                        "diverged_at_step",
-                        "diverged",
-                        "unchecked_steps",
-                        "run_id",
-                        "verdicts",
-                    )
-                }
-                for r in rec.runs
-            ],
+            "runs": runs,
             "results": [
                 {
                     "path": fr.path,
@@ -2048,6 +2092,34 @@ class RecordingController:
                 for f in res["flows"]
             ],
         }
+
+    _AI_RUN_KEYS = (
+        "n",
+        "kind",
+        "result",
+        "error",
+        "diverged_at_step",
+        "diverged",
+        "unchecked_steps",
+        "run_id",
+    )
+
+    def _ai_run(self, run: dict[str, Any]) -> dict[str, Any]:
+        """One Rewind for the AI: its verdicts capped at :attr:`AI_ROWS`
+        (``verdicts_total`` and ``verdict_counts`` when capped).
+        """
+        out: dict[str, Any] = {k: run.get(k) for k in self._AI_RUN_KEYS}
+        verdicts = run.get("verdicts")
+        if not isinstance(verdicts, dict) or len(verdicts) <= self.AI_ROWS:
+            out["verdicts"] = verdicts
+            return out
+        out["verdicts"] = dict(list(verdicts.items())[: self.AI_ROWS])
+        out["verdicts_total"] = len(verdicts)
+        counted: dict[str, int] = {}
+        for word in verdicts.values():
+            counted[str(word)] = counted.get(str(word), 0) + 1
+        out["verdict_counts"] = counted
+        return out
 
     # -- export / import --------------------------------------------------------
 

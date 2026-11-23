@@ -1139,7 +1139,7 @@ class KprobeTracer:
         One adb round-trip for everything before the stream.
         """
         inst = cls._instance_dir(tracefs)
-        exclude = not cls._files_only
+        exclude = not cls._files_only or cls._exclude_self
         out = cls._shell_steps(
             [
                 *(steps or []),
@@ -1297,6 +1297,7 @@ class KprobeTracer:
             cls._orig_cmdlines = None
             cls._write_scope = None
             cls._files_only = True
+            cls._exclude_self = False
             cls._files_devs = []
             cls.notrace_missing = False
             cls.last_seeded = {}
@@ -1321,6 +1322,10 @@ class KprobeTracer:
     #: True when "Only files" was off and this kernel has no
     #: ``set_event_notrace_pid`` (the reader could not be left out).
     notrace_missing: bool = False
+    #: Leave Sandroid's own reader out (``set_event_notrace_pid``) although
+    #: "Only files" is on: a Whole device session whose write filter could
+    #: not be resolved (:meth:`exclude_self`).
+    _exclude_self: bool = False
 
     _SCOPE_SEP = "--sandroid-scope--"
 
@@ -1328,8 +1333,53 @@ class KprobeTracer:
     def configure_session(cls, files_only: bool = True) -> None:
         """Set "Only files" for the next ``run_by_*`` (see :attr:`_files_only`)."""
         cls._files_only = bool(files_only)
+        cls._exclude_self = False
         cls._files_devs = []
         cls.notrace_missing = False
+
+    @classmethod
+    def keep_files_only(cls) -> None:
+        """Turn "Only files" back on for the next session, keeping the
+        storage ``dev`` list :meth:`resolve_write_scope` read.
+        """
+        cls._files_only = True
+
+    @classmethod
+    def exclude_self(cls) -> None:
+        """Leave the reader and adbd out of the next session even with
+        "Only files" on (no write filter could be resolved).
+        """
+        cls._exclude_self = True
+
+    @classmethod
+    def notrace_supported(cls) -> bool:
+        """Whether this kernel has ``set_event_notrace_pid`` (Linux 5.8+),
+        which leaves Sandroid's own reader out. One adb call; off the UI
+        thread. ``False`` on any failure.
+        """
+        try:
+            tracefs = cls._tracefs or cls._resolve_tracefs()
+            if tracefs is None:
+                return False
+            out = cls._shell(
+                f'[ -e {tracefs}/set_event_notrace_pid ] && echo "NOTRACE 1"'
+            )
+        except Exception:
+            cls.logger.debug("kprobe notrace probe failed", exc_info=True)
+            return False
+        return bool(_marker(out, "NOTRACE"))
+
+    @classmethod
+    def write_filter_ready(cls, paths: str | list[str] | None) -> bool:
+        """Whether the next session can filter vw/diw with "Only files" on:
+        a write scope for ``paths`` or the storage filesystems' ``dev``.
+        Without either, every write device-wide -- the reader's own pipe
+        too -- reaches the ring buffer.
+        """
+        tracefs = cls._tracefs or cls._TRACEFS_CANDIDATES[0]
+        if paths and cls._write_filter_steps(tracefs, paths):
+            return True
+        return files_only_filter(cls._files_devs) is not None
 
     @classmethod
     def _vw_steps(cls, tracefs: str, paths: str | list[str] | None) -> list[str]:

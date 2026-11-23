@@ -202,6 +202,26 @@ class TestFilesNoiseRulesMigration:
         assert self._state(merged, self.MISC_GROUP) is True
         assert merged[-1] == {**mine, "enabled": True}
 
+    def test_a_list_saved_in_the_new_form_is_never_migrated_again(self):
+        """The user turned the group rule off and added the hide rule with
+        R: saved with the version marker, the hide rule stays.
+        """
+        from sandroid.config.schema import (
+            FILES_RULES_VERSION,
+            merge_files_noise_rules,
+        )
+
+        stored = [
+            {**self.MISC_GROUP, "enabled": False},
+            {**self.MISC_HIDE, "enabled": True},
+        ]
+        merged = merge_files_noise_rules(stored, FILES_RULES_VERSION)
+        assert self._state(merged, self.MISC_GROUP) is False
+        assert self._state(merged, self.MISC_HIDE) is True
+        # Without the marker (an older release saved it): migrated.
+        assert self._state(merge_files_noise_rules(stored), self.MISC_HIDE) is None
+        assert TUIConfig().files_noise_rules_version is None
+
     def test_the_setting_for_only_files_defaults_on(self):
         assert TUIConfig().monitor_files_only is True
         assert TUIConfig(monitor_files_only=False).monitor_files_only is False

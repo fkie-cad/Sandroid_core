@@ -1802,6 +1802,7 @@ async def test_rule_editor_applies_at_once_persists_and_resets(monkeypatch) -> N
             "enabled": True,
         }
         assert saved[-1]["tui.files_noise_rules"] == [log_rule]
+        assert saved[-1]["tui.files_noise_rules_version"] == 2
         assert not modal.add_rule("hide", "suffix", ".log")  # no duplicates
 
         cache_rule = next(

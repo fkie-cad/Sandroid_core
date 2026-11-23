@@ -2229,6 +2229,7 @@ class MonitorController:
                 "app_name": None,
                 "whole_device": False,
                 "files_only": None,
+                "last_refusal": self.last_refusal,
             }
         return {
             "running": running,
@@ -2240,6 +2241,7 @@ class MonitorController:
             "app_name": config.app_name,
             "whole_device": bool(getattr(config, "whole_device", False)),
             "files_only": files_only_in_effect(config),
+            "last_refusal": self.last_refusal,
         }
 
     def get_recent_events(
@@ -2829,6 +2831,10 @@ class MonitorController:
             except Exception:
                 logger.debug("monitor write-scope read failed", exc_info=True)
 
+        if getattr(config, "whole_device", False):
+            files_only = self._guard_whole_device(config, paths)
+            if files_only is None:
+                return None
         watch = self._make_watch(config, "kprobe")
         if getattr(config, "whole_device", False):
             # Path mode over the device's writable storage, WITH the write
@@ -2898,6 +2904,64 @@ class MonitorController:
             translator.set_process_labels(watch.label_for_tid, watch.pid_for_tid)
         return process, translator, mode_desc
 
+    #: Whole device needs a vw/diw filter or a kernel that leaves the
+    #: reader out; without both the reader records its own output.
+    WHOLE_DEVICE_NO_FILTER = (
+        "Whole device can't start: the storage filesystems could not be "
+        "read and this kernel can't leave out Sandroid's own trace reader "
+        "— it would record its own traffic. Pick App or Path instead."
+    )
+    WHOLE_DEVICE_KEEPS_FILES_ONLY = (
+        "This kernel can't leave out Sandroid's own trace reader: "
+        'Whole device keeps "Only files" on.'
+    )
+
+    def _guard_whole_device(self, config: MonitorConfig, paths: Any) -> bool | None:
+        """A Whole device session never runs with neither a write filter nor
+        the reader left out (``set_event_notrace_pid``) -- the reader would
+        trace its own pipe writes. Off the UI thread, after the write scope
+        was read. Returns the session's "Only files" or ``None`` (refused,
+        :attr:`last_refusal` says why).
+        """
+        from sandroid.core.kprobe_tracer import KprobeTracer
+
+        files_only = files_only_in_effect(config)
+        notrace = self._notrace_supported()
+        filtered = KprobeTracer.write_filter_ready(paths)
+        if not files_only and not notrace:
+            if not filtered:
+                self._refuse_whole_device_off_thread(self.WHOLE_DEVICE_NO_FILTER)
+                return None
+            KprobeTracer.keep_files_only()
+            config.files_only = True
+            self._watch_note(
+                self.WHOLE_DEVICE_KEEPS_FILES_ONLY, "warning", datetime.now()
+            )
+            return True
+        if files_only and not filtered:
+            if not notrace:
+                self._refuse_whole_device_off_thread(self.WHOLE_DEVICE_NO_FILTER)
+                return None
+            KprobeTracer.exclude_self()
+        return files_only
+
+    def _refuse_whole_device_off_thread(self, reason: str) -> None:
+        """:meth:`_refuse_whole_device` with ``reason``, from the setup worker."""
+        self.last_refusal = reason
+        self._watch_note(reason, "warning", datetime.now())
+        _timeline_monitor(
+            "refused",
+            "monitor · whole device has no write filter",
+            level="warning",
+            dev=_timeline_serial(),
+        )
+
+    def _notrace_supported(self) -> bool:
+        """``KprobeTracer.notrace_supported`` -- a seam for tests."""
+        from sandroid.core.kprobe_tracer import KprobeTracer
+
+        return KprobeTracer.notrace_supported()
+
     def _make_watch(self, config: MonitorConfig, backend: str) -> MonitorWatch:
         """The session's :class:`MonitorWatch` (notes/status reach the UI)."""
         return MonitorWatch(
@@ -2961,7 +3025,8 @@ class MonitorController:
         from sandroid.tui.utils import MonitorProcessWrapper
 
         if setup is None:
-            self._log_error("Failed to start kprobe monitor")
+            if not self.last_refusal:
+                self._log_error("Failed to start kprobe monitor")
             return False
         process, translator, mode_desc = setup
         watch = getattr(translator, "watch", None)

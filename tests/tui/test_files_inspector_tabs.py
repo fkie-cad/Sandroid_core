@@ -1224,10 +1224,11 @@ def test_run_scope_lists_before_after_and_each_replay(tmp_path):
     assert "diverged at step 2, left out" in listing[3]
     assert "no change" in listing[3]  # v1 holds what Before holds
     text = _sections_text(sections, 110)
-    assert "After (yours) ← Before" in text  # After (yours) is picked first
+    # After (yours) is picked first.
+    assert "After (yours) compared with Before" in text
     assert fins.step_run_version("scope", TXT, rec, 1)
     text = _sections_text(fins.run_versions_sections("scope", TXT, rec), 110)
-    assert "After (replay 1) ← Before" in text
+    assert "After (replay 1) compared with Before" in text
     assert fins.select_run_version_row("scope", TXT, rec, 0)
     text = _sections_text(fins.run_versions_sections("scope", TXT, rec), 110)
     assert "Before · the start point" in text
@@ -1235,6 +1236,80 @@ def test_run_scope_lists_before_after_and_each_replay(tmp_path):
     assert fins.zoom_run_versions("scope", TXT, rec)[0] == "Before · the start point"
     # The live list's state is its own.
     assert fins.state_for(TXT).selected is None
+
+
+def test_run_scope_selects_copies_by_index_not_label(monkeypatch):
+    """Old recordings: replays of unknown number share one label; each
+    can still be selected (keys and clicks).
+    """
+    copies = [
+        fins.RunCopy("Before", "before", None),
+        fins.RunCopy("After (yours)", "after", None),
+        fins.RunCopy("After (replay)", "after_replay", None),
+        fins.RunCopy("After (replay)", "after_replay", None),
+    ]
+    monkeypatch.setattr(fins, "recording_copies", lambda rec, path: copies)
+    fins.clear_caches()
+    state = fins.state_for(f"s|{TXT}")
+    assert fins._run_selected(copies, state) == 1
+    assert fins.step_run_version("s", TXT, object(), 1)
+    assert fins.step_run_version("s", TXT, object(), 1)
+    assert fins._run_selected(copies, state) == 3
+    assert not fins.step_run_version("s", TXT, object(), 1)
+    assert fins.select_run_version_row("s", TXT, object(), 2)
+    assert fins._run_selected(copies, state) == 2
+
+
+def test_first_live_copy_after_hidden_recording_copies(tmp_path):
+    """v1 is a recording's copy (hidden in LIVE): v2's stored diff is
+    against it, so v2's line names it the first live copy instead.
+    """
+    t0 = _minutes_ago(10)
+    _keep(TXT, _txt(tmp_path, "a", "one\n"), t0, _tag("after", 1))
+    _keep(TXT, _txt(tmp_path, "b", "two\nthree\n"), t0 + timedelta(minutes=1))
+    fins.clear_caches()
+    live = fins.live_versions(TXT)
+    assert [v.number for v in live] == [2]
+    assert fins.version_summary(live[0], None) == "first live copy"
+    listing = _render(fins.versions_sections(TXT)[1][1], 100)
+    assert "first live copy" in listing
+
+
+def test_version_summaries_of_larger_copies_are_computed_off_the_ui_thread(
+    tmp_path, monkeypatch
+):
+    """With a notify, a non-adjacent pair's diff runs on a thread: the line
+    says so meanwhile (never cached) and the notify redraws it.
+    """
+    import threading
+
+    t0 = _minutes_ago(10)
+    body_a = "".join(f"line {i}\n" for i in range(9000))
+    body_b = body_a + "extra\n"
+    _keep(TXT, _txt(tmp_path, "a", body_a), t0)
+    _keep(TXT, _txt(tmp_path, "b", "x\n"), t0 + timedelta(minutes=1))
+    _keep(TXT, _txt(tmp_path, "c", body_b), t0 + timedelta(minutes=2))
+    fins.clear_caches()
+    v1, _v2, v3 = fins.load_versions(TXT)
+    assert fins._size_of(v1.file, v3.file) > fins.SUMMARY_INLINE_BYTES
+    threads: list[str] = []
+    real = fi.structured_diff
+
+    def spy(old, new):
+        threads.append(threading.current_thread().name)
+        return real(old, new)
+
+    monkeypatch.setattr(fi, "structured_diff", spy)
+    done = threading.Event()
+    assert fins.version_summary(v3, v1, done.set) == fins.SUMMARY_PENDING
+    assert done.wait(10)
+    assert threads == ["file-inspect"]
+    summary = fins.version_summary(v3, v1, done.set)
+    assert summary != fins.SUMMARY_PENDING
+    assert "1" in summary
+    # Without a notify (tests, zoom), the old inline behaviour.
+    fins.clear_caches()
+    assert fins.version_summary(v3, v1) == summary
 
 
 def test_run_scope_says_new_deleted_and_not_copied(tmp_path):
@@ -1254,12 +1329,9 @@ def test_run_scope_says_new_deleted_and_not_copied(tmp_path):
     assert fins.recording_copies(rec, "/data/data/x/other") == []
 
 
-async def test_j_opens_the_newest_recording_on_its_versions(tmp_path, monkeypatch):
-    """Live Versions name the recordings; J (or a click on that line)
-    switches to the newest one's run with the file's Versions open.
-    """
+def _recording_run(tmp_path, monkeypatch) -> tuple[list[Path], Path]:
+    """REC saved with its Sessions row ``run-1`` (its run folder)."""
     from sandroid.core import run_history
-    from sandroid.tui.app import SandroidTUI
     from sandroid.tui.widgets import files_panel
 
     dirs = _recording_versions(tmp_path)
@@ -1287,6 +1359,38 @@ async def test_j_opens_the_newest_recording_on_its_versions(tmp_path, monkeypatc
     monkeypatch.setattr(run_history, "run_dir_for_scope", lambda scope: run_dir)
     monkeypatch.setattr(run_history, "scope_for_run", lambda run_id: str(run_dir))
     monkeypatch.setattr(files_panel, "_load_run_record", lambda scope: record)
+    return dirs, run_dir
+
+
+async def test_reveal_of_a_recording_copy_opens_its_run(tmp_path, monkeypatch):
+    """Timeline J on a Rewind pull: that copy is not in the LIVE list, so
+    its recording's run opens with that copy selected.
+    """
+    from sandroid.tui.app import SandroidTUI
+
+    dirs, run_dir = _recording_run(tmp_path, monkeypatch)
+    app = SandroidTUI()
+    async with app.run_test(size=(160, 45)) as pilot:
+        ms = await boot(app, pilot)
+        await pilot.press("3")
+        await settle(pilot)
+        panel = ms.lens_widget("files")
+        assert panel._recording_copy_of(TXT, dirs[0].name) is None  # live
+        assert panel._recording_copy_of(TXT, dirs[3].name) == REC
+        assert panel.reveal(TXT, dirs[3].name)  # After (replay 1)
+        await until(pilot, lambda: ms.scope_run == str(run_dir))
+        await until(pilot, lambda: ms.query_one("#inspector").tab_name == "Versions")
+        text = _sections_text(dict(ms.inspector_content.tabs)["Versions"], 110)
+        assert "After (replay 1) compared with Before" in text
+
+
+async def test_j_opens_the_newest_recording_on_its_versions(tmp_path, monkeypatch):
+    """Live Versions name the recordings; J (or a click on that line)
+    switches to the newest one's run with the file's Versions open.
+    """
+    from sandroid.tui.app import SandroidTUI
+
+    _dirs, run_dir = _recording_run(tmp_path, monkeypatch)
     get_forensic_service().add_spotlight_file(TXT)
     app = SandroidTUI()
     async with app.run_test(size=(160, 45)) as pilot:
@@ -1314,7 +1418,7 @@ async def test_j_opens_the_newest_recording_on_its_versions(tmp_path, monkeypatc
         await pilot.press("right_curly_bracket")
         await settle(pilot)
         text = _sections_text(dict(ms.inspector_content.tabs)["Versions"], 110)
-        assert "After (replay 1) ← Before" in text
+        assert "After (replay 1) compared with Before" in text
         # Back to live: a click on the "In 1 recording" line opens it again.
         await pilot.press("L")
         await until(pilot, lambda: ms.scope_run is None)

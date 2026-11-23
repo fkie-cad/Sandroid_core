@@ -600,9 +600,8 @@ class ReviewModal(ForensicModal[None]):
         widgets: list[Any] = [
             Static(f"Results of the last {word} ({result})", classes="review-section")
         ]
-        counts = _rewind.run_counts(rec)
-        for line in _rewind.left_out_lines(counts.left_out):
-            widgets.append(Static(plain(line), classes="review-warn"))
+        # The replays left out of the counts are named once, in the counts
+        # line above the lists (_fill_counts).
         if last.get("error"):
             widgets.append(Static(plain(str(last["error"])), classes="review-warn"))
         if last.get("result") == "diverged":

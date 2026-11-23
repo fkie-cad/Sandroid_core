@@ -881,6 +881,9 @@ class InspectState:
     selected: str | None = None
     base: str | None = None
     table: str | None = None
+    #: In a run's scope: the selected copy's index in
+    #: :func:`recording_copies` (None = After (yours)). Labels can repeat.
+    copy_index: int | None = None
 
 
 _STATES: dict[str, InspectState] = {}
@@ -948,13 +951,20 @@ def _size_of(*paths: Path | None) -> int:
 
 
 def _computed(
-    cache: _LRU, key, fn: Callable[[], Any], size: int, notify
+    cache: _LRU,
+    key,
+    fn: Callable[[], Any],
+    size: int,
+    notify,
+    inline: int = INLINE_BYTES,
 ) -> tuple[Any, bool]:
-    """``(value, pending)``: cached, computed inline, or started on a thread."""
+    """``(value, pending)``: cached, computed inline (up to ``inline``
+    bytes, or without ``notify``), or started on a thread.
+    """
     value = cache.get(key)
     if value is not None:
         return value, False
-    if size <= INLINE_BYTES or notify is None:
+    if size <= inline or notify is None:
         value = fn()
         cache.put(key, value)
         return value, False
@@ -981,11 +991,16 @@ def _computed(
 
 
 def structured_for(
-    old: Path, new: Path, notify=None
+    old: Path, new: Path, notify=None, inline: int = INLINE_BYTES
 ) -> tuple[fi.StructuredDiff | None, bool]:
     key = ("diff", str(old), str(new))
     return _computed(
-        _DIFFS, key, lambda: fi.structured_diff(old, new), _size_of(old, new), notify
+        _DIFFS,
+        key,
+        lambda: fi.structured_diff(old, new),
+        _size_of(old, new),
+        notify,
+        inline,
     )
 
 
@@ -1185,19 +1200,31 @@ def stored_structured(version: Version) -> fi.StructuredDiff | None:
 #: Versions up to this size (both sides) get their list summary from a
 #: structured diff of the copies; larger ones from the stored text diff.
 SUMMARY_DIFF_BYTES = 1024 * 1024
+#: A version list line's diff above this size is computed off the UI thread
+#: (with a ``notify``); smaller ones inline.
+SUMMARY_INLINE_BYTES = 64 * 1024
+#: The list line while that diff is computed (never cached).
+SUMMARY_PENDING = "comparing…"
 
 
-def version_summary(version: Version, previous: Version | None = None) -> str:
+def version_summary(
+    version: Version, previous: Version | None = None, notify=None
+) -> str:
     """Short change summary of a version against ``previous``.
 
     The version's ``diff.json`` (and its text ``diff.txt``) are against the
     version kept right before it: they are used only when ``previous`` is
     that one (the live list leaves a recording's copies out, so neighbours
     there need not be). Otherwise a structured diff of the two copies when
-    it is cached or both are small.
+    it is cached or both are small -- with ``notify``, computed on a thread
+    (:data:`SUMMARY_PENDING` until then; ``notify`` runs when it is done).
+    The first live copy after a recording's hidden copies has no summary:
+    its stored diff is against a copy the list does not show.
     """
     if previous is not None and previous.name == version.name:
         return "no change"
+    if previous is None and version.number > 1:
+        return "first live copy"
     key = ("summary", str(version.dir), str(previous.dir) if previous else "")
     cached = _SUMMARIES.get(key)
     if cached is not None:
@@ -1217,7 +1244,11 @@ def version_summary(version: Version, previous: Version | None = None) -> str:
         dkey = ("diff", str(previous.file), str(version.file))
         diff = _DIFFS.get(dkey)
         if diff is None and _size_of(previous.file, version.file) <= SUMMARY_DIFF_BYTES:
-            diff, _pending = structured_for(previous.file, version.file)
+            diff, pending = structured_for(
+                previous.file, version.file, notify, SUMMARY_INLINE_BYTES
+            )
+            if pending:
+                return SUMMARY_PENDING
         if diff is not None and not diff.error:
             summary = diff.summary()
     if summary is None and previous is not None and not adjacent:
@@ -1316,11 +1347,13 @@ class VersionList:
         selected: int,
         base: str | None,
         checks: dict[int, CheckGroup] | None = None,
+        notify: Callable[[], None] | None = None,
     ) -> None:
         self.versions = versions
         self.selected = selected
         self.base = base
         self.checks = checks or {}
+        self.notify = notify
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
@@ -1378,15 +1411,12 @@ class VersionList:
                     f" (recording {when})" if when else " (a recording)"
                 )
             else:
-                text = version_summary(v, self.versions[i - 1] if i else None)
-            summary.append(
-                text,
-                style=_c("text")
-                if sel
-                else (
-                    _c("dim") if text in ("no change", "first pull") else _c("muted")
-                ),
-            )
+                text = version_summary(
+                    v, self.versions[i - 1] if i else None, self.notify
+                )
+            quiet = ("no change", "first pull", "first live copy", SUMMARY_PENDING)
+            tone = _c("dim") if text in quiet else _c("muted")
+            summary.append(text, style=_c("text") if sel else tone)
             cells.append(summary)
             grid.add_row(*cells, style=_sel() if sel else "")
         yield grid
@@ -1581,7 +1611,7 @@ def versions_sections(
     state = state_for(path)
     index = _selected_index(versions, state)
     groups = load_checks(path, versions)
-    sections.append(("", VersionList(versions, index, state.base, groups)))
+    sections.append(("", VersionList(versions, index, state.base, groups, notify)))
     sections.append(("", Text(HINT_VERSIONS, style=_c("dim"))))
     if status is not None:
         sections.append(("", status))
@@ -2084,7 +2114,7 @@ def has_recording_copies(rec: Any, path: str) -> bool:
     return bool(_roles_of(rec, path)[1])
 
 
-def _copy_change(before: RunCopy, copy: RunCopy) -> str:
+def _copy_change(before: RunCopy, copy: RunCopy, notify=None) -> str:
     """What changed from Before to ``copy`` (plain words)."""
     if copy.absent and before.absent:
         return "not on the device"
@@ -2096,13 +2126,13 @@ def _copy_change(before: RunCopy, copy: RunCopy) -> str:
         return "new file"
     if before.version is None:
         return "Before not copied"
-    return version_summary(copy.version, before.version)
+    return version_summary(copy.version, before.version, notify)
 
 
 def _run_selected(copies: list[RunCopy], state: InspectState) -> int:
-    for i, c in enumerate(copies):
-        if c.label == state.selected:
-            return i
+    index = state.copy_index
+    if index is not None and 0 <= index < len(copies):
+        return index
     return 1 if len(copies) > 1 else 0  # After (yours)
 
 
@@ -2111,9 +2141,15 @@ class RunVersionList:
     changed from Before and each replay's verdict.
     """
 
-    def __init__(self, copies: list[RunCopy], selected: int) -> None:
+    def __init__(
+        self,
+        copies: list[RunCopy],
+        selected: int,
+        notify: Callable[[], None] | None = None,
+    ) -> None:
         self.copies = copies
         self.selected = selected
+        self.notify = notify
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
@@ -2148,7 +2184,8 @@ class RunVersionList:
                 what = Text("not on the device" if c.absent else start, style=_c("dim"))
             else:
                 what = Text(
-                    _copy_change(before, c), style=_c("text") if sel else _c("muted")
+                    _copy_change(before, c, self.notify),
+                    style=_c("text") if sel else _c("muted"),
                 )
             if c.verdict:
                 color = {
@@ -2185,7 +2222,7 @@ def _run_diff_body(
             )
         )
         return "Before · the start point", Group(*body)
-    heading = f"{copy.label} ← Before"
+    heading = f"{copy.label} compared with Before"
     if before.version is None or copy.version is None:
         return heading, Text(_copy_change(before, copy), style=_c("dim"))
     versions = [before.version, copy.version]
@@ -2208,7 +2245,7 @@ def run_versions_sections(
     state = state_for(f"{scope}|{path}")
     index = _run_selected(copies, state)
     sections: list[Section] = [
-        ("", RunVersionList(copies, index)),
+        ("", RunVersionList(copies, index, notify)),
         ("", Text(HINT_RUN_VERSIONS, style=_c("dim"))),
     ]
     heading, body = _run_diff_body(copies, index, notify, full=False)
@@ -2226,7 +2263,7 @@ def step_run_version(scope: str | None, path: str, rec: Any, delta: int) -> bool
     new = max(0, min(len(copies) - 1, index + delta))
     if new == index:
         return False
-    state.selected = copies[new].label
+    state.copy_index = new
     return True
 
 
@@ -2235,7 +2272,7 @@ def select_run_version_row(scope: str | None, path: str, rec: Any, row: int) -> 
     copies = recording_copies(rec, path)
     if not 0 <= row < len(copies):
         return False
-    state_for(f"{scope}|{path}").selected = copies[row].label
+    state_for(f"{scope}|{path}").copy_index = row
     return True
 
 

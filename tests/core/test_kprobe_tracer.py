@@ -1731,6 +1731,47 @@ def test_only_files_on_streams_the_plain_reader(monkeypatch):
     assert not any("echo 1 > " in c and "event-fork" in c for c in fake.commands)
 
 
+def test_whole_device_self_exclusion_with_only_files_on(monkeypatch):
+    """No write filter could be resolved: the reader is left out anyway."""
+    fake, captured, _ = _capture_run(monkeypatch)
+    KprobeTracer.configure_session(True)
+    assert KprobeTracer.write_filter_ready(["/data", "/sdcard"]) is False
+    KprobeTracer.exclude_self()
+    KprobeTracer.run_by_path(["/data", "/sdcard"])
+    assert captured["stream_cmd"][-1].startswith(
+        f"echo $$ >> {INST}/set_event_notrace_pid; "
+    )
+    assert f"shell echo 1 > {INST}/options/event-fork" in fake.commands
+    KprobeTracer.teardown()
+    assert KprobeTracer._exclude_self is False
+
+
+def test_write_filter_ready_and_keep_files_only(monkeypatch):
+    KprobeTracer.configure_session(False)
+    KprobeTracer._files_devs = [DATA_DEV]
+    assert KprobeTracer.write_filter_ready(["/data", "/sdcard"]) is True
+    KprobeTracer.keep_files_only()
+    assert KprobeTracer._files_only is True
+    assert KprobeTracer._files_devs == [DATA_DEV]
+    KprobeTracer.configure_session(True)
+    assert KprobeTracer.write_filter_ready(None) is False
+
+
+@pytest.mark.parametrize(("answer", "expected"), [("NOTRACE 1", True), ("", False)])
+def test_notrace_supported_probes_the_kernel(monkeypatch, answer, expected):
+    fake = _install(
+        monkeypatch,
+        _FakeShell(
+            [(lambda c: "set_event_notrace_pid" in c, (answer, ""))], split=True
+        ),
+    )
+    monkeypatch.setattr(KprobeTracer, "_tracefs", "/sys/kernel/tracing")
+    assert KprobeTracer.notrace_supported() is expected
+    assert any(
+        "[ -e /sys/kernel/tracing/set_event_notrace_pid ]" in c for c in fake.rounds
+    )
+
+
 def test_stream_script_command():
     from sandroid.core.kprobe_tracer import stream_script
 

@@ -483,24 +483,43 @@ def update_label(run_id: str, label: str) -> RunRecord:
     ``index.json`` (both outside the bundle), and :func:`load_run` /
     :func:`load_index` return it.
     """
-    record = load_run(run_id)
-    labels = _read_labels()
-    labels[run_id] = label
-    _write_labels(labels)
-    record.label = label
+    # Under the index lock: a save_run of the same row (its new summary)
+    # between this read and write would otherwise be undone.
+    with _index_lock():
+        record = load_run(run_id)
+        labels = _read_labels()
+        labels[run_id] = label
+        _write_labels(labels)
+        record.label = label
 
-    entries = _load_all_index_entries()
-    for entry in entries:
-        if entry.get("run_id") == run_id:
-            entry["label"] = label
-            break
-    else:
-        entries.append(_summary_from_record(record))
-    entries.sort(key=lambda e: e.get("run_id", ""), reverse=True)
-    _atomic_write_json(
-        _index_file(), {"schema_version": SCHEMA_VERSION, "runs": entries}
-    )
+        entries = _load_all_index_entries()
+        for entry in entries:
+            if entry.get("run_id") == run_id:
+                entry["label"] = label
+                break
+        else:
+            entries.append(_summary_from_record(record))
+        entries.sort(key=lambda e: e.get("run_id", ""), reverse=True)
+        _atomic_write_json(
+            _index_file(), {"schema_version": SCHEMA_VERSION, "runs": entries}
+        )
     return record
+
+
+def was_deleted(run_id: str) -> bool:
+    """``run_id`` was saved once and is gone now: no run file and no index
+    entry (the user deleted its Sessions row). A recording must not bring
+    such a row back. No index at all: unknown (a delete always leaves one).
+    """
+    try:
+        if _run_file(run_id).exists() or _legacy_run_file(run_id).exists():
+            return False
+        entries = _read_index_raw()
+    except (OSError, ValueError):
+        return False
+    if entries is None:
+        return False
+    return not any(e.get("run_id") == run_id for e in entries)
 
 
 def _forget_labels(run_ids: list[str]) -> None:

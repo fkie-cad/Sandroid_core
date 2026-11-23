@@ -226,7 +226,13 @@ class NoiseRules:
         try:
             from sandroid.config import get_config
 
-            return cls(merge_files_noise_rules(get_config().tui.files_noise_rules))
+            tui = get_config().tui
+            return cls(
+                merge_files_noise_rules(
+                    tui.files_noise_rules,
+                    getattr(tui, "files_noise_rules_version", None),
+                )
+            )
         except Exception:
             return cls()
 

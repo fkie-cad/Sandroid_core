@@ -820,6 +820,12 @@ _FILES_RETIRED_RULES: dict[tuple, tuple] = {
 }
 
 
+#: Version of the stored ``tui.files_noise_rules`` (saved with them as
+#: ``tui.files_noise_rules_version``). 2: the /data folders are "group"
+#: rules; a list saved in this form is never migrated again.
+FILES_RULES_VERSION = 2
+
+
 def _migrate_files_noise_rules(stored: list[dict]) -> tuple[list[dict], set[tuple]]:
     """Old releases' defaults in a stored list -> ``(the list without
     them, the new defaults to turn off)``.
@@ -841,7 +847,9 @@ def _migrate_files_noise_rules(stored: list[dict]) -> tuple[list[dict], set[tupl
     return kept, off
 
 
-def merge_files_noise_rules(stored: list[dict] | None) -> list[dict]:
+def merge_files_noise_rules(
+    stored: list[dict] | None, version: int | None = None
+) -> list[dict]:
     """The rules in effect: the shipped defaults, then the user's own.
 
     ``tui.files_noise_rules`` keeps only the user's changes (see
@@ -849,10 +857,15 @@ def merge_files_noise_rules(stored: list[dict] | None) -> list[dict]:
     sets that default's on/off state; every other stored rule is added
     after the defaults, in its order. An old config that stored the whole
     list (defaults included) reads the same way. Defaults an older release
-    shipped differently are migrated (see :func:`_migrate_files_noise_rules`).
+    shipped differently are migrated (see :func:`_migrate_files_noise_rules`)
+    -- only in a list saved before :data:`FILES_RULES_VERSION` (``version``
+    None or older): a hide rule the user added later stays theirs.
     """
     defaults = default_files_noise_rules()
-    stored, off = _migrate_files_noise_rules(list(stored or []))
+    stored = list(stored or [])
+    off: set[tuple] = set()
+    if version is None or version < FILES_RULES_VERSION:
+        stored, off = _migrate_files_noise_rules(stored)
     by_ident = {_files_rule_ident(r): r for r in stored}
     out: list[dict] = []
     for rule in defaults:
@@ -1054,6 +1067,11 @@ class TUIConfig(BaseModel):
         "kind: prefix|segment|suffix|glob, pattern, enabled}. 'hide' drops "
         "matching rows (N shows them), 'group' collapses them into one row "
         "per folder. Edited live from the Files lens (R).",
+    )
+    files_noise_rules_version: int | None = Field(
+        default=None,
+        description="Form of the saved files_noise_rules (set when the Files "
+        "lens saves them; none: saved by an older release, migrated on load).",
     )
     files_auto_group_min: int = Field(
         default=20,

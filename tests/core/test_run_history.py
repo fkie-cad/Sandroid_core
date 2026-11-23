@@ -375,6 +375,31 @@ class TestDeleteAndRename:
         assert run_history.load_run(a.run_id).label == "Renamed A"
         assert run_history.load_run(b.run_id).label == "Run B"
 
+    def test_update_label_reads_and_writes_the_index_under_its_lock(self, monkeypatch):
+        """A save_run of the same row can't slip in between the rename's
+        read and write (its new summary would be undone).
+        """
+        record = _make_record(run_id="20260101_000000_aaaaaa", label="Run A")
+        run_history.save_run(record)
+        held: list[bool] = []
+        real = run_history._load_all_index_entries
+
+        def spy():
+            held.append(run_history._INDEX_THREAD_LOCK.locked())
+            return real()
+
+        monkeypatch.setattr(run_history, "_load_all_index_entries", spy)
+        run_history.update_label(record.run_id, "Renamed")
+        assert held == [True]
+
+    def test_was_deleted_tells_a_deleted_row(self):
+        record = _make_record(run_id="20260101_000000_aaaaaa")
+        assert run_history.was_deleted(record.run_id) is False  # no index yet
+        run_history.save_run(record)
+        assert run_history.was_deleted(record.run_id) is False
+        run_history.delete_run(record.run_id)
+        assert run_history.was_deleted(record.run_id) is True
+
 
 class TestRunCountWarning:
     def test_is_run_count_high_crosses_threshold(self, monkeypatch):

@@ -7,6 +7,8 @@ tests drive ``RecordingController`` with fakes for the device side.
 from __future__ import annotations
 
 import json
+import threading
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -213,9 +215,12 @@ class FakeView:
 
 @pytest.fixture
 def controller(tmp_path, monkeypatch):
+    from sandroid.core import run_history
     from sandroid.tui.controllers.recording_controller import RecordingController
 
     monkeypatch.setattr(rewind, "recordings_root", lambda: tmp_path)
+    # Sessions rows of this test only (a delete is told by the index).
+    monkeypatch.setattr(run_history, "_results_path", lambda: tmp_path / "results")
     view = FakeView()
     spawned: list[Any] = []
     ctl = RecordingController(watchlist=lambda: view)
@@ -2090,13 +2095,41 @@ def test_file_list_reads_owners_in_the_same_call_and_warns_when_short(
     facts = controller._file_list(rec, "files_start.tsv")
     assert set(facts) == {"/data/data/org.x/files/a"}
     assert rec.owners == {"10100": ["org.x"]}
-    ((cmd, timeout),) = calls
+    (cmd, timeout), (app_cmd, _timeout) = calls
     assert timeout == 180
     assert cmd.startswith(rewind.file_list_command())
     assert rewind.PACKAGES_LIST_COMMAND in cmd
-    assert any("adb may not run as root" in w for w in warnings)
+    # Short (no root): the app's own folders are listed too, and it says so.
+    assert app_cmd == rewind.app_dirs_list_command("org.x")
+    assert any(
+        "adb may not run as root" in w and "app's own folders" in w for w in warnings
+    )
     kept = rewind.recording_dir(rec.rec_id) / "files_start.tsv"
     assert rewind.list_version(kept) == 2
+
+
+def test_a_short_list_adds_the_apps_own_folders(controller, monkeypatch):
+    """No adb root: /data lists almost nothing, but shared storage is
+    readable -- the app's folders there still reach Review.
+    """
+    media = "/sdcard/Android/media/org.x/photo.jpg"
+    answers = [
+        "--sandroid-owners--\n",
+        f"5|10|t|c|9|10100|660|{media}\n",
+    ]
+    monkeypatch.setattr(
+        type(controller),
+        "_shell",
+        staticmethod(lambda serial, timeout=60: lambda cmd: answers.pop(0)),
+    )
+    rec = _rec()
+    rewind.recording_dir(rec.rec_id).mkdir(parents=True)
+    assert set(controller._file_list(rec, "files_start.tsv")) == {media}
+    # Without an app there is nothing to add.
+    answers[:] = [""]
+    rec.pkg = ""
+    assert controller._file_list(rec, "files_stop.tsv") == {}
+    assert answers == []
 
 
 def test_begin_capture_copies_custom_paths_and_the_monitor_state(
@@ -2271,12 +2304,151 @@ def test_renaming_in_review_renames_the_sessions_row(controller, monkeypatch):
         "update_label",
         lambda run_id, label: labels.append((run_id, label)),
     )
+    saves: list[tuple[str, str]] = []
+    real_save = rewind.save_recording
+    monkeypatch.setattr(
+        rewind,
+        "save_recording",
+        lambda rec: saves.append((threading.current_thread().name, rec.name))
+        or real_save(rec),
+    )
     rec = _rec()
     controller._rec = rec
     controller.rename("Login")  # not saved yet: no row to rename
     rec.run_id = "20261123_100000_aaaaaa"
     controller.rename("Login flow")
     assert labels == [("20261123_100000_aaaaaa", "Login flow")]
+    # recording.json is written by the rename worker, not by rename itself.
+    assert [name for _t, name in saves] == ["Login", "Login flow"]
+    assert controller.spawned == ["rewind_rename", "rewind_rename"]
+    assert rewind.load_recording(rec.rec_id).name == "Login flow"
+
+
+def test_rename_writes_nothing_on_the_ui_thread(controller, monkeypatch):
+    """Each key only queues the newest name; the one worker saves."""
+    pending: list = []
+    controller._spawn = lambda fn, name: pending.append(fn)
+    saves: list[str] = []
+    monkeypatch.setattr(rewind, "save_recording", lambda rec: saves.append(rec.name))
+    rec = _rec()
+    controller._rec = rec
+    for name in ("L", "Lo", "Log"):
+        controller.rename(name)
+    assert saves == []
+    assert len(pending) == 1
+    pending[0]()
+    assert saves == ["Log"]
+
+
+def test_a_recording_saves_while_a_worker_adds_copies():
+    """Saving never fails on "dictionary changed size": set_role waits for
+    the copy, and a copy that still meets a change is taken again.
+    """
+    rec = _rec()
+    stop = threading.Event()
+
+    def grow() -> None:
+        i = 0
+        while not stop.is_set():
+            rec.set_role(f"/data/data/org.x/f{i}", "after_replay", f"v{i}", i)
+            i += 1
+
+    worker = threading.Thread(target=grow, daemon=True)
+    worker.start()
+    try:
+        for _ in range(50):
+            rewind.save_recording(rec)
+    finally:
+        stop.set()
+        worker.join(5)
+    assert rewind.load_recording(rec.rec_id) is not None
+
+
+def test_a_deleted_sessions_row_does_not_come_back(controller, monkeypatch):
+    from sandroid.core import run_history
+
+    monkeypatch.setattr(
+        "sandroid.core.timeline.timeline_folder", lambda: rewind.recordings_root()
+    )
+    rec = _rec()
+    run_id = controller._save_row(rec, notify=False)
+    assert run_history.load_run(run_id)
+    run_history.delete_run(run_id)  # Sessions: deleted by the user
+    assert run_history.was_deleted(run_id)
+    rec.runs = [{"n": 2, "kind": "rewind", "result": "rewound", "loaded": True}]
+    assert controller._save_row(rec, notify=False) is None
+    assert run_history.load_index() == []
+    assert rec.run_id == run_id
+    # recording.json is still saved.
+    assert rewind.load_recording(rec.rec_id).runs[-1]["n"] == 2
+
+
+def test_the_row_carries_the_latest_runs_verdicts(controller, monkeypatch):
+    from sandroid.core import run_history
+
+    saved: list = []
+    monkeypatch.setattr(run_history, "save_run", saved.append)
+    monkeypatch.setattr(
+        "sandroid.core.timeline.timeline_folder", lambda: rewind.recordings_root()
+    )
+    path = "/data/data/org.x/databases/c.sqlite"
+    monkeypatch.setattr(
+        controller,
+        "results",
+        lambda rec, reader="ui": {
+            "files": [SimpleNamespace(path=path, verdict=rewind.SAME, volatile=None)],
+            "flows": [],
+        },
+    )
+    monkeypatch.setattr(rewind, "result_lines", lambda fr: ["same"])
+    rec = _rec()
+    rec.runs = [{"n": 2, "kind": "rewind-replay", "result": "replayed"}]
+    run_id = controller._save_row(rec, notify=False)
+    row = saved[-1]
+    assert row.verdicts == {path: rewind.SAME}
+    assert row.rewind["runs"][-1]["verdicts"] == {path: rewind.SAME}
+    assert rec.runs[-1]["run_id"] == run_id
+
+
+def test_the_ai_review_caps_requests_and_run_verdicts(controller):
+    rec = _rec(requests=False)
+    rec.requests = [
+        {"kind": "flow", "method": "GET", "host": "h", "path": f"/{i}"}
+        for i in range(controller.AI_ROWS + 5)
+    ]
+    verdicts = {f"/data/data/org.x/f{i}": rewind.SAME for i in range(250)}
+    verdicts["/data/data/org.x/odd"] = rewind.DIFFERENT
+    rec.runs = [{"n": 2, "kind": "rewind", "result": "rewound",
+                 "verdicts": verdicts}]  # fmt: skip
+    controller.results = lambda rec, reader="ui": {"files": [], "flows": []}
+    out = controller.review_dict(rec)
+    assert len(out["requests"]) == controller.AI_ROWS
+    assert out["requests_total"] == controller.AI_ROWS + 5
+    (run,) = out["runs"]
+    assert len(run["verdicts"]) == controller.AI_ROWS
+    assert run["verdicts_total"] == 251
+    assert run["verdict_counts"] == {rewind.SAME: 250, rewind.DIFFERENT: 1}
+    assert any("requests are listed" in n for n in out["notes"])
+    assert any("verdicts_total" in n for n in out["notes"])
+
+
+def test_stop_from_the_chat_builds_the_review_once(controller, monkeypatch):
+    calls: list = []
+    real = controller.review_dict
+    monkeypatch.setattr(
+        controller,
+        "review_dict",
+        lambda rec=None, scope=None: calls.append(scope) or real(rec, scope=scope),
+    )
+    monkeypatch.setattr(controller, "_collect_changes", lambda rec, name: None)
+    monkeypatch.setattr(controller, "_save_row", lambda rec, notify=True: None)
+    monkeypatch.setattr(controller, "_late_writes", lambda rec, wait=None: None)
+    controller._rec = _rec()
+    controller._state = "recording"
+    out = controller.stop_recording_chat(scope="device")
+    assert out["success"] is True
+    assert out["scope"] == "device"
+    assert calls == ["device"]
 
 
 # ---------------------------------------------------------------------------
