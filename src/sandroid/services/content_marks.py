@@ -4,6 +4,9 @@ A highlight set (:mod:`sandroid.services.row_highlights`) picks whole rows; a
 *mark* names one place inside a row: a header, a query parameter, a JSON
 field, a form field or a piece of text of a flow. Marks live inside the
 highlight sets (same colour slot, label, persistence, filter and clear).
+The privacy scan places its findings (identity-profile values) with the same
+grammar (:class:`PlacedMark` with ``source="privacy"``, the warn colour);
+those belong to no highlight set.
 
 UI-agnostic (no Textual / Rich import). This module owns:
 

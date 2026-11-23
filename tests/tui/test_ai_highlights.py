@@ -461,6 +461,103 @@ async def test_network_identity_and_highlight_columns_together(
         assert _cell(table, "f2", "hl") == "POST trackers"
 
 
+async def test_network_privacy_marks_in_the_inspector(flow_dir, store, monkeypatch):
+    """Profile values found in a flow are content marks of the privacy
+    source: form field, header and JSON field in the warn colour, a "Profile
+    values" legend, ' steps to them; they are no highlight set (H / X).
+    """
+    import privacy_fakes
+    from privacy_fakes import flow_hit
+
+    from sandroid.services import privacy_scan
+    from sandroid.services.content_marks import make_mark
+    from sandroid.tui.row_annotations import registry
+    from sandroid.tui.widgets.lens_shell import Inspector
+
+    privacy_scan._PLACES.clear()
+    body = "event=MOBILE_APP_INSTALL&advertiser_id=3b9f"
+    hits = [
+        flow_hit(
+            "flow-2",
+            offsets=(body.index("3b9f"),),
+            snippet=("advertiser_id=", "3b9f", ""),
+        ),
+        flow_hit(
+            "flow-2",
+            "Email",
+            "Email",
+            part="req.header:User-Agent",
+            transform="value",
+            snippet=("", "FitTrack", "/4.12"),
+            offsets=(0,),
+        ),
+        flow_hit(
+            "flow-2",
+            "GPS",
+            "GPS",
+            part="resp.body",
+            transform="value",
+            snippet=('{"success": ', "true", "}"),
+            offsets=(12,),
+        ),
+    ]
+    privacy_fakes.install(monkeypatch, hits)
+    registry().register(store)  # install() starts a fresh registry
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms, panel = await _network(app, pilot, flow_dir)
+        # As mitmproxy logs it: the form body names its content type.
+        detail_file = flow_dir / "details" / "flow-2.json"
+        detail = json.loads(detail_file.read_text())
+        detail["request_headers"].append(
+            ["content-type", "application/x-www-form-urlencoded"]
+        )
+        detail_file.write_text(json.dumps(detail))
+        content = panel.flow_content(panel._row_by_key("f2"))
+        assert content.marked_tabs == {"Request": 0, "Response": 0}
+        tabs = dict(content.tabs)
+        heading, legend = tabs["Request"][0]
+        assert heading == "Profile values"
+        assert (
+            "request body field advertiser_id · 3b9f · profile value: Advertising ID"
+            in legend.plain
+        )
+        assert "header user-agent · FitTrack/4.12 · profile value: Email" in (
+            legend.plain
+        )
+        heading, legend = tabs["Response"][0]
+        assert heading == "Profile values"
+        assert "response body $.success · true · profile value: GPS" in legend.plain
+        assert "Identity" in tabs  # the Identity tab is unchanged
+        assert store.mark_total() == 0  # not a highlight set
+        # ' reaches them.
+        panel.set_filter("facebook")
+        await settle(pilot)
+        panel.table.focus()
+        await pilot.press("enter")
+        await settle(pilot)
+        inspector = ms.query_one("#inspector", Inspector)
+        assert ms.check_action("inspector_mark", (1,))
+        await pilot.press("apostrophe")
+        await settle(pilot)
+        assert inspector.tab_name == "Request"
+        assert len(inspector.mark_lines()) == 2
+        # With an AI mark in the same tab the legend names both.
+        hs = store.create("network", "ad id", reasons={"flow-2": "ad id"})
+        store.apply_marks(
+            hs.id,
+            {
+                "flow-2": [
+                    make_mark(
+                        {"part": "header", "side": "request", "name": "host"}, "who"
+                    )
+                ]
+            },
+        )
+        content = panel.flow_content(panel._row_by_key("f2"))
+        assert dict(content.tabs)["Request"][0][0] == "AI marks and profile values"
+
+
 # --------------------------------------------------------------------------
 # Files lens
 # --------------------------------------------------------------------------

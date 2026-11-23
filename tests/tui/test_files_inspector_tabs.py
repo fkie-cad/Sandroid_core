@@ -1844,3 +1844,58 @@ def test_marks_on_the_quick_look_copy(tmp_path):
         sections[0][1].plain
     )
     assert ("user2@example.com", 0) in _ai_marked(sections[-2][1])
+
+
+def test_content_draws_profile_values_as_privacy_marks(tmp_path, monkeypatch):
+    """The privacy provider's marks: the preference key of the hit's byte
+    offset, drawn on the version it was found in, a "Profile values" legend,
+    no warn background for it; a value without a mark keeps the background.
+    """
+    import dataclasses
+
+    from privacy_fakes import file_hit
+
+    from sandroid.services import content_marks as cm
+    from sandroid.services import privacy_scan
+    from sandroid.tui.row_annotations import LENS_FILES, registry
+
+    fake = _prefs_with_ad_id(tmp_path, monkeypatch)
+    (hit,) = fake._hits
+    offset = PREFS_NEW.encode().index(AD_ID.encode())
+    granted = file_hit(
+        PREFS,
+        "Email",
+        "Email",
+        version=hit.source["version"],
+        snippet=('<string name="consent_state">', "granted", "</string>"),
+    )
+    fake._hits = [dataclasses.replace(hit, offsets=(offset,))]
+    fake.revision += 1
+    privacy_scan._PLACES.clear()
+    placed = registry().marks_for(LENS_FILES, PREFS)
+    assert [m.anchor for m in placed] == [{"key": "advertising_id"}]
+    newest = fins.content_version(PREFS)
+    marks = fins.FileMarks(placed, cm.local_copy(PREFS, version=newest.name))
+    assert marks.slot == 0  # the warn colour on the tab strip
+    content = fins.content_sections(PREFS, marks=marks)
+    heading, legend = content[0]
+    assert heading == "Profile values"
+    assert (
+        f"key advertising_id · {AD_ID} · profile value: Advertising ID" in legend.plain
+    )
+    assert not any(isinstance(b, fins.MatchHighlight) for _h, b in content)
+    assert "Highlighted: profile values" not in _sections_text(content, 100)
+    drawn = {t for t, _i in _ai_marked(content[-1][1])}
+    assert {"advertising_id", AD_ID} <= drawn
+    # The Versions tab's diff keeps the background (no marks there).
+    assert isinstance(fins.versions_sections(PREFS)[-2][1], fins.MatchHighlight)
+    # A second value with no mark drawn: its found text keeps the background.
+    fake._hits.append(granted)
+    content = fins.content_sections(PREFS, marks=marks)
+    assert any(isinstance(b, fins.MatchHighlight) for _h, b in content)
+    note = _sections_text(content[-1:], 100)
+    assert "profile values found in this version (Email)" in note
+    # The older version: the newer version's marks are not drawn or listed.
+    assert fins.step_version(PREFS, -1)
+    older = fins.content_version(PREFS)
+    assert not fins.FileMarks(placed, cm.local_copy(PREFS, version=older.name))

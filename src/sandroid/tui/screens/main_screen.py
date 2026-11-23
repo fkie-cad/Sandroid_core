@@ -455,12 +455,12 @@ class MainScreen(Screen):
             key_display="*",
             show=False,
         ),
-        # AI content marks in the open Inspector: the next mark, then the
-        # next marked tab. Bound nowhere else.
+        # Content marks in the open Inspector (AI marks, profile values): the
+        # next mark, then the next marked tab. Bound nowhere else.
         Binding(
             "apostrophe",
             "inspector_mark(1)",
-            "Inspector: next AI mark",
+            "Inspector: next mark (AI or profile value)",
             key_display="'",
             show=False,
         ),

@@ -958,7 +958,7 @@ def body_renderable(
 # AI content marks of a flow (legend, URL spans, query section)
 # --------------------------------------------------------------------------
 
-#: Lines of an "AI marks" legend before "and N more".
+#: Lines of a marks legend before "and N more".
 LEGEND_LINES = 12
 #: Characters of a marked value in the legend.
 LEGEND_VALUE = 300
@@ -967,8 +967,9 @@ LEGEND_VALUE = 300
 class FlowMarks:
     """The content marks of one flow, ready for its Inspector tabs.
 
-    Built from ``registry().marks_for("network", flow_id)`` (AI highlight
-    sets now, other sources later); each mark gets its own id in the
+    Built from ``registry().marks_for("network", flow_id)``: every source's
+    marks (AI highlight sets in their slot colours, the privacy scan's
+    profile values in the warn colour); each mark gets its own id in the
     ``ai_mark_id`` style meta so the Inspector steps mark by mark.
     """
 
@@ -1044,15 +1045,24 @@ class FlowMarks:
         needle = str(anchor.get("text") or "")
         return needle if needle.lower() in content.lower() else None
 
-    def legend(self, tab: str) -> Text | None:
-        """The tab's "AI marks" legend: place · value · reason per mark."""
-        pal = lens_palette()
-        mine = [
+    def _of_tab(self, tab: str) -> list[Any]:
+        return [
             m
             for m, _st in self.items
             if cm.mark_tab(m.anchor) == tab
             or (tab == "Summary" and m.anchor.get("part") == "query")
         ]
+
+    def heading(self, tab: str) -> str:
+        """The legend's heading, by the sources of the tab's marks
+        (``AI marks``, ``Profile values``).
+        """
+        return cm.marks_heading(getattr(m, "source", "ai") for m in self._of_tab(tab))
+
+    def legend(self, tab: str) -> Text | None:
+        """The tab's marks legend: place · value · reason per mark."""
+        pal = lens_palette()
+        mine = self._of_tab(tab)
         if not mine:
             return None
         text = Text()
@@ -3001,7 +3011,7 @@ class NetworkPanel(Widget):
             # display caps (16 kB body, 60 headers) and marks not found.
             tabs = [
                 (
-                    (name, [("AI marks", legend), *sections])
+                    (name, [(marks.heading(name), legend), *sections])
                     if (legend := marks.legend(name)) is not None
                     else (name, sections)
                 )

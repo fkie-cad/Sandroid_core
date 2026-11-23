@@ -41,13 +41,18 @@ each with what changed from Before and, per replay, the verdict.
 
 Identity profile values: when the privacy scan found seeded values in the
 selected version, the Versions tab lists them (where, how encoded, the found
-text) and both tabs draw the found text on a warn-coloured background
+text) and draws the found text on a warn-coloured background
 (:class:`MatchHighlight`, over what is already drawn; no file is read for it).
+The Content tab draws them as content marks of the privacy scan (a JSON
+field, a preference key, the found text; the warn colour, a "Profile values"
+legend, ``'`` steps to them); a found text without a mark keeps the
+background.
 
-AI content marks (:class:`FileMarks`): the places the AI marked inside the
-file, drawn on the copy the Content tab shows. An "AI marks" legend comes
-first (place, value, reason; marks not found in this copy; ``lines`` /
-``text`` marks made on another copy as "marked on v3 10:42"); the table list
+Content marks (:class:`FileMarks`): the places the AI (and the privacy
+scan) marked inside the file, drawn on the copy the Content tab shows. An
+"AI marks" legend comes first (place, value, reason; marks not found in
+this copy; ``lines`` / ``text`` marks made on another copy as "marked on v3
+10:42"; a privacy mark only on the version it was found in); the table list
 says "N marked", the grid colours marked column headers, rows and cells, and
 marked rows past the shown ones are listed above the grid ("Marked rows");
 JSON fields, preference keys, line ranges and text are coloured where they
@@ -1000,7 +1005,7 @@ def render_preview_body(
 # AI content marks
 # ---------------------------------------------------------------------------
 
-#: Lines of the "AI marks" legend before "and N more".
+#: Lines of the marks legend before "and N more".
 LEGEND_LINES = 12
 #: Characters of a marked value in the legend.
 LEGEND_VALUE = 120
@@ -1041,7 +1046,9 @@ class FileMarks:
     shows (``copy``, :class:`~sandroid.services.content_marks.LocalCopy`).
 
     ``lines`` / ``text`` marks made on another copy are not drawn; the
-    legend names the copy they were made on. Every drawn mark gets its own
+    legend names the copy they were made on. A ``copy_only`` mark (a
+    privacy hit, a finding in one kept version) is drawn on its version
+    only and not listed elsewhere. Every drawn mark gets its own
     ``ai_mark_id`` (:func:`~sandroid.tui.widgets.highlight_bar.mark_style`).
     """
 
@@ -1051,7 +1058,12 @@ class FileMarks:
         here: list[Any] = []
         self.elsewhere: list[Any] = []
         for m in placed or ():
-            mark = {"anchor": m.anchor or {}, "copy": getattr(m, "copy", None)}
+            made = getattr(m, "copy", None)
+            if getattr(m, "copy_only", False):
+                if cm.same_copy(made, info):
+                    here.append(m)
+                continue
+            mark = {"anchor": m.anchor or {}, "copy": made}
             (here if cm.on_copy(mark, info) else self.elsewhere).append(m)
         self.items: list[tuple[Any, Style]] = [
             (m, mark_style(m.slot, i)) for i, m in enumerate(here)
@@ -1065,6 +1077,21 @@ class FileMarks:
         """The colour slot of the first mark (the tab strip's colour)."""
         first = self.items[0][0] if self.items else self.elsewhere[0]
         return int(first.slot)
+
+    def heading(self) -> str:
+        """The legend's heading (``AI marks``, ``Profile values``)."""
+        marks = [m for m, _st in self.items] + self.elsewhere
+        return cm.marks_heading(getattr(m, "source", "ai") for m in marks)
+
+    def privacy_groups(self) -> set[str]:
+        """The privacy scan's groups (marker ids) drawn on this copy: their
+        found text needs no background of its own.
+        """
+        return {
+            str(m.group)
+            for m, _st in self.items
+            if getattr(m, "source", "") == "privacy"
+        }
 
     # -- SQLite ------------------------------------------------------------------
 
@@ -1196,9 +1223,20 @@ class FileMarks:
         """Each drawn mark resolved on ``file`` (by anchor id); ``None``
         while a large file is still being read (``notify`` redraws).
         """
-        anchors = {cm.anchor_id(m.anchor): m.anchor for m, _st in self.items}
+        # A copy_only text mark (a privacy hit) was found in this very copy:
+        # no search (a database's pages hold it, not a text).
+        found = {
+            cm.anchor_id(m.anchor): MarkFound(max(1, int(m.found)), m.anchor["text"])
+            for m, _st in self.items
+            if getattr(m, "copy_only", False) and "text" in m.anchor
+        }
+        anchors = {
+            aid: m.anchor
+            for m, _st in self.items
+            if (aid := cm.anchor_id(m.anchor)) not in found
+        }
         if not anchors:
-            return {}
+            return found
         key = ("marks", str(file), _file_stamp(file), tuple(sorted(anchors)))
         value, pending = _computed(
             _MARK_STATUS,
@@ -1207,10 +1245,10 @@ class FileMarks:
             _size_of(file),
             notify,
         )
-        return None if pending else value
+        return None if pending else {**value, **found}
 
     def legend(self, status: dict[str, MarkFound] | None) -> Text | None:
-        """The "AI marks" legend: place · value · reason per mark, one line
+        """The marks legend: place · value · reason per mark, one line
         each (never wrapped: a click below it counts its lines).
         """
         entries = [(m, True) for m, _st in self.items]
@@ -2242,7 +2280,7 @@ def content_sections_for_file(
     """The Content tab of one local copy.
 
     ``marks`` (:class:`FileMarks` of the row, against this copy) adds the
-    "AI marks" legend first and colours the marked places; with no table
+    marks legend first and colours the marked places; with no table
     picked yet, a database opens on its first marked table.
     """
     if file is None or not file.exists():
@@ -2268,7 +2306,7 @@ def content_sections_for_file(
     if marks:
         legend = marks.legend(marks.status(file, notify))
         if legend is not None:
-            sections.append(("AI marks", legend))
+            sections.append((marks.heading(), legend))
     if preview.kind == "sqlite" and preview.tables:
         sections.append(("", table_list(preview, marks=marks)))
         sections.append(("", Text(HINT_TABLES, style=_c("dim"))))
@@ -2324,7 +2362,12 @@ def content_version(path: str) -> Version | None:
 def content_sections(
     path: str, notify=None, marks: FileMarks | None = None
 ) -> list[Section]:
-    """The Content tab of a watched file: the selected version's copy."""
+    """The Content tab of a watched file: the selected version's copy.
+
+    Profile values found in it are drawn by their privacy marks (in
+    ``marks``); a value without one gets the warn background
+    (:class:`MatchHighlight`) and a note naming the values.
+    """
     versions = live_versions(path)
     if not versions:
         msg = Text("Pull the file (", style=_c("dim"))
@@ -2339,7 +2382,8 @@ def content_sections(
     sections = content_sections_for_file(
         v.file, state, content_label(path), notify, marks=marks
     )
-    needles = _privacy_needles(path, v.name)
+    drawn = marks.privacy_groups() if marks else set()
+    needles = _privacy_needles(path, v.name, skip=drawn)
     if not needles:
         return sections
     out: list[Section] = [
@@ -2347,7 +2391,7 @@ def content_sections(
         for h, b in sections
     ]
     note = Text("Highlighted: profile values found in this version (", style=_c("dim"))
-    note.append_text(_privacy_tag_text(path, v.name))
+    note.append_text(_privacy_tag_text(path, v.name, skip=drawn))
     note.append(")", style=_c("dim"))
     out.append(("", note))
     return out
@@ -2474,24 +2518,33 @@ def privacy_tags(path: str) -> list:
     return []
 
 
-def _privacy_needles(path: str, version: str) -> list[str]:
+def _privacy_needles(path: str, version: str, skip: Iterable[str] = ()) -> list[str]:
     """The text found for each hit of the version (3+ printable chars; a
     binary match, holding bytes that are not text, is not searched for).
+    *skip*: marker ids whose hits are drawn as content marks instead.
     """
     from sandroid.core.privacy_markers import NONPRINT
 
+    skip = set(skip)
     out = []
     for hit in privacy_hits(path, version):
+        if skip and getattr(hit, "marker_id", None) in skip:
+            continue
         match = str((hit.snippet or ("", "", ""))[1] or "")
         if len(match) >= 3 and match.isprintable() and NONPRINT not in match:
             out.append(match)
     return list(dict.fromkeys(out))
 
 
-def _privacy_tag_text(path: str, version: str) -> Text:
+def _privacy_tag_text(path: str, version: str, skip: Iterable[str] = ()) -> Text:
     from .network_panel import party_color
 
-    labels = list(dict.fromkeys(h.label for h in privacy_hits(path, version)))
+    skip = set(skip)
+    labels = list(
+        dict.fromkeys(
+            h.label for h in privacy_hits(path, version) if h.marker_id not in skip
+        )
+    )
     text = Text()
     for i, label in enumerate(labels):
         if i:
