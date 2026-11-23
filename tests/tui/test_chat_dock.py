@@ -652,6 +652,35 @@ async def test_max_and_wide_covers_the_lens_and_the_inspector(saved) -> None:
         assert ms.check_action("inspector_tab", (1,)) is True
 
 
+async def test_short_window_max_keeps_a_wide_chat_beside_the_inspector() -> None:
+    """Only a chosen max hides the Inspector; a short window's max does not."""
+    app = _app()
+    async with app.run_test(size=(80, 24)) as pilot:
+        ms = await _open_chat_beside_inspector(app, pilot)
+        ms.set_chat_wide(True)
+        ms.toggle_log_drawer()
+        await settle(pilot)
+        await until(pilot, lambda: ms.chat_is_maximized)
+        assert ms.chat_mode == "split"
+        col, slot = ms.query_one("#left-col"), ms.query_one("#side-slot")
+        assert ms.chat_is_wide
+        assert not col.has_class("-chat-wide-max")
+        assert ms.inspector_is_shown
+        assert is_shown(slot)
+        # An explicit open in the short window is visible.
+        ms.open_inspector(_tabbed())
+        await settle(pilot)
+        assert ms.inspector_is_shown
+        assert is_shown(slot)
+        # A chosen max still covers it.
+        ms.toggle_chat_max()
+        await settle(pilot)
+        assert ms.chat_mode == "max"
+        assert col.has_class("-chat-wide-max")
+        assert not ms.inspector_is_shown
+        assert not is_shown(slot)
+
+
 async def test_esc_skips_a_hidden_inspector() -> None:
     app = _app()
     async with app.run_test(size=SIZE) as pilot:

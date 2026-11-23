@@ -127,11 +127,15 @@ def device_stat(paths: list[str], adb: Any = None) -> dict[str, dict] | None:
     """Size and type of ``paths`` on the device, without reading them (one
     adb call): ``{path: {"size": int, "type": "regular file" | ...}}``; a
     missing path has no entry. ``None`` when the device did not answer.
+
+    Symlinks are followed (``stat -L``, as the pull follows them): a link
+    to a regular file is a regular file, a link to a folder a directory,
+    a dangling link missing.
     """
     from sandroid.core.adb_utils import device_shell_command, quiet_adb_warnings
 
     quoted = " ".join(shlex.quote(p) for p in paths)
-    script = f"stat -c '%s|%F|%n' {quoted} 2>/dev/null; echo SDROID_STAT_DONE"
+    script = f"stat -L -c '%s|%F|%n' {quoted} 2>/dev/null; echo SDROID_STAT_DONE"
     try:
         with quiet_adb_warnings():
             stdout, _stderr = (adb or _adb()).send_adb_command(

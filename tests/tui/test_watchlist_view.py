@@ -1020,3 +1020,30 @@ async def test_a_quick_look_by_someone_else_rereads_the_type(monkeypatch) -> Non
         await until(pilot, lambda: PATH_A not in view._look_types)
         assert view.type_of(PATH_A) is not None
         assert view.rows == {}  # a quick look never watches
+
+
+def test_post_runs_inline_only_on_the_main_thread_or_before_mount() -> None:
+    """A worker's ``_post`` after the UI loop closed (app exiting) is dropped,
+    never run on the worker; before mount it runs inline.
+    """
+    import asyncio
+
+    from sandroid.tui.utils.ui_thread import UiDispatcher
+
+    view = WatchlistView()
+    ran: list[str] = []
+
+    def from_worker(tag: str) -> None:
+        worker = threading.Thread(target=lambda: view._post(ran.append, tag))
+        worker.start()
+        worker.join(5.0)
+
+    from_worker("before mount")
+    assert ran == ["before mount"]
+    loop = asyncio.new_event_loop()
+    loop.close()
+    view._ui = UiDispatcher(loop)
+    from_worker("after close")
+    assert ran == ["before mount"]
+    view._post(ran.append, "main thread")
+    assert ran == ["before mount", "main thread"]

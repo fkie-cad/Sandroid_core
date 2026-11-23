@@ -1177,8 +1177,33 @@ class Inspector(Vertical):
         i = self.tab_index if index is None else index
         return content.tabs[i % len(content.tabs)][0]
 
+    def _on_screen(self, *, laid_out: bool = False) -> bool:
+        """The Inspector can be seen: shown by the screen (open and not
+        under a wide max chat), displayed, and (``laid_out``) wider than 0.
+        """
+        if not self.display:
+            return False
+        try:
+            if not getattr(self.screen, "inspector_is_shown", True):
+                return False
+        except Exception:
+            return False
+        return not laid_out or self.size.width > 0
+
+    def resume_mark_scroll(self) -> None:
+        """The Inspector became visible: do a first-mark scroll it skipped."""
+        self._auto_scroll_to_mark()
+
+    def on_resize(self) -> None:
+        # From zero width (hidden, not laid out yet) to a real one.
+        self._auto_scroll_to_mark()
+
     def _auto_scroll_to_mark(self) -> None:
-        """Scroll to the first mark once per (content key, tab)."""
+        """Scroll to the first mark once per (content key, tab).
+
+        Not while the Inspector cannot be seen: the pair counts as done only
+        after a scroll really happened, so the scroll comes when it shows.
+        """
         content = self.content
         if content is None:
             return
@@ -1190,16 +1215,19 @@ class Inspector(Vertical):
         if tab not in (content.marked_tabs or {}):
             return
         seen = (content.key, tab)
-        if seen in self._mark_seen:
+        if seen in self._mark_seen or not self._on_screen():
             return
-        self._mark_seen.add(seen)
         index = self.tab_index
 
         def scroll() -> None:
-            if self.content is content and self.tab_index == index:
-                lines = self.mark_lines()
-                if lines:
-                    self._goto_mark(lines, 0)
+            if self.content is not content or self.tab_index != index:
+                return
+            if seen in self._mark_seen or not self._on_screen(laid_out=True):
+                return
+            lines = self.mark_lines()
+            if not lines or self._goto_mark(lines, 0):
+                # Done (no line to go to is done as well: nothing to retry).
+                self._mark_seen.add(seen)
 
         self.call_after_refresh(scroll)
 
@@ -1247,14 +1275,16 @@ class Inspector(Vertical):
             prev = here
         return sorted(set(firsts.values()))
 
-    def _goto_mark(self, lines: list[int], pos: int) -> None:
+    def _goto_mark(self, lines: list[int], pos: int) -> bool:
+        """Scroll to mark *pos* of *lines*; False when there is no body."""
         self._mark_pos = pos
         self._mark_tab = self.tab_index
         try:
             scroll = self.query_one("#inspector-scroll", VerticalScroll)
         except Exception:
-            return
+            return False
         scroll.scroll_to(y=max(0, lines[pos] - 3), animate=False)
+        return True
 
     def step_mark(self, delta: int = 1) -> bool:
         """Scroll to the next (``delta`` 1) or previous mark.

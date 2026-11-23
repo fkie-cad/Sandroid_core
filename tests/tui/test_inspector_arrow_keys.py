@@ -237,3 +237,34 @@ async def test_inspector_scrolls_to_the_first_mark_once_and_steps():
         await settle(pilot)
         assert inspector._mark_pos == 0
         assert inspector.tab_name == "B"
+
+
+async def test_first_mark_scroll_waits_while_the_inspector_is_hidden():
+    """Under a wide max chat the Inspector is hidden: the first-mark scroll
+    is not spent there; it happens when the Inspector shows again.
+    """
+    from textual.containers import VerticalScroll
+
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        ms.open_inspector(_marked_content())
+        await settle(pilot)
+        await pilot.press("ctrl+y")
+        await settle(pilot)
+        ms.set_chat_wide(True)
+        ms.toggle_chat_max()
+        await settle(pilot)
+        assert not ms.inspector_is_shown
+        inspector = ms.query_one("#inspector", Inspector)
+        scroll = inspector.query_one("#inspector-scroll", VerticalScroll)
+        inspector.select_tab(1)
+        await settle(pilot)
+        assert inspector.tab_name == "B"
+        assert ("k1", "B") not in inspector._mark_seen
+        assert scroll.scroll_y == 0
+        ms.toggle_chat_max()  # back to the split: the Inspector shows
+        await settle(pilot)
+        assert ms.inspector_is_shown
+        await until(pilot, lambda: scroll.scroll_y > 0)
+        assert ("k1", "B") in inspector._mark_seen

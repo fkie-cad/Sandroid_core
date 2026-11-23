@@ -952,12 +952,15 @@ class WatchlistView(Widget):
         """Run ``fn(*args)`` on the UI thread without blocking the caller
         (:class:`UiDispatcher`; never ``call_from_thread``, which waits for
         the UI and deadlocked before). Inline on the main thread or when
-        not mounted yet. Every hand-off goes through the one dispatcher, so
-        they run in the order they were posted (``pull_role``'s
-        ``_pulling.add`` before its result).
+        not mounted yet (no dispatcher loop). Every hand-off goes through
+        the one dispatcher, so they run in the order they were posted
+        (``pull_role``'s ``_pulling.add`` before its result). A worker's
+        call after the loop closed (the app is exiting) is dropped, never
+        run on the worker.
         """
-        if threading.current_thread() is threading.main_thread() or not (
-            self._ui.bound
+        if (
+            threading.current_thread() is threading.main_thread()
+            or self._ui.loop is None
         ):
             fn(*args)
             return

@@ -1231,10 +1231,14 @@ class MainScreen(Screen):
 
     @property
     def inspector_is_shown(self) -> bool:
-        """The Inspector is open and visible (a max + wide chat hides it)."""
-        return self.inspector_is_open and not (
-            self.chat_is_wide and self.chat_is_maximized
-        )
+        """The Inspector is open and visible (a chosen max + wide chat hides
+        it; the effective max of a short window does not).
+        """
+        return self.inspector_is_open and not self._chat_covers_inspector()
+
+    def _chat_covers_inspector(self) -> bool:
+        """A wide chat in a chosen max covers the lens and the Inspector."""
+        return self.chat_is_wide and self._chat_mode == "max"
 
     @property
     def inspector_content(self) -> InspectorContent | None:
@@ -1516,8 +1520,9 @@ class MainScreen(Screen):
         """Sync the dock's classes, height and subtitle to the chat state.
 
         Wide (``-chat-wide``): the dock spans the Inspector's column too.
-        Max + wide (``-chat-wide-max``): the chat covers the lens and the
-        Inspector; a focus inside the hidden Inspector moves to the chat.
+        Chosen max + wide (``-chat-wide-max``): the chat covers the lens and
+        the Inspector; a focus inside the hidden Inspector moves to the chat.
+        The effective max of a short window keeps the Inspector beside it.
         The device column re-fits when the Inspector shows or hides.
         """
         col, dock = self._left_col(), self._chat_dock()
@@ -1529,7 +1534,7 @@ class MainScreen(Screen):
         col.set_class(is_open, "-chat")
         col.set_class(maxed, "-chat-max")
         col.set_class(wide and not maxed, "-chat-wide")
-        col.set_class(wide and maxed, "-chat-wide-max")
+        col.set_class(self._chat_covers_inspector(), "-chat-wide-max")
         self.set_class(is_open, "-chat-open")
         self._sync_inspector_shown()
         if not is_open:
@@ -1556,6 +1561,12 @@ class MainScreen(Screen):
                 self._focus_chat_input()
         self.refresh_bindings()
         self._fit_device_col()
+        if shown:
+            # A first-mark scroll skipped while it was hidden comes now.
+            try:
+                self.query_one("#inspector", Inspector).resume_mark_scroll()
+            except Exception:
+                pass
 
     def _chat_drag_hint(self) -> str:
         """The dock's bottom line: ``NN% · release to snap`` while dragging."""

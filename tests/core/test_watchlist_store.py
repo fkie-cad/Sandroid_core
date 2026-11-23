@@ -682,3 +682,30 @@ class TestPullSignal:
                 return "", "error: no devices"
 
         assert watch_pull.device_stat(["/data/a"], DeadAdb) is None
+
+    def test_device_stat_follows_symlinks(self):
+        """A link to a regular file passes get_file_diff's type check, a link
+        to a folder does not (the stat follows links, like the pull).
+        """
+        from sandroid.ai.errors import ToolExecutionError
+        from sandroid.ai.tools.monitor_control import _check_pullable
+        from sandroid.core import watch_pull
+
+        seen: list[str] = []
+
+        class LinkAdb:
+            @staticmethod
+            def send_adb_command(cmd):
+                seen.append(cmd)
+                if "stat -L " in cmd:
+                    lines = "12|regular file|/data/f\n4096|directory|/data/d\n"
+                else:
+                    lines = "7|symbolic link|/data/f\n7|symbolic link|/data/d\n"
+                return lines + "SDROID_STAT_DONE\n", ""
+
+        got = watch_pull.device_stat(["/data/f", "/data/d"], LinkAdb)
+        assert "stat -L -c" in seen[0]
+        assert got["/data/f"] == {"size": 12, "type": "regular file"}
+        _check_pullable("/data/f", ["/data/f"], got)
+        with pytest.raises(ToolExecutionError, match="not a regular file"):
+            _check_pullable("/data/d", ["/data/d"], got)
