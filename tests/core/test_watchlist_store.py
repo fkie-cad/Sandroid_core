@@ -586,6 +586,37 @@ class TestPullCore:
         assert (check["trigger"], check["same_as"]) == ("auto", "v001")
         assert again.check == check
 
+    def test_pulls_checks_and_quick_looks_are_own_reads(self):
+        """Every pull, check and quick look notes a read window on the file
+        and its SQLite companions, so the monitor leaves Sandroid's own
+        stat / sha256sum / sh / adbd reads out of the app's activity.
+        """
+        import time
+
+        from sandroid.ai import device_files as df
+        from sandroid.core import watch_pull
+
+        device = _Device({CORE_PATH: "<map />\n"})
+        before = time.time()
+        watch_pull.pull_version(CORE_PATH, access=device.access(), trigger="auto")
+        watch_pull.pull_version(CORE_PATH, access=device.access(), trigger="auto")
+        watch_pull.pull_quicklook(CORE_PATH, access=device.access())
+        windows = df.tool_read_windows(CORE_PATH, serial="emu-7")
+        assert len(windows) >= 3  # the pull, the check, the quick look
+        assert df.tool_read_at(CORE_PATH, before + 0.01, serial="emu-7")
+        assert df.tool_read_windows(CORE_PATH + "-wal", serial="emu-7")
+        assert not df.tool_read_windows(CORE_PATH, serial="other-device")
+        for name in ("sha256sum", "sh", "adbd", "stat"):
+            assert df.is_own_read_process(name)
+
+    def test_a_failed_pull_still_notes_its_reads(self):
+        from sandroid.ai import device_files as df
+        from sandroid.core import watch_pull
+
+        path = CORE_PATH + ".gone"
+        watch_pull.pull_version(path, access=_Device({}).access())
+        assert df.tool_read_windows(path, serial="emu-7")
+
     def test_missing_for_a_rewind_is_absent_else_an_error(self):
         from sandroid.core import watch_pull
 

@@ -112,8 +112,9 @@ NEGATIVE_STATUSES = (
     "sqlite_skipped",
 )
 #: Process names of this module's own device reads (exec-out head / cat /
-#: stat / su / id) and of the AI tools' watch pulls (``get_file_diff``:
-#: stat + sha256sum, then ``adb pull`` served by adbd): the monitor sees them
+#: stat / su / id) and of every watch pull, check and quick look
+#: (``core.watch_pull``: stat + sha256sum in a shell, then ``adb pull``
+#: served by adbd): the monitor sees them
 #: on the app's files; the AI tool rows leave them out of "by" and the
 #: event count.
 OWN_READ_PROCESSES = frozenset(
@@ -124,6 +125,7 @@ OWN_READ_PROCESSES = frozenset(
         "su",
         "id",
         "sha256sum",
+        "sh",  # the shell around the stat / sha256sum of a pull or check
         # On purpose: adb pull is served by adbd; it is filtered only inside
         # noted tool-read windows (tool_read_at), never as a blanket rule.
         "adbd",

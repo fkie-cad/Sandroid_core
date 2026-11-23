@@ -588,6 +588,12 @@ def _isolated_watchlist_dir(tmp_path, monkeypatch):
     from sandroid.core import watchlist_store
 
     watchlist_store.reset_pull_listeners()
+    # Every pull notes read windows (core.watch_pull -> note_tool_read): a
+    # window left by one test must not hide another test's monitor events.
+    from sandroid.ai import device_files
+
+    with device_files._TOOL_READS_LOCK:
+        device_files._TOOL_READS.clear()
 
 
 #: The real session-timeline module, captured once in ``pytest_configure``

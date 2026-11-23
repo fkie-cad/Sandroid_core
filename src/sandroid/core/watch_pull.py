@@ -29,6 +29,7 @@ import hashlib
 import logging
 import os
 import shlex
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -745,6 +746,7 @@ def pull_version(
         The :class:`PullOutcome`.
     """
     access = access or default_access()
+    t0 = time.time()
     try:
         with watchlist_store.pull_lock(path):
             outcome = _pull_version_locked(
@@ -758,7 +760,28 @@ def pull_version(
             path, trigger, ok=False, error=str(exc), actor=actor, dev=_serial(access)
         )
         outcome = PullOutcome(path, KIND_ERROR, trigger, actor, detail=str(exc))
+    finally:
+        _note_own_reads(path, _serial(access), t0)
     return _emit(outcome)
+
+
+def _note_own_reads(path: str, serial: str | None, t0: float) -> None:
+    """Mark *path* and its SQLite companions as read by Sandroid itself
+    between *t0* and now (the stat / sha256sum / pull of a pull or check),
+    so the Files monitor does not count those reads as app activity.
+
+    The read-window registry lives in :mod:`sandroid.ai.device_files`
+    (shared with the AI tools' reads); imported lazily so the core never
+    imports the AI layer at load time.
+    """
+    try:
+        from sandroid.ai.device_files import note_tool_read
+    except Exception:  # pragma: no cover - the AI layer is optional here
+        return
+    t1 = time.time()
+    for member in (path, *(f"{path}{s}" for s in SQLITE_COMPANIONS)):
+        with contextlib.suppress(Exception):
+            note_tool_read(member, serial, t0, t1)
 
 
 def _serial(access: PullAccess) -> str | None:
@@ -1003,6 +1026,7 @@ def pull_quicklook(
     """
     access = access or default_access()
     trigger = "quicklook"
+    t0 = time.time()
     try:
         with watchlist_store.pull_lock(f"quicklook:{path}"):
             outcome = _pull_quicklook_locked(path, access, active_mark, actor)
@@ -1014,6 +1038,8 @@ def pull_quicklook(
             path, trigger, ok=False, error=str(exc), actor=actor, dev=_serial(access)
         )
         outcome = PullOutcome(path, KIND_ERROR, trigger, actor, detail=str(exc))
+    finally:
+        _note_own_reads(path, _serial(access), t0)
     return _emit(outcome)
 
 
