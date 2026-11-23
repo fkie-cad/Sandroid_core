@@ -47,6 +47,7 @@ A 1 s tick only repaints the elapsed boot time.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -560,6 +561,36 @@ def _persona_of(launch: Any) -> str:
     meta = getattr(launch, "meta", None) if launch is not None else None
     value = meta.get("persona_id") if isinstance(meta, dict) else None
     return value if isinstance(value, str) else ""
+
+
+#: Words of an opening reason about a missing device (startup errors such
+#: as "Device 'emulator-5572' not found", "No device connected"); a reason
+#: without them stays: "Several devices are connected -- choose one.", and
+#: "The device was disconnected" (another device being ready does not bring
+#: the session's back; the screen closes by itself when it returns).
+_MISSING_DEVICE_WORDS = ("not found", "not available", "no device", "not ready")
+
+
+_REASON_SERIAL_RE = re.compile(r"'([^']+)'|\bdevice (\S+) is not\b|\b(emulator-\d+)\b")
+
+
+def reason_resolved(reason: str, snap: HubSnapshot) -> bool:
+    """The opening *reason* (a missing device) no longer holds in *snap*.
+
+    A reason naming a device (``'emulator-5572'``, ``device R58M is``)
+    holds until that device is listed and ready; one naming none until any
+    device is ready.
+    """
+    low = reason.lower()
+    if not any(word in low for word in _MISSING_DEVICE_WORDS):
+        return False
+    match = _REASON_SERIAL_RE.search(reason)
+    if match is not None:
+        serial = next(g for g in match.groups() if g)
+        return any(
+            row.serial == serial and row.state is RowState.READY for row in snap.devices
+        )
+    return any(row.state is RowState.READY for row in snap.devices)
 
 
 def _record_persona(record: dict[str, Any] | None) -> str:
@@ -1954,6 +1985,14 @@ class DevicesScreen(ModalScreen[str | None]):
         notes = self.query_one("#hub-notes", Static)
         notes.update(Text("\n".join(f"⚠ {n}" for n in snap.notes)))
         notes.display = bool(snap.notes)
+        if self.reason and reason_resolved(self.reason, snap):
+            # "Device 'emulator-5572' not found" stayed on top after the
+            # device came up.
+            self.reason = ""
+            try:
+                self.query_one("#hub-reason", Static).display = False
+            except NoMatches:
+                pass
         if self._first_apply:
             self._first_apply = False
             self._initial_cursor(snap)

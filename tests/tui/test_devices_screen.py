@@ -2809,3 +2809,45 @@ async def test_option_columns_fit_wide_and_narrow(width, phone) -> None:
         status = screen.query_one("#opt-screen")
         assert status.region.height <= 2
         assert _box(screen)["port"] == "Port: 5554 (pinned)"
+
+
+async def test_a_not_found_reason_clears_once_its_device_is_ready() -> None:
+    """A startup error naming a device ("Device 'emulator-5572' not found")
+    stayed on top of the Devices screen after that device had come up.
+    """
+    booting = dataclasses.replace(
+        BOOTING, serial="emulator-5572", ours=False, launch_options=None
+    )
+    app, screen = _hub(
+        devices=[booting, READY], reason="Device 'emulator-5572' not found"
+    )
+    async with app.run_test(size=SIZE) as pilot:
+        await _shown(pilot, screen)
+        reason = screen.query_one("#hub-reason")
+        # Another device being ready does not answer it.
+        assert reason.display
+        ready = dataclasses.replace(booting, state=RowState.READY, raw_state="device")
+        screen._apply(HubSnapshot(devices=(ready, READY), taken_at=1.0))
+        await settle(pilot)
+        assert not reason.display
+        assert screen.reason == ""
+
+
+@pytest.mark.parametrize(
+    ("reason", "devices", "resolved"),
+    [
+        ("Device 'emulator-5572' not found", [READY], False),
+        ("Requested device emulator-5554 is not available.", [READY], True),
+        ("No device connected -- start an AVD or connect one.", [], False),
+        ("No device connected -- start an AVD or connect one.", [READY], True),
+        (
+            "The device was disconnected -- attach, start or reconnect one.",
+            [READY],
+            False,
+        ),
+        ("Several devices are connected -- choose one.", [READY, ACTIVE], False),
+    ],
+)
+def test_reason_resolved(reason, devices, resolved) -> None:
+    snap = HubSnapshot(devices=tuple(devices))
+    assert hub.reason_resolved(reason, snap) is resolved
