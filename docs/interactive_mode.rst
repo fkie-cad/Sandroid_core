@@ -212,11 +212,12 @@ privacy scan in this session: ``sent to <recipient>``, ``sent, first party``,
 seeds nothing of that type) or ``profile off``. A type seen at runtime that
 static analysis did not find is listed as ``not found``. Consent (TCF/GPP
 keys, consent SDKs, consent calls) and the findings come last; permission-only
-types are folded into ``+N``. ``Enter`` shows the call sites, permissions,
+types are folded into ``+N`` unless the privacy scan saw them. ``Enter`` shows the call sites, permissions,
 SDK documentation, runtime hits, possible sharing and references. Static
 results never say that data leaves the device. A Dexray Insight without the
 privacy layer, or a run with it switched off, says ``privacy not analysed``
-(never ``0``). The report has a matching section, "What the app may collect
+(never ``0``); a section Sandroid cannot read says so. The *seen* column
+follows new privacy hits, identity applies and profile or mode switches. The report has a matching section, "What the app may collect
 (static)", and the AI tool ``get_static_privacy`` reads the same summary.
 
 .. warning::
@@ -1009,9 +1010,10 @@ Key                 Action
                     dialog picks the profile (``p``: privacy or generic) and
                     switches trackers (``t``), security analysis (``s``) and
                     verbose output (``v``); the last choice is remembered.
-                    With a Dexray Insight that has the privacy layer, both
+                    Every run writes a ``static/insight`` timeline line; with
+                    a Dexray Insight that has the privacy layer, both
                     profiles also fill the App lens's PRIVACY (static)
-                    section and write a ``static/insight`` timeline line
+                    section
 ``m``               Dexray-Intercept malware monitor
 ``d``               Dump memory (Fridump)
 ``b`` / ``O``       Objection shell / resume objection session

@@ -598,3 +598,13 @@ def test_static_privacy_without_any_insight_result(static_cache):
     assert out["analysed"] is False
     assert out["state"] == "no_insight"
     assert "static analysis" in out["reason"]
+
+
+def test_static_privacy_reason_has_no_tui_key_hint(static_cache):
+    _record({"schema_version": 1, "status": "failure", "errors": ["oom"]})
+    out = app_query.get_static_privacy(_PKG)
+    assert out == {
+        "analysed": False,
+        "state": "failed",
+        "reason": "privacy analysis failed: oom",
+    }

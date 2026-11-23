@@ -332,15 +332,15 @@ def get_static_privacy(package_name: str | None = None) -> dict[str, Any]:
     state, words = sp.privacy_state(static)
     if state == "no_insight":
         reason = (
-            "no Dexray Insight result is cached for this app; static analysis "
-            "(a in the App lens) creates one"
+            "no Dexray Insight result is cached for this app; a static "
+            "analysis of the app creates one"
         )
         why = getattr(static, "reason", None)
         if why and not getattr(static, "key", None):
             reason += f" (cache lookup: {why})"
         return {"analysed": False, "state": state, "reason": reason}
     if state != "analysed":
-        return {"analysed": False, "state": state, "reason": words}
+        return {"analysed": False, "state": state, "reason": sp.report_words(words)}
     summary = sp.summary_of(static) or {}
     snap = sp.runtime_snapshot(pkg)
     seen = sp.join(
@@ -354,7 +354,7 @@ def get_static_privacy(package_name: str | None = None) -> dict[str, Any]:
         "insight_version": summary.get("insight_version"),
         "catalogue_version": summary.get("catalogue_version"),
         "status": summary.get("status"),
-        "partial": words or None,
+        "partial": sp.report_words(words) or None,
         "rows": sp.report_rows(summary, seen, max_sites=5),
         "sdks": list(summary.get("sdks") or []),
         "consent": consent,
