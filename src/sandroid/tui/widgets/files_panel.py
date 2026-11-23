@@ -2634,10 +2634,12 @@ class FilesPanel(Widget):
         """Show ``path`` (a device path): cursor on its row, its Inspector on
         the Versions tab, ``version`` (a version folder name) selected.
 
-        Used by the Timeline lens's ``J``. Leaves a mark segment or a filter
-        that hides the row. False when the lens does not know the file.
-        A recording's copy (a Rewind pull) is not in the LIVE list: its
-        recording's run opens with that copy selected.
+        Used by the Timeline and Identity lenses' ``J``. Lands on the file's
+        own row: a group folding it (``shared_prefs/``) opens, and a mark
+        segment or filter that hides it gives way, with a notice saying
+        what changed (like the Network lens). False when the lens does not
+        know the file. A recording's copy (a Rewind pull) is not in the LIVE
+        list: its recording's run opens with that copy selected.
         """
         rec_id = self._recording_copy_of(path, version)
         if rec_id is not None:
@@ -2646,12 +2648,27 @@ class FilesPanel(Widget):
             self.app.notify("Files lens is in REVIEW (L goes back to live).")
             return False
         path = self._known_alias(path)
-        if path not in {r.key for r in self._rows}:
-            self._segment = None
-            self._filter = ""
-            self._dirty = True
-            self.refresh_rows()
-        row = next((r for r in self._rows if r.key == path and r.group is None), None)
+        lifted = self._lift_filters_for(path)
+        row = self._file_row(path)
+        if row is None:
+            folder = next(
+                (
+                    r.group
+                    for r in self._rows
+                    if r.group is not None and any(m.key == path for m in r.members)
+                ),
+                None,
+            )
+            if folder is not None and folder not in self._expanded:
+                self._expanded.add(folder)
+                self.refresh_rows()
+                row = self._file_row(path)
+        if lifted:
+            self.app.notify(
+                "To show this file: " + "; ".join(lifted) + ".",
+                timeout=6,
+                markup=False,
+            )
         if row is None:
             row = self._row_for(path)
         if row is None:
@@ -2677,6 +2694,54 @@ class FilesPanel(Widget):
         except Exception:
             pass
         return True
+
+    def _file_row(self, path: str) -> _Row | None:
+        """The shown row of file ``path`` (not a group row), or None."""
+        return next((r for r in self._rows if r.key == path and r.group is None), None)
+
+    def _lift_filters_for(self, path: str) -> list[str]:
+        """Turn off what hides file ``path``'s row; what changed, in words.
+
+        A group folding the file is not a filter (``reveal`` opens it). The
+        mark segment (``A``), ``W``, the AI filter (``H``), the hide rules
+        (``N``) and the ``/`` text filter each give way when they hide it.
+        """
+        if self._file_row(path) is not None or any(
+            r.group is not None and any(m.key == path for m in r.members)
+            for r in self._rows
+        ):
+            return []
+        lifted: list[str] = []
+        wl = self._watchlist_or_none()
+        watched = wl.watched_by(path) if wl is not None else None
+        act = self.activity.paths.get(path)
+        probe = _Row(key=path, watched=watched, activity=act)
+        if (
+            self._segment is not None
+            and watched is None
+            and (act is None or act.stats(self._segment) is None)
+        ):
+            self._segment = None
+            lifted.append("the whole session shown (A goes back to the segment)")
+        if self._watched_only and watched is None:
+            self._watched_only = False
+            lifted.append("watched-only view off (W)")
+        if not self._hl.passes(_hl_key(probe)) and self._hl.leave_filter():
+            lifted.append("AI filter off (H)")
+        if (
+            watched is None
+            and act is not None
+            and not self.activity.show_all
+            and self.activity.hide_reason(act, self._segment) is not None
+        ):
+            self.activity.show_all = True
+            lifted.append("every path shown, raw (N hides the rest again)")
+        if self._filter and self._filter.lower() not in path.lower():
+            self._filter = ""
+            lifted.append("text filter cleared (/)")
+        self._dirty = True
+        self.refresh_rows()
+        return lifted
 
     # -- groups ----------------------------------------------------------------------
 

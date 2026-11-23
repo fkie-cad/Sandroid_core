@@ -4223,3 +4223,36 @@ def test_android_data_folders_are_grouped_not_hidden() -> None:
     assert rules.hidden_by("/data/misc/wifi/a.conf") is None
     assert rules.hidden_by("/proc/1/stat") is not None
     assert not is_noise_path("/data/misc/wifi/a.conf")
+
+
+async def test_reveal_opens_the_group_and_lifts_filters_to_land_on_the_file(
+    monkeypatch,
+) -> None:
+    # J on a stored-file hit (Identity lens) lands on the file's row, not on
+    # the shared_prefs/ group row folding it.
+    folder = f"{ROOT}/shared_prefs"
+    files = [f"{folder}/TWC_PREFS_V{i:02d}.xml" for i in range(25)]
+    target = files[5]
+    app = _Harness()
+    notes: list[str] = []
+    async with app.run_test(size=(160, 40)) as pilot:
+        monkeypatch.setattr(app, "notify", lambda msg, **kw: notes.append(str(msg)))
+        panel = app.query_one(FilesPanel)
+        panel.ingest(_items(*[_fse("FSE_CONTENT_MODIFIED", f) for f in files]), now=T0)
+        keys = _keys(panel)
+        assert folder + "/" in keys
+        assert target not in keys  # folded
+        assert panel.reveal(target)
+        await pilot.pause()
+        assert folder in panel._expanded
+        assert panel.current_row().key == target
+        assert notes == []  # opening a group is no filter change
+        # A text filter hiding the file gives way, and says so.
+        panel._expanded.clear()
+        panel._filter = "nothing-matches"
+        _keys(panel)
+        assert panel.reveal(target)
+        await pilot.pause()
+        assert panel.current_row().key == target
+        assert panel._filter == ""
+        assert notes == ["To show this file: text filter cleared (/)."]
