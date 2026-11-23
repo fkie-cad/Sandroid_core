@@ -664,7 +664,8 @@ function elfImage(o) {
     r.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]);
     if (o.magic) r.set([...o.magic].map(c => c.charCodeAt(0)));
     dv.setUint16(16, 3, true); dv.setUint16(18, 0xb7, true); dv.setUint32(20, 1, true);
-    u64(dv, 32, 0x40); dv.setUint16(52, 64, true); dv.setUint16(54, 56, true); dv.setUint16(56, 3, true);
+    u64(dv, 32, 0x40); dv.setUint16(52, 64, true); dv.setUint16(54, 56, true);
+    dv.setUint16(56, o.xom ? 4 : 3, true);
     const ph = (i, type, flags, off, vaddr, size) => {
         const b = 0x40 + i * 56;
         dv.setUint32(b, type, true); dv.setUint32(b + 4, flags, true); u64(dv, b + 8, off);
@@ -674,6 +675,7 @@ function elfImage(o) {
     ph(0, 1, 5, 0, 0, 0x1000);              // PT_LOAD r-x
     ph(1, 1, 6, 0x1000, 0x3000, 0x1000);    // PT_LOAD rw-
     ph(2, 2, 6, 0x1000, 0x3000, 6 * 16);    // PT_DYNAMIC
+    if (o.xom) ph(3, 1, 5, 0x2000, 0x1000, 0x2000);  // PT_LOAD r-x in the hole, mapped --x
     const names = (o.exports || []).concat(o.symbols || []);
     let str = 1;
     names.forEach((n, i) => {
@@ -706,7 +708,8 @@ function fakeModule(name, path, o) {
         if (s !== 'headerless') memSet(b, 0x1000, 'r-x', img.r);
         if (s === 'loading') memSet(b + 0x1000, 0x3000, '---');
         if (s === 'healthy' || s === 'headerless') {
-            if ((o.hole || '---') === '---') memSet(b + 0x1000, 0x2000, '---');
+            if (o.xom) memSet(b + 0x1000, 0x2000, '--x');
+            else if ((o.hole || '---') === '---') memSet(b + 0x1000, 0x2000, '---');
             memSet(b + 0x3000, 0x1000, 'rw-', img.rw);
         }
     };
@@ -1797,6 +1800,8 @@ function settled(m) { return Object.keys(_modSafeCache).some(k => k.indexOf(m.pa
 const R = {};
 const good = fakeModule('libgood.so', app + 'libgood.so', { exports: ['f'] });
 const noHole = fakeModule('libnohole.so', app + 'libnohole.so', { exports: ['f'], hole: 'none' });
+// System libcrypto.so: execute-only pages inside its r-x segment (seen on API 35).
+const xom = fakeModule('libxom.so', app + 'libxom.so', { exports: ['f'], xom: true });
 const partial = fakeModule('libpartial.so', app + 'libpartial.so', { state: 'partial', exports: ['f'] });
 const loading = fakeModule('libloading.so', app + 'libloading.so', { state: 'loading' });
 const dex = fakeModule('libpacked.so', app + 'libpacked.so', { magic: 'dex\n' });
@@ -1808,6 +1813,7 @@ const strHole = fakeModule('libstrhole.so', app + 'libstrhole.so', { strtab: 0x1
 const strOut = fakeModule('libstrout.so', app + 'libstrout.so', { strtab: 0x100000 });
 R.good = [check(good), check(good)];
 R.noHole = check(noHole).ok;
+R.xom = check(xom).ok;
 R.partial = [];
 for (let i = 0; i < 35; i++) R.partial.push(check(partial));
 const late = fakeModule('liblate.so', app + 'liblate.so', { state: 'loading' });
@@ -1870,6 +1876,8 @@ def test_module_guard_refuses_partly_mapped_loading_and_non_elf_modules(
     # the verdict is cached (the second call reads no memory).
     assert r["good"] == [{"ok": True, "read": True}, {"ok": True, "read": False}]
     assert r["noHole"] is True
+    # Execute-only pages in a segment are mapped: allowed (Frida reads no code).
+    assert r["xom"] is True
     # Partly mapped (a segment missing): refused, re-checked on later calls,
     # settled after _MODSAFE_MAX_TRIES (30) re-checks.
     assert [c["ok"] for c in r["partial"]] == [False] * 35

@@ -187,9 +187,11 @@ function _installEnabledCategories() {
 //   * name: never .odex/.oat/.vdex/.art/.dex/.jar/.apk/.zip (ART files and
 //     archives mapped like modules);
 //   * ELF header readable, magic \x7fELF, this process's class, little endian;
-//   * program headers readable; every PT_LOAD [vaddr, vaddr + memsz) mapped,
-//     and readable when PF_R. Holes BETWEEN segments are fine: 16 KB-aligned
-//     libraries keep PROT_NONE padding there on 4 KB pages;
+//   * program headers readable; every PT_LOAD [vaddr, vaddr + memsz) mapped
+//     (any protection but none: system libcrypto.so keeps execute-only pages
+//     inside its r-x segment, and Frida never reads code). Holes BETWEEN
+//     segments are fine: 16 KB-aligned libraries keep PROT_NONE padding
+//     there on 4 KB pages;
 //   * PT_DYNAMIC readable, and every table Frida reads through it (strtab,
 //     symtab, versym, SysV/GNU hash with its chains) inside the module and
 //     readable.
@@ -286,9 +288,8 @@ function _modSafeVerdict(m, ctx) {
             var ph = base.add(phoff + i * phentsize);
             var type = ph.readU32();
             if (type !== 1 && type !== 2) continue;  // PT_LOAD, PT_DYNAMIC
-            var off, vaddr, filesz, memsz, flags;
+            var off, vaddr, filesz, memsz;
             if (wide) {
-                flags = ph.add(4).readU32();
                 off = word(ph.add(8));
                 vaddr = word(ph.add(16));
                 filesz = word(ph.add(32));
@@ -298,10 +299,9 @@ function _modSafeVerdict(m, ctx) {
                 vaddr = ph.add(8).readU32();
                 filesz = ph.add(16).readU32();
                 memsz = ph.add(20).readU32();
-                flags = ph.add(24).readU32();
             }
             if (type === 1) {
-                loads.push({vaddr: vaddr, memsz: memsz, flags: flags});
+                loads.push({vaddr: vaddr, memsz: memsz});
                 if (off === 0 && pref === null) pref = vaddr;
             } else if (dyn === null) {
                 dyn = {vaddr: vaddr, filesz: filesz};
@@ -323,8 +323,7 @@ function _modSafeVerdict(m, ctx) {
         var l = loads[j];
         if (!l.memsz) continue;
         if (l.vaddr < pref) return [false, true, 'segment below the load base'];
-        if (!_modSafeCovered(ctx, online(l.vaddr), online(l.vaddr) + l.memsz,
-                             (l.flags & 4) !== 0)) {
+        if (!_modSafeCovered(ctx, online(l.vaddr), online(l.vaddr) + l.memsz, false)) {
             return [false, false, 'segment not (yet) mapped'];
         }
     }
