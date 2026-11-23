@@ -46,6 +46,7 @@ NEW_RESERVED = {
     "left_curly_bracket",
     "right_curly_bracket",
     "asterisk",
+    "apostrophe",
     "left",
     "right",
     "shift+left",
@@ -136,6 +137,8 @@ EXPECTED: dict[str, tuple[str, ...]] = {
     # N1-V12: group open / fold and End = live were missing.
     "Files lens": ("[Shift+H]", "[Shift+X]", "[Enter / Right]", "[Left]", "[End]"),
     "Network lens": ("[Shift+H]", "[Shift+X]", "[!]"),
+    # AI content marks: ' steps to the next mark in the open Inspector.
+    "Inspector (while open)": ("[']",),
     "AI chat": (
         "[Ctrl+X]",
         "[Ctrl+L]",

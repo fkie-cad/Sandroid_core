@@ -80,6 +80,7 @@ RESERVED: set[str] = {
     "left_curly_bracket",  # { } * Inspector content (versions, tables, base)
     "right_curly_bracket",
     "asterisk",
+    "apostrophe",  # ' Inspector: next AI content mark
     "left",  # Inspector tabs (priority while it is open), type / agents bars
     "right",
     # Previous / next lens (lens host, main screen, Files); in the AI chat

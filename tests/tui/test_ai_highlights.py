@@ -1419,3 +1419,85 @@ async def test_files_highlighted_member_stays_out_of_a_group_and_the_cap(store):
             )
         assert f"{idb}/3" in panel.activity.paths
         assert f"{idb}/4" not in panel.activity.paths
+
+
+# --------------------------------------------------------------------------
+# content marks: Inspector legend, tabs, Summary words, the ' key
+# --------------------------------------------------------------------------
+
+
+async def test_network_content_marks_in_the_inspector_and_apostrophe(flow_dir, store):
+    from sandroid.services.content_marks import make_mark
+    from sandroid.tui.widgets.lens_shell import Inspector
+
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms, panel = await _network(app, pilot, flow_dir)
+        hs = store.create("network", "ad id", reasons={"flow-2": "ad id"})
+        store.apply_marks(
+            hs.id,
+            {
+                "flow-2": [
+                    make_mark(
+                        {"part": "header", "side": "request", "name": "user-agent"},
+                        "client",
+                    ),
+                    make_mark(
+                        {"part": "body", "side": "request", "form": "advertiser_id"},
+                        "ad id",
+                    ),
+                    make_mark(
+                        {"part": "body", "side": "response", "json": "$.success"},
+                        "flag",
+                    ),
+                    make_mark(
+                        {"part": "header", "side": "response", "name": "x-gone"},
+                        "gone",
+                    ),
+                ]
+            },
+        )
+        content = panel.flow_content(panel._row_by_key("f2"))
+        assert content.marked_tabs == {"Request": 1, "Response": 1}
+        tabs = dict(content.tabs)
+        request = tabs["Request"]
+        assert [h for h, _b in request] == ["AI marks", "Query", "Headers", "Body"]
+        legend = request[0][1].plain
+        assert "header user-agent · FitTrack/4.12 · client" in legend
+        assert "request body field advertiser_id · 3b9f · ad id" in legend
+        response_legend = tabs["Response"][0][1].plain
+        assert "response header x-gone · not found in this flow · gone" in (
+            response_legend
+        )
+        summary = str(dict(tabs["Summary"])["AI highlight"])
+        assert "marks: header user-agent, request body field advertiser_id" in summary
+        # ' is gated: nothing open yet.
+        assert not ms.check_action("inspector_mark", (1,))
+        panel.set_filter("facebook")
+        await settle(pilot)
+        panel.table.focus()
+        await pilot.press("enter")
+        await settle(pilot)
+        inspector = ms.query_one("#inspector", Inspector)
+        assert ms.check_action("inspector_mark", (1,))
+        assert inspector.tab_name == "Summary"
+        await pilot.press("apostrophe")
+        await settle(pilot)
+        assert inspector.tab_name == "Request"
+        assert len(inspector.mark_lines()) == 2
+        assert inspector._mark_pos == 0
+        await pilot.press("apostrophe")
+        await settle(pilot)
+        assert (inspector.tab_name, inspector._mark_pos) == ("Request", 1)
+        await pilot.press("apostrophe")
+        await settle(pilot)
+        assert inspector.tab_name == "Response"
+        await pilot.press("apostrophe")
+        await settle(pilot)
+        assert (inspector.tab_name, inspector._mark_pos) == ("Request", 0)
+        # A flow without marks: ' is off again.
+        panel.set_filter("")
+        await settle(pilot)
+        ms.open_inspector(panel.flow_content(panel._row_by_key("f3")))
+        await settle(pilot)
+        assert not ms.check_action("inspector_mark", (1,))

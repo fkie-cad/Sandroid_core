@@ -455,6 +455,15 @@ class MainScreen(Screen):
             key_display="*",
             show=False,
         ),
+        # AI content marks in the open Inspector: the next mark, then the
+        # next marked tab. Bound nowhere else.
+        Binding(
+            "apostrophe",
+            "inspector_mark(1)",
+            "Inspector: next AI mark",
+            key_display="'",
+            show=False,
+        ),
     ]
 
     #: Current review scope: a run id, or None for the live session. Watch it
@@ -492,6 +501,13 @@ class MainScreen(Screen):
             if not (self.inspector_is_shown and content is not None):
                 return False
             if not parameters or parameters[0] not in (content.keys or {}):
+                return False
+            return not focus_takes_text(self.focused)
+        if action == "inspector_mark":
+            # P0's inspector_is_shown (open and not covered) when present.
+            shown = getattr(self, "inspector_is_shown", self.inspector_is_open)
+            content = self.inspector_content
+            if not (shown and content is not None and content.marked_tabs):
                 return False
             return not focus_takes_text(self.focused)
         if action in ("inspector_tab", "inspector_arrow"):
@@ -533,6 +549,13 @@ class MainScreen(Screen):
     def action_inspector_arrow(self, delta: int) -> None:
         """←/→: switch the open Inspector's tab (unless the focus uses them)."""
         self.action_inspector_tab(delta)
+
+    def action_inspector_mark(self, delta: int) -> None:
+        """``'``: scroll the open Inspector to its next AI content mark."""
+        try:
+            self.query_one("#inspector", Inspector).step_mark(delta)
+        except Exception:
+            pass
 
     def action_inspector_key(self, key: str) -> None:
         """``{`` / ``}`` / ``*``: the open Inspector content's own key."""

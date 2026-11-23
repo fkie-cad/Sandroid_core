@@ -175,3 +175,65 @@ def test_handles_left_right_counts_own_bindings_only() -> None:
     assert not handles_left_right(DataTable())
     assert not handles_left_right(VerticalScroll())
     assert not handles_left_right(None)
+
+
+# --------------------------------------------------------------------------
+# AI content marks: auto-scroll once per (content key, tab), ' steps
+# --------------------------------------------------------------------------
+
+
+def _marked_content() -> InspectorContent:
+    from rich.text import Text
+
+    from sandroid.tui.widgets.highlight_bar import mark_style
+
+    long = Text("\n".join(f"line {i}" for i in range(120)))
+    marked = Text()
+    for i in range(120):
+        if i in (80, 100):
+            marked.append(f"mark {i}", style=mark_style(1, i))
+        else:
+            marked.append(f"line {i}")
+        marked.append("\n")
+    return InspectorContent(
+        title="t",
+        tabs=[("A", [("", long)]), ("B", [("", marked)])],
+        key="k1",
+        marked_tabs={"B": 1},
+    )
+
+
+async def test_inspector_scrolls_to_the_first_mark_once_and_steps():
+    from textual.containers import VerticalScroll
+
+    from sandroid.tui.screens.main_screen import focus_takes_text
+
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        ms.open_inspector(_marked_content())
+        await settle(pilot)
+        inspector = ms.query_one("#inspector", Inspector)
+        scroll = inspector.query_one("#inspector-scroll", VerticalScroll)
+        assert scroll.scroll_y == 0  # tab A has no marks
+        assert not focus_takes_text(ms.focused)
+        assert ms.check_action("inspector_mark", (1,))
+        inspector.select_tab(1)
+        await until(pilot, lambda: scroll.scroll_y > 0)
+        first = scroll.scroll_y
+        assert inspector.mark_lines() == [80, 100]
+        # A refresh of the same content and tab does not yank the view.
+        scroll.scroll_home(animate=False)
+        await settle(pilot)
+        ms.open_inspector(_marked_content())
+        await settle(pilot)
+        assert scroll.scroll_y == 0
+        # ' steps: next mark (from the auto-scrolled first), then wraps.
+        await pilot.press("apostrophe")
+        await settle(pilot)
+        assert inspector._mark_pos == 1
+        assert scroll.scroll_y > first
+        await pilot.press("apostrophe")
+        await settle(pilot)
+        assert inspector._mark_pos == 0
+        assert inspector.tab_name == "B"
