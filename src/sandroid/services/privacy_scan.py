@@ -73,8 +73,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 #: Version of the scan engine (marker engine + this scanner). A change makes
-#: a retro scan redo every item.
-ENGINE_VERSION = 1
+#: a retro scan redo every item. 2: coarse coordinate pairs
+#: (``coarse(value, n)``, see privacy_markers.COARSE_RADIUS_M).
+ENGINE_VERSION = 2
 #: Version of the ``hits.jsonl`` / ``coverage.jsonl`` records.
 RECORD_VERSION = 1
 #: Folder below the timeline folder, and its files.
@@ -622,7 +623,11 @@ def is_encoded(transform: str) -> bool:
 
 
 def is_approx(marker: Marker | None, transform: str) -> bool:
-    """A coordinate rounded/truncated to fewer places than it was seeded with."""
+    """A coordinate rounded/truncated to fewer places than it was seeded with
+    (a coarse position, ``coarse(value, n)``, always is).
+    """
+    if transform.startswith("coarse("):
+        return True
     match = _PLACES_RE.search(transform)
     if match is None:
         return False

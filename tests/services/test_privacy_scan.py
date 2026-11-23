@@ -206,6 +206,29 @@ def test_flow_scan_parts_echo_and_timeline(svc, flow_dir, folder):
     assert coverage[1]["set"] == coverage[2]["set"]
 
 
+def test_coarse_position_in_a_url_is_recorded_as_approx(svc, flow_dir):
+    # com.weather.Weather: "/point?geocode=%.2f,%.2f" of a fudged fix.
+    rec = _rec(
+        1, host="api.weather.com", path="/v3/wx/point?geocode=52.51,13.41&units=m"
+    )
+    _write_flow(flow_dir, rec, _detail(rec["id"]))
+    with timeline.capture() as lines:
+        svc.set_markers(FP, MARKERS)
+        assert svc.flush()
+    hits = {h.marker_id: h for h in svc.hits_for_flow("f1")}
+    assert set(hits) == {"lat", "lon"}
+    for h in hits.values():
+        assert (h.part, h.transform, h.confidence) == ("url", "coarse(value, 2)", "low")
+        assert h.approx
+        assert not h.encoded
+        assert h.direction == "sent"
+    url = "api.weather.com" + rec["path"]
+    lat = hits["lat"]
+    assert url[lat.offsets[0] : lat.offsets[0] + 5] == "52.51"
+    summaries = " ".join(line["summary"] for line in _privacy_lines(lines))
+    assert "a coarse position, 2 decimals" in summaries
+
+
 def test_live_flow_ref_points_at_the_net_line(svc, flow_dir):
     svc.set_markers(FP, MARKERS)
     assert svc.flush()

@@ -370,6 +370,9 @@ def _phrase(transform: str) -> str:
         places = args[1] if len(args) > 1 else "?"
         verb = "rounded" if name == "round" else "cut"
         return f"{inner} {verb} to {places} decimals"
+    if name == "coarse":
+        places = args[1] if len(args) > 1 else "?"
+        return f"a coarse position near {inner}, {places} decimals"
     if name == "e7":
         return f"{inner} times 10 million"
     if name in ("double_le", "double_be"):

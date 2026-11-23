@@ -23,7 +23,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import itertools
 import logging
+import math
+import re
 import struct
 import threading
 import urllib.parse
@@ -66,6 +69,38 @@ GROUP_PROXIMITY = 128
 
 _HASHES = ("md5", "sha1", "sha256")
 _COORDINATE_KINDS = ("latitude", "longitude")
+
+# Coarse positions. An app holding only ACCESS_COARSE_LOCATION gets what
+# AOSP's LocationFudger makes of the fix: a slowly drifting random offset
+# (Gaussian, sigma = accuracy / 4 = 500 m per axis at the default 2000 m
+# accuracy), then snapped to a grid of the accuracy (2000 m, so up to 1000 m
+# more). Apps then often format it with "%.2f" (com.weather.Weather:
+# "/point?geocode=%.2f,%.2f"), up to 0.005 degrees (~550 m) more. Seeded
+# 52.520385, 13.389285 came back as "52.51,13.41": 1.2 km and 1.4 km off,
+# neither rounded (52.52, 13.39) nor truncated (52.52, 13.38) nor on a fixed
+# 0.05 grid, so a coarse position is matched by distance, not by spelling:
+# within COARSE_RADIUS_M per axis (grid half 1000 m + 3 sigma 1500 m + the
+# "%.2f" rounding 550 m, rounded up).
+#
+# A lone 2-decimal number near a coordinate is everywhere (prices, sizes,
+# temperatures), so only a pair counts: a latitude and a longitude of the
+# same marker group as two adjacent numbers in one part, in either order,
+# at most COARSE_PAIR_GAP bytes apart with no other number between them,
+# and any word between them a coordinate key (",", ";", "%2C", "&lng=",
+# '","lon":', " N "; not " humidity="). Confidence is "low" with 2
+# decimals, "medium" with more (a fudged double sent as is).
+COARSE_RADIUS_M = 3100.0
+#: At most this many bytes between the two numbers of a coarse pair.
+COARSE_PAIR_GAP = 32
+_METERS_PER_DEGREE = 111_000.0
+_COARSE_NUMBER_RE = re.compile(rb"(?<![0-9.])-?[0-9]{1,3}\.([0-9]{2,15})(?![0-9])")
+_PERCENT_ESCAPE_RE = re.compile(rb"%[0-9A-Fa-f]{2}")
+_GAP_WORD_RE = re.compile(rb"[A-Za-z]+")
+#: Words allowed between the two numbers besides ones naming a coordinate
+#: (containing "lat", "lon" or "lng"): axis names and compass letters.
+_GAP_WORDS = frozenset({b"x", b"y", b"n", b"s", b"e", b"w"})
+#: Longest span of a coarse pair: two numbers and the gap between them.
+_COARSE_PAIR_SPAN = 2 * 20 + COARSE_PAIR_GAP
 
 
 @dataclass(frozen=True)
@@ -183,6 +218,7 @@ class NeedleSet:
         self.markers: tuple[Marker, ...] = tuple(
             dict.fromkeys(n.marker for n in needles)
         )
+        self._coarse_pairs = _coarse_pairs(self.markers)
         self._automata: _Automata | None = None
         self._built = False
         self._build_lock = threading.Lock()
@@ -192,8 +228,12 @@ class NeedleSet:
 
     @property
     def max_needle_len(self) -> int:
-        """Longest pattern; chunked callers overlap chunks by this minus one."""
-        return max((len(n.pattern) for n in self.needles), default=0)
+        """Longest pattern; chunked callers overlap chunks by this minus one.
+
+        With coordinate pairs, at least the span of a coarse pair.
+        """
+        longest = max((len(n.pattern) for n in self.needles), default=0)
+        return max(longest, _COARSE_PAIR_SPAN) if self._coarse_pairs else longest
 
     @property
     def needles(self) -> tuple[Needle, ...]:
@@ -222,8 +262,10 @@ class NeedleSet:
             return []
         automata = self._compiled()
         if automata is None:
-            return _finish(_find_hits(self, data), self.markers)
-        return _finish(automata.hits(data), self.markers)
+            hits = _finish(_find_hits(self, data), self.markers)
+        else:
+            hits = _finish(automata.hits(data), self.markers)
+        return _add_coarse(self._coarse_pairs, data, hits)
 
     def _compiled(self) -> _Automata | None:
         """The automata, built on first use (a worker thread, not the UI).
@@ -647,7 +689,8 @@ def _reference_scan(needles: NeedleSet, data: bytes | str) -> list[MarkerHit]:
         data = data.encode("utf-8", "surrogatepass")
     if not data:
         return []
-    return _finish(_find_hits(needles, data), needles.markers)
+    hits = _finish(_find_hits(needles, data), needles.markers)
+    return _add_coarse(needles._coarse_pairs, data, hits)
 
 
 def _find_all(
@@ -724,6 +767,130 @@ def _boost_groups(hits: list[MarkerHit], markers: Sequence[Marker]) -> list[Mark
             hit = replace(hit, confidence="high")
         out.append(hit)
     return out
+
+
+@dataclass(frozen=True)
+class _CoarsePair:
+    """A latitude and a longitude marker of one group, with tolerances."""
+
+    lat: Marker
+    lon: Marker
+    lat_value: float
+    lon_value: float
+    lat_tol: float
+    lon_tol: float
+
+
+def _coarse_pairs(markers: Sequence[Marker]) -> tuple[_CoarsePair, ...]:
+    """Every (latitude, longitude) marker pair sharing a group."""
+    by_group: dict[str, tuple[list[Marker], list[Marker]]] = {}
+    for marker in markers:
+        if marker.group and marker.kind in _COORDINATE_KINDS:
+            lats, lons = by_group.setdefault(marker.group, ([], []))
+            (lats if marker.kind == "latitude" else lons).append(marker)
+    pairs = []
+    for lats, lons in by_group.values():
+        for lat in lats:
+            for lon in lons:
+                try:
+                    lat_value = float(lat.value.strip())
+                    lon_value = float(lon.value.strip())
+                except ValueError:
+                    continue
+                if not (math.isfinite(lat_value) and math.isfinite(lon_value)):
+                    continue
+                lat_tol = COARSE_RADIUS_M / _METERS_PER_DEGREE
+                # A degree of longitude shrinks with cos(latitude); capped
+                # near the poles so the window stays a window.
+                shrink = max(math.cos(math.radians(lat_value)), 0.2)
+                pairs.append(
+                    _CoarsePair(
+                        lat, lon, lat_value, lon_value, lat_tol, lat_tol / shrink
+                    )
+                )
+    return tuple(pairs)
+
+
+def _add_coarse(
+    pairs: Sequence[_CoarsePair], data: bytes, hits: list[MarkerHit]
+) -> list[MarkerHit]:
+    """``hits`` plus the coarse coordinate pairs in ``data`` (see
+    :data:`COARSE_RADIUS_M`), each number reported as a ``coarse(value, n)``
+    hit of its marker unless an exact spelling of that marker already covers
+    it. Per number pair only the nearest marker group is reported.
+    """
+    if not pairs or len(data) < 9:
+        return hits
+    numbers = list(_COARSE_NUMBER_RE.finditer(data))
+    if len(numbers) < 2:
+        return hits
+    extra: list[MarkerHit] = []
+    for first, second in itertools.pairwise(numbers):
+        gap = data[first.end() : second.start()]
+        if not gap or len(gap) > COARSE_PAIR_GAP:
+            continue
+        if not _coordinate_gap(gap):
+            continue
+        try:
+            a, b = float(first.group(0)), float(second.group(0))
+        except ValueError:
+            continue
+        best: tuple[float, _CoarsePair, re.Match, re.Match] | None = None
+        for pair in pairs:
+            for lat_m, lon_m, lat_v, lon_v in (
+                (first, second, a, b),
+                (second, first, b, a),
+            ):
+                score = max(
+                    abs(lat_v - pair.lat_value) / pair.lat_tol,
+                    abs(lon_v - pair.lon_value) / pair.lon_tol,
+                )
+                if score <= 1.0 and (best is None or score < best[0]):
+                    best = (score, pair, lat_m, lon_m)
+        if best is None:
+            continue
+        _score, pair, lat_m, lon_m = best
+        for marker, match in ((pair.lat, lat_m), (pair.lon, lon_m)):
+            start, end = match.start(), match.end()
+            if any(
+                h.marker_id == marker.id and h.offset < end and start < h.end
+                for h in (*hits, *extra)
+            ):
+                continue
+            places = len(match.group(1))
+            extra.append(
+                MarkerHit(
+                    marker_id=marker.id,
+                    kind=marker.kind,
+                    label=marker.label,
+                    tag=marker.tag,
+                    transform=f"coarse(value, {places})",
+                    confidence="low" if places <= 2 else "medium",
+                    offset=start,
+                    length=end - start,
+                )
+            )
+    if not extra:
+        return hits
+    out = hits + extra
+    out.sort(key=lambda h: (h.offset, -h.length))
+    return out
+
+
+def _coordinate_gap(gap: bytes) -> bool:
+    """``gap`` can separate a latitude from a longitude: no digits (beyond
+    percent escapes), every word a coordinate key or an axis letter.
+    """
+    gap = _PERCENT_ESCAPE_RE.sub(b" ", gap)
+    if any(48 <= b <= 57 for b in gap):
+        return False
+    for word in _GAP_WORD_RE.findall(gap.lower()):
+        if word in _GAP_WORDS:
+            continue
+        if b"lat" in word or b"lon" in word or b"lng" in word:
+            continue
+        return False
+    return True
 
 
 def _printable(chunk: bytes) -> str:

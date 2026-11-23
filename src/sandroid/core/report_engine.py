@@ -1517,6 +1517,8 @@ def _describe_transform(transform: str) -> str:
     if places is not None and name in ("round", "truncate"):
         verb = "rounded" if name == "round" else "cut"
         return f"{verb} to {places.group(1)} decimals"
+    if places is not None and name == "coarse":
+        return f"a coarse position, {places.group(1)} decimals"
     if name in _VALUE_WORDS and inner == "value":
         return _VALUE_WORDS[name]
     described = _describe_transform(inner)
@@ -1544,7 +1546,7 @@ def encoding_class(transform: str) -> str:
     text = transform or "value"
     if any(f"{name}(" in text for name in _HASH_NAMES):
         return "hashed"
-    if any(tok in text for tok in ("round(", "truncate(", "e7(")):
+    if any(tok in text for tok in ("round(", "truncate(", "coarse(", "e7(")):
         return "rounded"
     if any(
         tok in text for tok in ("base64", "hex(", "utf16(", "url(", "bytes(", "double_")

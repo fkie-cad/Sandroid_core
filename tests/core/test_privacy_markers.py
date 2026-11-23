@@ -595,3 +595,111 @@ def test_world_fields_default_empty_and_change_no_needle_or_digest():
 
 def _needles(marker: Marker) -> list[Needle]:
     return list(build_needles([marker]).needles)
+
+
+# ------------------------------------------------------- coarse positions
+
+
+def _weather_gps():
+    # The E2E profile position; com.weather.Weather sent "52.51,13.41".
+    return build_needles(
+        [
+            Marker("gps.latitude", "52.520385", kind="latitude", group="gps"),
+            Marker("gps.longitude", "13.389285", kind="longitude", group="gps"),
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"GET /v3/wx/point?geocode=52.51,13.41&format=json",
+        b"geocode=52.51%2C13.41&units=m",
+        b"lat=52.51&lng=13.41",
+        b'{"lat":52.51,"lon":13.41}',
+        b'{"coordinates":[13.41,52.51]}',  # GeoJSON: longitude first
+        b"pos=52.51;13.41",
+        b"52.51 N 13.41 E",
+        b'{"userLatitude":52.51,"userLongitude":13.41}',
+    ],
+)
+def test_coarse_pair_is_matched_in_common_shapes(body):
+    hits = _weather_gps().scan(body)
+    assert {(h.marker_id, h.transform, h.confidence) for h in hits} == {
+        ("gps.latitude", "coarse(value, 2)", "low"),
+        ("gps.longitude", "coarse(value, 2)", "low"),
+    }
+    lat = next(h for h in hits if h.marker_id == "gps.latitude")
+    assert body[lat.offset : lat.end] == b"52.51"
+
+
+def test_coarse_fudged_double_is_medium_and_snippet_offsets_hold():
+    body = b'{"latitude":52.5107890123,"longitude":13.4112654}'
+    hits = _weather_gps().scan(body)
+    assert {h.confidence for h in hits} == {"medium"}
+    assert {h.transform for h in hits} == {"coarse(value, 10)", "coarse(value, 7)"}
+    for h in hits:
+        assert body[h.offset : h.end] in (b"52.5107890123", b"13.4112654")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"price=52.51",  # a lone number is no position
+        b"temp=13.41 humidity=52.51",  # words that name no coordinate
+        b"price=52.51, total 13.41",
+        b"a=52.51&" + b"x" * 40 + b"&b=13.41",  # too far apart
+        b"52.51,1,13.41",  # another number in between
+        b"52.5,13.4",  # 1 decimal: ~10 km, too coarse
+        b"52.60,13.41",  # 9 km north: outside the window
+        b"52.51,13.60",  # 14 km east
+        b"13.41,13.41",
+    ],
+)
+def test_coarse_pair_rejects_lone_far_and_unrelated_numbers(body):
+    assert _weather_gps().scan(body) == []
+
+
+def test_coarse_is_not_reported_where_an_exact_spelling_is():
+    hits = _weather_gps().scan(b"lat=52.5204&lon=13.41")
+    by_marker = {h.marker_id: h.transform for h in hits}
+    assert by_marker == {
+        "gps.latitude": "round(value, 4)",
+        "gps.longitude": "coarse(value, 2)",
+    }
+
+
+def test_coarse_needs_a_group_and_reports_the_nearest_one():
+    alone = build_needles(
+        [
+            Marker("lat", "52.520385", kind="latitude"),
+            Marker("lon", "13.389285", kind="longitude"),
+        ]
+    )
+    assert alone.scan(b"52.51,13.41") == []
+    two = build_needles(
+        [
+            Marker("a.lat", "52.520385", kind="latitude", group="a"),
+            Marker("a.lon", "13.389285", kind="longitude", group="a"),
+            Marker("b.lat", "52.512000", kind="latitude", group="b"),
+            Marker("b.lon", "13.408000", kind="longitude", group="b"),
+        ]
+    )
+    assert {h.marker_id for h in two.scan(b"52.51,13.41")} == {"b.lat", "b.lon"}
+
+
+def test_coarse_pair_widens_the_chunk_overlap():
+    assert _weather_gps().max_needle_len >= privacy_markers._COARSE_PAIR_SPAN
+
+
+def test_coarse_transform_in_words():
+    from sandroid.core.report_engine import encoding_class, transform_words
+    from sandroid.services.privacy_scan import is_approx
+    from sandroid.tui.widgets.identity_lens import describe_transform
+
+    assert transform_words("coarse(value, 2)") == "a coarse position, 2 decimals"
+    assert encoding_class("coarse(value, 2)") == "rounded"
+    assert describe_transform("coarse(value, 2)") == (
+        "a coarse position near the value, 2 decimals"
+    )
+    assert is_approx(Marker("lat", "52.52", kind="latitude"), "coarse(value, 2)")
