@@ -1726,6 +1726,58 @@ def test_insight2_gets_cache_dir_and_dict_results_are_handled(
     assert str(tmp_path) not in json.dumps(meta)
 
 
+def _privacy_section() -> dict:
+    path = Path(__file__).resolve().parent.parent / "fixtures" / "insight"
+    data = json.loads((path / "privacy_section.json").read_text())
+    return data["privacy_analysis"]
+
+
+@pytest.mark.parametrize("emit_fails", [False, True])
+def test_analysis_writes_a_static_timeline_line(
+    monkeypatch, tmp_path, cache_root, emit_fails
+):
+    """The run's ``static/insight`` line names the APK cache key (reports
+    find the static privacy summary through it); a failing emit never fails
+    the analysis.
+    """
+    from sandroid.core import timeline
+
+    main = {**INSIGHT_MAIN, "privacy_analysis": _privacy_section()}
+    fake_asam = SimpleNamespace(
+        Configuration=_FakeConfiguration,
+        start_apk_static_analysis_new=lambda *a, **k: ({"main": main}, "", ""),
+    )
+    lines = []
+
+    def emit(src, kind, **kw):
+        if emit_fails:
+            raise RuntimeError("timeline down")
+        lines.append((src, kind, kw))
+
+    monkeypatch.setattr(timeline, "emit", emit)
+    analyzer = _analyzer(monkeypatch, tmp_path, fake_asam)
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"apk-bytes")
+    ok = analyzer._run_dexray_analysis(
+        str(apk), "app", str(tmp_path) + "/", time.time(), other_split_sha256s=[]
+    )
+    assert ok
+    key = ais.sha256_file(apk)
+    meta = ais.ApkCache().read_meta(key)
+    assert meta["insight"]["summary"]["privacy_analysis"]["counts"]["rows"] == 12
+    if emit_fails:
+        assert lines == []
+        return
+    [(src, kind, kw)] = lines
+    assert (src, kind) == ("static", "insight")
+    assert kw["pkg"] == PKG
+    assert kw["data"]["apk_key"] == key
+    assert kw["data"]["package"] == PKG
+    assert kw["data"]["privacy_analysed"] is True
+    assert kw["data"]["privacy_counts"]["likely_collected"] == 5
+    assert "12 data types the code can access" in kw["summary"]
+
+
 def test_insight1_uses_legacy_call(monkeypatch, tmp_path, cache_root):
     class Results:
         def to_dict(self):
@@ -2179,8 +2231,14 @@ def test_dialog_cancel_and_stop_publish_cancelled(monkeypatch, tmp_path, cache_r
 
 
 def test_privacy_fallback_equals_insights_privacy_profile():
+    """The fallback is for an Insight without profiles, which has no static
+    privacy layer either: the layer's module is left out of the comparison
+    (it passes with Insight 2.1.1 and with the layer)."""
+    import copy
+
     profiles = pytest.importorskip("dexray_insight.core.profiles")
-    expected = profiles.get_profile_overrides("privacy")
+    expected = copy.deepcopy(profiles.get_profile_overrides("privacy"))
+    expected.get("modules", {}).pop("privacy_analysis", None)
     assert expected == static_analysis._PRIVACY_PROFILE_FALLBACK
 
 

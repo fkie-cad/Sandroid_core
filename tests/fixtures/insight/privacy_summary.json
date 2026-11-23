@@ -1,0 +1,1164 @@
+{
+  "privacy_analysis": {
+    "summary_version": 1,
+    "schema_version": 1,
+    "status": "success",
+    "errors": [],
+    "insight_version": "2.1.1",
+    "catalogue_version": "2026.11.0",
+    "catalogue_digest": "3f9a1c0d5e7b2a64",
+    "app": {
+      "package": "com.example.scooter",
+      "min_sdk": 23,
+      "target_sdk": 34
+    },
+    "counts": {
+      "rows": 12,
+      "rows_hidden": 4,
+      "likely_collected": 5,
+      "may_be_collected": 3,
+      "possible": 4,
+      "switched_off_in_manifest": 0,
+      "call_sites": 8,
+      "call_sites_unattributed": 1,
+      "sdks": 5,
+      "findings": 5
+    },
+    "rows": [
+      {
+        "data_type": "location.approx_location",
+        "category": "location",
+        "label": "Approximate location",
+        "category_label": "Location",
+        "status": "likely_collected",
+        "confidence": "high",
+        "hidden_by_default": false,
+        "permissions": [
+          "android.permission.ACCESS_COARSE_LOCATION",
+          "android.permission.ACCESS_FINE_LOCATION"
+        ],
+        "sdks_collecting": [
+          "google_mobile_ads"
+        ],
+        "purpose_hints": [
+          "advertising"
+        ],
+        "compliance": [
+          "MASWE-0073",
+          "GDPR-13",
+          "BSI-O.Purp_1",
+          "MASTG-TEST-0318",
+          "TDDDG-25",
+          "BSI-O.Purp_2"
+        ],
+        "call_site_count": 1,
+        "origins": [
+          {
+            "type": "app",
+            "sdk_id": null,
+            "name": null,
+            "call_site_count": 1
+          }
+        ],
+        "sharing_hint": {
+          "value": "possible_sharing",
+          "confidence": "medium",
+          "sdk_ids": [
+            "google_mobile_ads"
+          ]
+        },
+        "evidence": [
+          {
+            "kind": "sdk_auto_collects",
+            "confidence": "high",
+            "source": "vendor:admob-play-data-disclosure",
+            "sdk_id": "google_mobile_ads",
+            "collects_status": "active"
+          },
+          {
+            "kind": "api_call_site",
+            "confidence": "high",
+            "source": "catalogue:loc.fused.current_location",
+            "count": 1,
+            "origin": "app"
+          },
+          {
+            "kind": "permission_declared",
+            "confidence": "medium",
+            "source": "permissions:declare-data-use",
+            "permission": "android.permission.ACCESS_COARSE_LOCATION"
+          },
+          {
+            "kind": "permission_declared",
+            "confidence": "medium",
+            "source": "permissions:declare-data-use",
+            "permission": "android.permission.ACCESS_FINE_LOCATION"
+          }
+        ],
+        "call_site_ids": [
+          "cs-0006"
+        ]
+      },
+      {
+        "data_type": "location.precise_location",
+        "category": "location",
+        "label": "Precise location",
+        "category_label": "Location",
+        "status": "may_be_collected",
+        "confidence": "high",
+        "hidden_by_default": false,
+        "permissions": [
+          "android.permission.ACCESS_FINE_LOCATION"
+        ],
+        "sdks_collecting": [],
+        "purpose_hints": [],
+        "compliance": [
+          "MASWE-0073",
+          "GDPR-13",
+          "BSI-O.Purp_1",
+          "MASTG-TEST-0318",
+          "TDDDG-25",
+          "BSI-O.Purp_2"
+        ],
+        "call_site_count": 1,
+        "origins": [
+          {
+            "type": "app",
+            "sdk_id": null,
+            "name": null,
+            "call_site_count": 1
+          }
+        ],
+        "sharing_hint": null,
+        "evidence": [
+          {
+            "kind": "api_call_site",
+            "confidence": "high",
+            "source": "catalogue:loc.fused.current_location",
+            "count": 1,
+            "origin": "app"
+          },
+          {
+            "kind": "permission_declared",
+            "confidence": "medium",
+            "source": "permissions:declare-data-use",
+            "permission": "android.permission.ACCESS_FINE_LOCATION"
+          }
+        ],
+        "call_site_ids": [
+          "cs-0006"
+        ]
+      },
+      {
+        "data_type": "personal.personal_identifiers",
+        "category": "personal",
+        "label": "User IDs",
+        "category_label": "Personal info",
+        "status": "may_be_collected",
+        "confidence": "medium",
+        "hidden_by_default": false,
+        "permissions": [],
+        "sdks_collecting": [],
+        "purpose_hints": [
+          "analytics"
+        ],
+        "compliance": [
+          "MASWE-0073",
+          "GDPR-13",
+          "BSI-O.Purp_1",
+          "MASTG-TEST-0318"
+        ],
+        "call_site_count": 1,
+        "origins": [
+          {
+            "type": "app",
+            "sdk_id": null,
+            "name": null,
+            "call_site_count": 1
+          }
+        ],
+        "sharing_hint": {
+          "value": "service_provider_likely",
+          "confidence": "low",
+          "sdk_ids": [
+            "firebase_analytics"
+          ]
+        },
+        "evidence": [
+          {
+            "kind": "sdk_sink_call",
+            "confidence": "medium",
+            "source": "catalogue:sink.firebase.set_user_id",
+            "sdk_id": "firebase_analytics",
+            "count": 1,
+            "origin": "app"
+          }
+        ],
+        "call_site_ids": [
+          "cs-0008"
+        ]
+      },
+      {
+        "data_type": "photo_video.photos",
+        "category": "photo_video",
+        "label": "Photos",
+        "category_label": "Photos and videos",
+        "status": "possible",
+        "confidence": "low",
+        "hidden_by_default": true,
+        "permissions": [
+          "android.permission.READ_EXTERNAL_STORAGE"
+        ],
+        "sdks_collecting": [],
+        "purpose_hints": [],
+        "compliance": [
+          "MASWE-0073",
+          "GDPR-13",
+          "BSI-O.Purp_1"
+        ],
+        "call_site_count": 0,
+        "origins": [],
+        "sharing_hint": null,
+        "evidence": [
+          {
+            "kind": "permission_declared",
+            "confidence": "low",
+            "source": "permissions:declare-data-use",
+            "permission": "android.permission.READ_EXTERNAL_STORAGE"
+          }
+        ],
+        "call_site_ids": []
+      },
+      {
+        "data_type": "photo_video.videos",
+        "category": "photo_video",
+        "label": "Videos",
+        "category_label": "Photos and videos",
+        "status": "possible",
+        "confidence": "low",
+        "hidden_by_default": true,
+        "permissions": [
+          "android.permission.READ_EXTERNAL_STORAGE"
+        ],
+        "sdks_collecting": [],
+        "purpose_hints": [],
+        "compliance": [
+          "MASWE-0073",
+          "GDPR-13",
+          "BSI-O.Purp_1"
+        ],
+        "call_site_count": 0,
+        "origins": [],
+        "sharing_hint": null,
+        "evidence": [
+          {
+            "kind": "permission_declared",
+            "confidence": "low",
+            "source": "permissions:declare-data-use",
+            "permission": "android.permission.READ_EXTERNAL_STORAGE"
+          }
+        ],
+        "call_site_ids": []
+      },
+      {
+        "data_type": "audio.music_files",
+        "category": "audio",
+        "label": "Music files",
+        "category_label": "Audio files",
+        "status": "possible",
+        "confidence": "low",
+        "hidden_by_default": true,
+        "permissions": [
+          "android.permission.READ_EXTERNAL_STORAGE"
+        ],
+        "sdks_collecting": [],
+        "purpose_hints": [],
+        "compliance": [
+          "MASWE-0073",
+          "GDPR-13",
+          "BSI-O.Purp_1"
+        ],
+        "call_site_count": 0,
+        "origins": [],
+        "sharing_hint": null,
+        "evidence": [
+          {
+            "kind": "permission_declared",
+            "confidence": "low",
+            "source": "permissions:declare-data-use",
+            "permission": "android.permission.READ_EXTERNAL_STORAGE"
+          }
+        ],
+        "call_site_ids": []
+      },
+      {
+        "data_type": "storage.files_docs",
+        "category": "storage",
+        "label": "Files and docs",
+        "category_label": "Files and docs",
+        "status": "possible",
+        "confidence": "low",
+        "hidden_by_default": true,
+        "permissions": [
+          "android.permission.READ_EXTERNAL_STORAGE"
+        ],
+        "sdks_collecting": [],
+        "purpose_hints": [],
+        "compliance": [
+          "MASWE-0073",
+          "GDPR-13",
+          "BSI-O.Purp_1"
+        ],
+        "call_site_count": 0,
+        "origins": [],
+        "sharing_hint": null,
+        "evidence": [
+          {
+            "kind": "permission_declared",
+            "confidence": "low",
+            "source": "permissions:declare-data-use",
+            "permission": "android.permission.READ_EXTERNAL_STORAGE"
+          }
+        ],
+        "call_site_ids": []
+      },
+      {
+        "data_type": "contacts.contacts",
+        "category": "contacts",
+        "label": "Contacts",
+        "category_label": "Contacts",
+        "status": "may_be_collected",
+        "confidence": "high",
+        "hidden_by_default": false,
+        "permissions": [
+          "android.permission.READ_CONTACTS"
+        ],
+        "sdks_collecting": [],
+        "purpose_hints": [],
+        "compliance": [
+          "MASWE-0073",
+          "GDPR-13",
+          "BSI-O.Purp_1",
+          "MASTG-TEST-0318",
+          "TDDDG-25",
+          "BSI-O.Purp_2"
+        ],
+        "call_site_count": 1,
+        "origins": [
+          {
+            "type": "app",
+            "sdk_id": null,
+            "name": null,
+            "call_site_count": 1
+          }
+        ],
+        "sharing_hint": null,
+        "evidence": [
+          {
+            "kind": "content_uri",
+            "confidence": "high",
+            "source": "catalogue:prov.contacts",
+            "count": 1,
+            "origin": "app"
+          },
+          {
+            "kind": "permission_declared",
+            "confidence": "medium",
+            "source": "permissions:declare-data-use",
+            "permission": "android.permission.READ_CONTACTS"
+          }
+        ],
+        "call_site_ids": [
+          "cs-0007"
+        ]
+      },
+      {
+        "data_type": "actions_in_app.user_interaction",
+        "category": "actions_in_app",
+        "label": "App interactions",
+        "category_label": "App activity",
+        "status": "likely_collected",
+        "confidence": "high",
+        "hidden_by_default": false,
+        "permissions": [],
+        "sdks_collecting": [
+          "firebase_analytics",
+          "google_mobile_ads"
+        ],
+        "purpose_hints": [
+          "analytics",
+          "advertising"
+        ],
+        "compliance": [
+          "MASWE-0073",
+          "GDPR-13",
+          "BSI-O.Purp_1",
+          "MASTG-TEST-0318"
+        ],
+        "call_site_count": 0,
+        "origins": [],
+        "sharing_hint": {
+          "value": "possible_sharing",
+          "confidence": "medium",
+          "sdk_ids": [
+            "google_mobile_ads"
+          ]
+        },
+        "evidence": [
+          {
+            "kind": "sdk_auto_collects",
+            "confidence": "high",
+            "source": "vendor:admob-play-data-disclosure",
+            "sdk_id": "google_mobile_ads",
+            "collects_status": "active"
+          },
+          {
+            "kind": "sdk_auto_collects",
+            "confidence": "medium",
+            "source": "vendor:google-analytics-data-disclosure",
+            "sdk_id": "firebase_analytics",
+            "collects_status": "runtime_controlled"
+          }
+        ],
+        "call_site_ids": []
+      },
+      {
+        "data_type": "app_performance.crash_logs",
+        "category": "app_performance",
+        "label": "Crash logs",
+        "category_label": "App info and performance",
+        "status": "likely_collected",
+        "confidence": "high",
+        "hidden_by_default": false,
+        "permissions": [],
+        "sdks_collecting": [
+          "firebase_crashlytics"
+        ],
+        "purpose_hints": [
+          "analytics"
+        ],
+        "compliance": [
+          "MASWE-0073",
+          "GDPR-13",
+          "BSI-O.Purp_1",
+          "MASTG-TEST-0318"
+        ],
+        "call_site_count": 0,
+        "origins": [],
+        "sharing_hint": {
+          "value": "service_provider_likely",
+          "confidence": "low",
+          "sdk_ids": [
+            "firebase_crashlytics"
+          ]
+        },
+        "evidence": [
+          {
+            "kind": "sdk_auto_collects",
+            "confidence": "high",
+            "source": "vendor:firebase-play-data-disclosure",
+            "sdk_id": "firebase_crashlytics",
+            "collects_status": "active"
+          }
+        ],
+        "call_site_ids": []
+      },
+      {
+        "data_type": "app_performance.performance_diagnostics",
+        "category": "app_performance",
+        "label": "Diagnostics",
+        "category_label": "App info and performance",
+        "status": "likely_collected",
+        "confidence": "high",
+        "hidden_by_default": false,
+        "permissions": [],
+        "sdks_collecting": [
+          "google_mobile_ads"
+        ],
+        "purpose_hints": [
+          "advertising"
+        ],
+        "compliance": [
+          "MASWE-0073",
+          "GDPR-13",
+          "BSI-O.Purp_1",
+          "MASTG-TEST-0318"
+        ],
+        "call_site_count": 0,
+        "origins": [],
+        "sharing_hint": {
+          "value": "possible_sharing",
+          "confidence": "medium",
+          "sdk_ids": [
+            "google_mobile_ads"
+          ]
+        },
+        "evidence": [
+          {
+            "kind": "sdk_auto_collects",
+            "confidence": "high",
+            "source": "vendor:admob-play-data-disclosure",
+            "sdk_id": "google_mobile_ads",
+            "collects_status": "active"
+          }
+        ],
+        "call_site_ids": []
+      },
+      {
+        "data_type": "identifiers.other",
+        "category": "identifiers",
+        "label": "Device or other IDs",
+        "category_label": "Device or other IDs",
+        "status": "likely_collected",
+        "confidence": "high",
+        "hidden_by_default": false,
+        "permissions": [
+          "com.google.android.gms.permission.AD_ID"
+        ],
+        "sdks_collecting": [
+          "firebase_analytics",
+          "firebase_crashlytics",
+          "google_mobile_ads"
+        ],
+        "purpose_hints": [
+          "analytics",
+          "developer_communications",
+          "advertising"
+        ],
+        "compliance": [
+          "MASWE-0073",
+          "GDPR-13",
+          "BSI-O.Purp_1",
+          "MASTG-TEST-0318",
+          "TDDDG-25",
+          "MASWE-0068",
+          "GDPR-4(1)"
+        ],
+        "call_site_count": 4,
+        "origins": [
+          {
+            "type": "sdk",
+            "sdk_id": "adjust",
+            "name": "Adjust",
+            "call_site_count": 2
+          },
+          {
+            "type": "sdk",
+            "sdk_id": "braze",
+            "name": "Braze",
+            "call_site_count": 1
+          },
+          {
+            "type": "unattributed",
+            "sdk_id": null,
+            "name": null,
+            "call_site_count": 1
+          }
+        ],
+        "sharing_hint": {
+          "value": "possible_sharing",
+          "confidence": "medium",
+          "sdk_ids": [
+            "google_mobile_ads",
+            "adjust"
+          ]
+        },
+        "evidence": [
+          {
+            "kind": "sdk_auto_collects",
+            "confidence": "high",
+            "source": "vendor:admob-play-data-disclosure",
+            "sdk_id": "google_mobile_ads",
+            "item": "advertising_id",
+            "collects_status": "active"
+          },
+          {
+            "kind": "sdk_auto_collects",
+            "confidence": "high",
+            "source": "vendor:firebase-play-data-disclosure",
+            "sdk_id": "firebase_crashlytics",
+            "item": "crashlytics_installation_uuid",
+            "collects_status": "active"
+          },
+          {
+            "kind": "api_call_site",
+            "confidence": "medium",
+            "source": "catalogue:ids.settings.android_id",
+            "count": 1,
+            "origin": "Braze"
+          },
+          {
+            "kind": "api_call_site",
+            "confidence": "low",
+            "source": "catalogue:ids.telephony.device_id",
+            "count": 1,
+            "origin": "unattributed"
+          },
+          {
+            "kind": "reflective_reference",
+            "confidence": "medium",
+            "source": "catalogue:ids.gms.advertising_id",
+            "count": 1,
+            "origin": "Adjust"
+          },
+          {
+            "kind": "api_ineffective",
+            "confidence": "low",
+            "source": "catalogue:ids.wifi.mac_address",
+            "count": 1,
+            "origin": "Adjust"
+          },
+          {
+            "kind": "sdk_configured_off",
+            "confidence": "low",
+            "source": "manifest:google_analytics_adid_collection_enabled",
+            "sdk_id": "firebase_analytics",
+            "flag": "google_analytics_adid_collection_enabled",
+            "item": "advertising_id",
+            "collects_status": "configured_off"
+          },
+          {
+            "kind": "permission_declared",
+            "confidence": "low",
+            "source": "permissions:declare-data-use",
+            "permission": "com.google.android.gms.permission.AD_ID"
+          }
+        ],
+        "call_site_ids": [
+          "cs-0003",
+          "cs-0004",
+          "cs-0002",
+          "cs-0005"
+        ]
+      }
+    ],
+    "call_sites": [
+      {
+        "id": "cs-0002",
+        "api_id": "ids.gms.advertising_id",
+        "api_label": "AdvertisingIdClient.getAdvertisingIdInfo (via reflection)",
+        "match": "reflective",
+        "caller": "com.adjust.sdk.Reflection.getAdvertisingInfoObject",
+        "origin": "Adjust",
+        "origin_sdk_id": "adjust",
+        "origin_confidence": "high",
+        "reachability": "app_code",
+        "uri": null,
+        "permission_satisfied": true,
+        "effective_for_app": true,
+        "confidence": "medium",
+        "evidence_kind": "reflective_reference"
+      },
+      {
+        "id": "cs-0003",
+        "api_id": "ids.settings.android_id",
+        "api_label": "Settings.Secure.getString(\"android_id\")",
+        "match": "method_call",
+        "caller": "bo.app.bj.b",
+        "origin": "Braze",
+        "origin_sdk_id": "braze",
+        "origin_confidence": "medium",
+        "reachability": "sdk_entry",
+        "uri": null,
+        "permission_satisfied": null,
+        "effective_for_app": true,
+        "confidence": "medium",
+        "evidence_kind": "api_call_site"
+      },
+      {
+        "id": "cs-0004",
+        "api_id": "ids.telephony.device_id",
+        "api_label": "TelephonyManager.getDeviceId",
+        "match": "method_call",
+        "caller": "q.a.a.a.a.i.a",
+        "origin": "unattributed",
+        "origin_sdk_id": null,
+        "origin_confidence": "low",
+        "reachability": "callback",
+        "uri": null,
+        "permission_satisfied": false,
+        "effective_for_app": true,
+        "confidence": "low",
+        "evidence_kind": "api_call_site"
+      },
+      {
+        "id": "cs-0005",
+        "api_id": "ids.wifi.mac_address",
+        "api_label": "WifiInfo.getMacAddress",
+        "match": "method_call",
+        "caller": "com.adjust.sdk.MacAddressUtil.getRawMacAddress",
+        "origin": "Adjust",
+        "origin_sdk_id": "adjust",
+        "origin_confidence": "high",
+        "reachability": "app_code",
+        "uri": null,
+        "permission_satisfied": null,
+        "effective_for_app": false,
+        "confidence": "low",
+        "evidence_kind": "api_ineffective"
+      },
+      {
+        "id": "cs-0006",
+        "api_id": "loc.fused.current_location",
+        "api_label": "FusedLocationProviderClient.getCurrentLocation",
+        "match": "method_call",
+        "caller": "com.example.scooter.ride.LocationRepo.current",
+        "origin": "app",
+        "origin_sdk_id": null,
+        "origin_confidence": "high",
+        "reachability": "app_code",
+        "uri": null,
+        "permission_satisfied": true,
+        "effective_for_app": true,
+        "confidence": "high",
+        "evidence_kind": "api_call_site"
+      },
+      {
+        "id": "cs-0007",
+        "api_id": "prov.contacts",
+        "api_label": "Contacts provider read",
+        "match": "provider_read",
+        "caller": "com.example.scooter.invite.ContactPicker.load",
+        "origin": "app",
+        "origin_sdk_id": null,
+        "origin_confidence": "high",
+        "reachability": "app_code",
+        "uri": "Landroid/provider/ContactsContract$Contacts;->CONTENT_URI:Landroid/net/Uri;",
+        "permission_satisfied": true,
+        "effective_for_app": true,
+        "confidence": "high",
+        "evidence_kind": "content_uri"
+      },
+      {
+        "id": "cs-0008",
+        "api_id": "sink.firebase.set_user_id",
+        "api_label": "FirebaseAnalytics.setUserId",
+        "match": "method_call",
+        "caller": "com.example.scooter.auth.Session.onLogin",
+        "origin": "app",
+        "origin_sdk_id": null,
+        "origin_confidence": "high",
+        "reachability": "app_code",
+        "uri": null,
+        "permission_satisfied": null,
+        "effective_for_app": true,
+        "confidence": "medium",
+        "evidence_kind": "sdk_sink_call"
+      }
+    ],
+    "sdks": [
+      {
+        "id": "firebase_analytics",
+        "name": "Google Analytics for Firebase",
+        "role": "analytics",
+        "confidence": "high",
+        "recipient_labels": [
+          "Google Analytics"
+        ],
+        "collects": [
+          {
+            "data_type": "actions_in_app.user_interaction",
+            "item": null,
+            "mode": "auto",
+            "status": "runtime_controlled",
+            "source": "vendor:google-analytics-data-disclosure"
+          },
+          {
+            "data_type": "identifiers.other",
+            "item": "advertising_id",
+            "mode": "auto",
+            "status": "configured_off",
+            "source": "vendor:google-analytics-data-disclosure"
+          }
+        ],
+        "flags": [
+          "firebase_analytics_collection_enabled",
+          "google_analytics_adid_collection_enabled"
+        ],
+        "call_site_count": 0,
+        "sharing_hint": "service_provider_likely"
+      },
+      {
+        "id": "firebase_crashlytics",
+        "name": "Firebase Crashlytics",
+        "role": "crash",
+        "confidence": "high",
+        "recipient_labels": [
+          "Crashlytics"
+        ],
+        "collects": [
+          {
+            "data_type": "app_performance.crash_logs",
+            "item": null,
+            "mode": "auto",
+            "status": "active",
+            "source": "vendor:firebase-play-data-disclosure"
+          },
+          {
+            "data_type": "identifiers.other",
+            "item": "crashlytics_installation_uuid",
+            "mode": "auto",
+            "status": "active",
+            "source": "vendor:firebase-play-data-disclosure"
+          }
+        ],
+        "flags": [
+          "firebase_crashlytics_collection_enabled"
+        ],
+        "call_site_count": 0,
+        "sharing_hint": "service_provider_likely"
+      },
+      {
+        "id": "google_mobile_ads",
+        "name": "Google Mobile Ads (AdMob)",
+        "role": "ads",
+        "confidence": "high",
+        "recipient_labels": [
+          "Google Ads"
+        ],
+        "collects": [
+          {
+            "data_type": "location.approx_location",
+            "item": null,
+            "mode": "auto",
+            "status": "active",
+            "source": "vendor:admob-play-data-disclosure"
+          },
+          {
+            "data_type": "actions_in_app.user_interaction",
+            "item": null,
+            "mode": "auto",
+            "status": "active",
+            "source": "vendor:admob-play-data-disclosure"
+          },
+          {
+            "data_type": "app_performance.performance_diagnostics",
+            "item": null,
+            "mode": "auto",
+            "status": "active",
+            "source": "vendor:admob-play-data-disclosure"
+          },
+          {
+            "data_type": "identifiers.other",
+            "item": "advertising_id",
+            "mode": "auto",
+            "status": "active",
+            "source": "vendor:admob-play-data-disclosure"
+          }
+        ],
+        "flags": [
+          "com.google.android.gms.ads.APPLICATION_ID"
+        ],
+        "call_site_count": 0,
+        "sharing_hint": "possible_sharing"
+      },
+      {
+        "id": "adjust",
+        "name": "Adjust",
+        "role": "attribution",
+        "confidence": "high",
+        "recipient_labels": [
+          "Adjust"
+        ],
+        "collects": [],
+        "flags": [],
+        "call_site_count": 2,
+        "sharing_hint": "possible_sharing"
+      },
+      {
+        "id": "braze",
+        "name": "Braze",
+        "role": "engagement",
+        "confidence": "high",
+        "recipient_labels": [
+          "Braze"
+        ],
+        "collects": [],
+        "flags": [],
+        "call_site_count": 1,
+        "sharing_hint": "service_provider_likely"
+      }
+    ],
+    "consent": {
+      "verdict": "tcf_reader_only",
+      "cmps": [],
+      "tcf": {
+        "keys": [
+          "IABTCF_TCString",
+          "IABTCF_gdprApplies"
+        ],
+        "reads": true,
+        "writes": false
+      },
+      "gpp": {
+        "keys": [],
+        "reads": false,
+        "writes": false
+      },
+      "us_privacy": {
+        "keys": [
+          "IABUSPrivacy_String"
+        ],
+        "reads": true,
+        "writes": false
+      },
+      "google_additional_consent": true,
+      "controls": [
+        {
+          "api_id": "consent.firebase.analytics_collection",
+          "label": "FirebaseAnalytics.setAnalyticsCollectionEnabled",
+          "origin": {
+            "type": "app",
+            "sdk_id": null,
+            "name": null
+          },
+          "call_site_count": 1
+        }
+      ]
+    },
+    "manifest_flags": [
+      {
+        "key": "firebase_analytics_collection_enabled",
+        "sdk_id": "firebase_analytics",
+        "value": "false",
+        "state": "off",
+        "effect": "collection_suspended_until_enabled"
+      },
+      {
+        "key": "google_analytics_adid_collection_enabled",
+        "sdk_id": "firebase_analytics",
+        "value": "false",
+        "state": "off",
+        "effect": "adid_collection_off"
+      },
+      {
+        "key": "firebase_crashlytics_collection_enabled",
+        "sdk_id": "firebase_crashlytics",
+        "value": null,
+        "state": "default",
+        "effect": "collection_suspended_until_enabled"
+      },
+      {
+        "key": "com.google.android.gms.ads.APPLICATION_ID",
+        "sdk_id": "google_mobile_ads",
+        "value": "ca-app-pub-0000000000000000~0000000000",
+        "state": "on",
+        "effect": "presence_only"
+      }
+    ],
+    "findings": [
+      {
+        "id": "no_consent_mechanism",
+        "title": "Advertising or attribution SDKs, but no consent mechanism found",
+        "severity": "medium",
+        "confidence": "medium",
+        "summary": "Google Mobile Ads (AdMob) and Adjust are present. No consent SDK (CMP) and no code that writes IAB TCF consent keys was found. A custom or server-driven consent screen is possible.",
+        "data_types": [],
+        "sdk_ids": [
+          "adjust",
+          "google_mobile_ads"
+        ],
+        "call_site_count": 0,
+        "compliance": [
+          "MASWE-0078",
+          "GDPR-6(1)(a)",
+          "GDPR-7",
+          "TDDDG-25",
+          "BSI-O.Purp_3"
+        ]
+      },
+      {
+        "id": "sdk_identifier_access_without_consent",
+        "title": "SDK code that can read a device identifier, and no consent mechanism found",
+        "severity": "medium",
+        "confidence": "medium",
+        "summary": "Adjust contains code that can read the advertising ID (through reflection), reachable from app start-up. Potential TDDDG §25 issue.",
+        "data_types": [
+          "identifiers.other"
+        ],
+        "sdk_ids": [
+          "adjust"
+        ],
+        "call_site_count": 1,
+        "compliance": [
+          "TDDDG-25",
+          "MASWE-0078",
+          "BSI-O.Purp_4"
+        ]
+      },
+      {
+        "id": "non_resettable_identifier",
+        "title": "Code that can read non-resettable device identifiers",
+        "severity": "medium",
+        "confidence": "medium",
+        "summary": "Braze contains code that can read ANDROID_ID. One more site (IMEI or device ID, unattributed code) is left out because the required permission is not declared. Google recommends resettable identifiers for tracking.",
+        "data_types": [
+          "identifiers.other"
+        ],
+        "sdk_ids": [
+          "braze"
+        ],
+        "call_site_count": 1,
+        "compliance": [
+          "MASWE-0068",
+          "GDPR-4(1)"
+        ]
+      },
+      {
+        "id": "sdk_collection_default_on",
+        "title": "SDK data collection left at its documented default (on)",
+        "severity": "low",
+        "confidence": "medium",
+        "summary": "Firebase Crashlytics documents automatic collection of crash reports; firebase_crashlytics_collection_enabled is not set.",
+        "data_types": [
+          "app_performance.crash_logs",
+          "identifiers.other"
+        ],
+        "sdk_ids": [
+          "firebase_crashlytics"
+        ],
+        "call_site_count": 0,
+        "compliance": [
+          "MASWE-0071",
+          "GDPR-25",
+          "BSI-O.Purp_7"
+        ]
+      },
+      {
+        "id": "sdk_sink_with_app_data",
+        "title": "App contains code that can pass data to an analytics SDK",
+        "severity": "medium",
+        "confidence": "medium",
+        "summary": "App code contains a call to FirebaseAnalytics.setUserId. Check which value it can pass.",
+        "data_types": [
+          "personal.personal_identifiers"
+        ],
+        "sdk_ids": [
+          "firebase_analytics"
+        ],
+        "call_site_count": 1,
+        "compliance": [
+          "MASTG-TEST-0318",
+          "BSI-O.Purp_8"
+        ]
+      }
+    ],
+    "compliance_refs": {
+      "BSI-O.Purp_1": {
+        "framework": "BSI-TR-03161",
+        "display": "BSI TR-03161 O.Purp_1",
+        "title": "Disclose purposes and processing before installation",
+        "url": "https://www.bsi.bund.de/SharedDocs/Downloads/EN/BSI/Publications/TechGuidelines/TR03161/TR-03161-1.pdf"
+      },
+      "BSI-O.Purp_2": {
+        "framework": "BSI-TR-03161",
+        "display": "BSI TR-03161 O.Purp_2",
+        "title": "Collect only data that serves the legitimate purpose",
+        "url": "https://www.bsi.bund.de/SharedDocs/Downloads/EN/BSI/Publications/TechGuidelines/TR03161/TR-03161-1.pdf"
+      },
+      "BSI-O.Purp_3": {
+        "framework": "BSI-TR-03161",
+        "display": "BSI TR-03161 O.Purp_3",
+        "title": "Obtain active consent before collecting personal data",
+        "url": "https://www.bsi.bund.de/SharedDocs/Downloads/EN/BSI/Publications/TechGuidelines/TR03161/TR-03161-1.pdf"
+      },
+      "BSI-O.Purp_4": {
+        "framework": "BSI-TR-03161",
+        "display": "BSI TR-03161 O.Purp_4",
+        "title": "No collection without express consent",
+        "url": "https://www.bsi.bund.de/SharedDocs/Downloads/EN/BSI/Publications/TechGuidelines/TR03161/TR-03161-1.pdf"
+      },
+      "BSI-O.Purp_7": {
+        "framework": "BSI-TR-03161",
+        "display": "BSI TR-03161 O.Purp_7",
+        "title": "Third-party software: only necessary functions, others disabled",
+        "url": "https://www.bsi.bund.de/SharedDocs/Downloads/EN/BSI/Publications/TechGuidelines/TR03161/TR-03161-1.pdf"
+      },
+      "BSI-O.Purp_8": {
+        "framework": "BSI-TR-03161",
+        "display": "BSI TR-03161 O.Purp_8",
+        "title": "No sharing of sensitive data with third parties",
+        "url": "https://www.bsi.bund.de/SharedDocs/Downloads/EN/BSI/Publications/TechGuidelines/TR03161/TR-03161-1.pdf"
+      },
+      "GDPR-13": {
+        "framework": "GDPR",
+        "display": "GDPR Art. 13",
+        "title": "Information to be provided where personal data are collected from the data subject",
+        "url": "https://gdpr-info.eu/art-13-gdpr/"
+      },
+      "GDPR-25": {
+        "framework": "GDPR",
+        "display": "GDPR Art. 25",
+        "title": "Data protection by design and by default",
+        "url": "https://gdpr-info.eu/art-25-gdpr/"
+      },
+      "GDPR-4(1)": {
+        "framework": "GDPR",
+        "display": "GDPR Art. 4(1)",
+        "title": "Definitions: personal data",
+        "url": "https://gdpr-info.eu/art-4-gdpr/"
+      },
+      "GDPR-6(1)(a)": {
+        "framework": "GDPR",
+        "display": "GDPR Art. 6(1)(a)",
+        "title": "Lawfulness of processing: consent",
+        "url": "https://gdpr-info.eu/art-6-gdpr/"
+      },
+      "GDPR-7": {
+        "framework": "GDPR",
+        "display": "GDPR Art. 7",
+        "title": "Conditions for consent",
+        "url": "https://gdpr-info.eu/art-7-gdpr/"
+      },
+      "MASTG-TEST-0318": {
+        "framework": "MASTG",
+        "display": "MASTG-TEST-0318",
+        "title": "References to SDK APIs Known to Handle Sensitive User Data",
+        "url": "https://mas.owasp.org/MASTG/tests-beta/android/MASVS-PRIVACY/MASTG-TEST-0318/"
+      },
+      "MASWE-0068": {
+        "framework": "MASWE",
+        "display": "MASWE-0068",
+        "title": "Incorrect Use of Identifiers for User Tracking",
+        "url": "https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0068/"
+      },
+      "MASWE-0071": {
+        "framework": "MASWE",
+        "display": "MASWE-0071",
+        "title": "Inadequate Defaults for Privacy Relevant Actions",
+        "url": "https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0071/"
+      },
+      "MASWE-0073": {
+        "framework": "MASWE",
+        "display": "MASWE-0073",
+        "title": "Inadequate Data Collection Declarations",
+        "url": "https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0073/"
+      },
+      "MASWE-0078": {
+        "framework": "MASWE",
+        "display": "MASWE-0078",
+        "title": "Inadequate or Ambiguous User Consent Mechanisms",
+        "url": "https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0078/"
+      },
+      "TDDDG-25": {
+        "framework": "TDDDG",
+        "display": "TDDDG §25",
+        "title": "Consent for storing or reading information on the end device",
+        "url": "https://www.gesetze-im-internet.de/ttdsg/__25.html"
+      }
+    },
+    "coverage": {
+      "obfuscation_level": "light",
+      "classes_total": 18234,
+      "classes_obfuscated": 4120,
+      "secondary_code": [],
+      "code_outside_dex": [],
+      "provider_reads_unresolved": 4,
+      "notes": [
+        "Code loaded at runtime (from assets or downloads) and native code are not analysed.",
+        "SDK attribution covers the curated SDK list only; other third-party code is shown by package name."
+      ]
+    },
+    "truncated": false
+  }
+}

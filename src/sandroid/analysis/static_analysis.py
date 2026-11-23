@@ -897,8 +897,9 @@ class StaticAnalysis(DataGatherBase):
 
             logger.info(f"Static analysis completed successfully for {apk_name}")
 
+            apk_key = None
             if other_split_sha256s is not None:
-                self._record_in_apk_cache(
+                apk_key = self._record_in_apk_cache(
                     str(analysed_apk),
                     other_split_sha256s,
                     analysis_results,
@@ -906,6 +907,7 @@ class StaticAnalysis(DataGatherBase):
                     security_result_file_name,
                     options,
                 )
+            self._emit_timeline_line(apk_key, analysis_results, options)
 
             # Calculate analysis duration
             duration = time.time() - start_time
@@ -1102,8 +1104,12 @@ class StaticAnalysis(DataGatherBase):
         result_file: str | None,
         security_result_file: str | None,
         options: dict | None = None,
-    ) -> None:
-        """Record this run in the APK cache's meta.json (best effort)."""
+    ) -> str | None:
+        """Record this run in the APK cache's meta.json (best effort).
+
+        Returns:
+            The APK cache key, or ``None`` when nothing was recorded.
+        """
         try:
             import hashlib
 
@@ -1114,7 +1120,7 @@ class StaticAnalysis(DataGatherBase):
 
             cache = self._apk_cache()
             if not cache.enabled:
-                return
+                return None
             md5 = hashlib.md5(usedforsecurity=False)
             with open(apk_file_path, "rb") as handle:
                 for chunk in iter(lambda: handle.read(1 << 20), b""):
@@ -1133,8 +1139,56 @@ class StaticAnalysis(DataGatherBase):
             )
             if key:
                 logger.debug(f"Recorded Insight result in APK cache entry {key}")
+            return key
         except Exception as e:
             logger.debug(f"Recording Insight result in APK cache failed: {e}")
+            return None
+
+    def _emit_timeline_line(
+        self, apk_key: str | None, analysis_results: dict, options: dict | None
+    ) -> None:
+        """A ``static/insight`` timeline line for this run (best effort).
+
+        Reports find the run's cached static privacy summary through its
+        ``data.apk_key``. A failure here never fails the analysis.
+        """
+        try:
+            from sandroid.core import timeline
+            from sandroid.services.static_privacy import (
+                privacy_summary,
+                state_of_summary,
+            )
+
+            results = analysis_results if isinstance(analysis_results, dict) else {}
+            general = (results.get("apk_overview") or {}).get("general_info") or {}
+            package = general.get("package_name") or self.last_analysed_app
+            summary = privacy_summary(results)
+            state = state_of_summary(summary)[0] if summary else "not_analysed"
+            counts = (summary or {}).get("counts") if state == "analysed" else None
+            if state != "analysed":
+                privacy = "privacy not analysed" if not summary else f"privacy {state}"
+            elif counts and counts.get("rows"):
+                privacy = f"privacy: {counts['rows']} data types the code can access"
+            else:
+                privacy = "privacy: no data types found by static analysis"
+            timeline.emit(
+                "static",
+                "insight",
+                summary=f"static analysis of {package or 'the APK'} ({privacy})",
+                actor="sandroid",
+                pkg=package or None,
+                data={
+                    "apk_key": apk_key,
+                    "package": package,
+                    "version_code": general.get("android_version_code"),
+                    "insight_version": _insight_version(),
+                    "profile": (options or {}).get("profile"),
+                    "privacy_analysed": state == "analysed",
+                    "privacy_counts": counts,
+                },
+            )
+        except Exception as e:
+            logger.debug(f"Static analysis timeline line failed: {e}")
 
     def _summary_line(self, security_file: str | None, results_dir: str) -> str:
         """Findings count and where the results are (N6-V6: they appeared

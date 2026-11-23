@@ -2714,11 +2714,27 @@ def security_findings_text(found: Any) -> str | None:
     return f"{text} ({detail})" if detail else text
 
 
+def _safe_privacy_summary(results: dict[str, Any]) -> dict[str, Any] | None:
+    """:func:`~sandroid.services.static_privacy.privacy_summary`, isolated:
+    any failure there is ``None`` (not analysed), never a lost record.
+    """
+    try:
+        from sandroid.services.static_privacy import privacy_summary
+
+        return privacy_summary(results)
+    except Exception:
+        logger.debug("static privacy summary failed", exc_info=True)
+        return None
+
+
 def _insight_summary(results: dict[str, Any]) -> dict[str, Any]:
     """The small, lens-relevant subset of Insight results kept in meta.json.
 
     APKiD file names are reduced to the part after ``!`` (the entry inside
     the APK) and every other absolute path is scrubbed (:func:`scrub_paths`).
+    ``privacy_analysis`` is the capped static privacy summary, ``None`` when
+    the run has no privacy section (an Insight without the layer, or the
+    module switched off).
     """
     apkid = _as_dict(results.get("apkid_analysis"))
     apkid = {k: v for k, v in apkid.items() if k != "raw_output"}
@@ -2758,6 +2774,7 @@ def _insight_summary(results: dict[str, Any]) -> dict[str, Any]:
                 "native_libs": overview.get("native_libs", []),
                 "cross_platform_framework": overview.get("cross_platform_framework"),
             },
+            "privacy_analysis": _safe_privacy_summary(results),
         }
     )
 
@@ -2775,6 +2792,16 @@ def insight_protections(insight: Any) -> list[dict[str, Any]]:
     return _pick(tracker.get("detected_protections"), _PROTECTION_KEEP) + _pick(
         insight.get("detected_protections"), _PROTECTION_KEEP
     )
+
+
+def _privacy_layer_installed() -> bool:
+    """The installed Insight has the static privacy layer (never raises)."""
+    try:
+        from sandroid.services.static_privacy import insight_has_privacy_layer
+
+        return insight_has_privacy_layer()
+    except Exception:
+        return False
 
 
 def record_insight_result(
@@ -2813,6 +2840,10 @@ def record_insight_result(
             analysed), or keeps the previous run's tracker summary for the
             same APK when that run analysed trackers (marked
             ``insight.trackers_from_previous_run``).
+
+    ``insight.privacy_layer`` records whether the installed Insight had the
+    static privacy layer: with it and no ``summary.privacy_analysis`` the
+    module was switched off in that run.
 
     Returns:
         The entry key, or ``None`` when nothing was recorded (never raises).
@@ -2864,6 +2895,7 @@ def record_insight_result(
                 "options": insight_options,
                 "trackers_from_previous_run": trackers_from_previous,
                 "security_findings": security_findings(security_result_file),
+                "privacy_layer": _privacy_layer_installed(),
             }
         }
         if not existing.get("package"):
