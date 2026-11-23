@@ -4946,7 +4946,8 @@ async def test_a_row_with_only_own_reads_shows_with_n(monkeypatch) -> None:
         assert [str(c) for c in panel._cells(row)[2:]] == ["", "", ""]
         events = _plain(_tab(panel._inspector_for(row), "Events"))
         assert "OPEN" in events
-        assert "cat  ×2" in events
+        # The Events writer says its pid (fix/monitor-process-names).
+        assert "cat (pid 456)  ×2" in events
         await pilot.pause()
 
 
