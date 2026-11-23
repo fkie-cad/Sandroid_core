@@ -1498,7 +1498,7 @@ class FilesPanel(Widget):
         if touched and not self._follow.live:
             self._new_keys.update(touched)
         writes = self.activity.writes
-        if writes:
+        if writes or touched:
             wl = self._watchlist_or_none()
             if wl is not None and (wl.has_watches or wl.privacy_watching):
                 for key, when, _category in writes:
@@ -1506,6 +1506,12 @@ class FilesPanel(Widget):
                     if act is not None and (act.deleted or act.moved_to or act.is_dir):
                         continue  # gone again by the end of the batch
                     wl.note_write(key, when)
+                for key in touched:
+                    act = self.activity.paths.get(key)
+                    if act is not None and act.events and (act.deleted or act.moved_to):
+                        # Gone after an earlier batch's write armed its
+                        # auto-pull: that pull would find no file.
+                        wl.note_gone(key, act.events[-1].when)
         if touched:
             self._dirty = True
             self._refresh_inspector(touched)

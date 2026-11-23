@@ -44,8 +44,12 @@ file is pulled, versioned and diffed (``trigger: "auto"``). A database and
 its ``-wal``/``-journal`` are one group: the monitor folds companion writes
 onto the database row, and a pull always takes the companions along. A write
 to a file that only a ★ *pattern* covers adds that file to the watchlist
-first. There is no polling: with the monitor off nothing is tracked, and the
-lens says so. ``u``/``U`` pull by hand (``trigger: "manual"``).
+first. A delete or rename-away the monitor sees before the pull drops the
+pending pull (:meth:`WatchlistView.note_gone`), and a file gone by the time
+it is pulled is no error either (``watch_pull.KIND_ABSENT``, no timeline
+line): an atomic write's ``.bak`` lives for milliseconds. There is no
+polling: with the monitor off nothing is tracked, and the lens says so.
+``u``/``U`` pull by hand (``trigger: "manual"``).
 
 **Naming note** (also in ``spotlight_controller.py``): "Spotlight" is
 overloaded in this codebase. This module is about the *forensic* Spotlight
@@ -139,6 +143,9 @@ class _RowInfo:
     #: Type of the newest version's main file (``file_inspect.FileType``;
     #: ``None`` until a first pull).
     file_type: file_inspect.FileType | None = None
+    #: The state before a write made the row SETTLING: back to it when the
+    #: file is gone before its auto-pull (nothing was pulled).
+    settled_from: RowState | None = None
 
 
 #: SQLite files that belong to a database: pulled with it (a WAL-mode write
@@ -559,10 +566,53 @@ class WatchlistView(Widget):
         self._auto_timers[path] = (new_timer, first)
         info = self._rows[path]
         if info.state is not RowState.SETTLING:
+            info.settled_from = info.state
             info.state = RowState.SETTLING
             info.detail = f"Write seen {when:%H:%M:%S} — pulling when it settles…"
             self._changed([path])
         return True
+
+    def note_gone(self, path: str, when: datetime | None = None) -> bool:
+        """The monitor saw ``path`` deleted or renamed away: drop its armed
+        auto-pull (it would only find no file, e.g. an atomic write's
+        ``.bak``). A later write arms a new one. The exact path only: a
+        database's ``-journal`` going away is no reason to skip the
+        database. Returns True if a pending pull was dropped.
+        """
+        path = canonical_device_path(path)
+        if path not in self._auto_timers:
+            return False
+        self._cancel_auto(path)
+        if path in self._pulling:
+            return True  # that pull's outcome updates the row
+        when = when or datetime.now()
+        self._apply_gone(
+            path,
+            f"Deleted or moved away on the device at {when:%H:%M:%S}, before "
+            "the auto-pull; nothing pulled.",
+        )
+        return True
+
+    def _apply_gone(self, path: str, detail: str) -> None:
+        """Main thread: an automatic pull of ``path`` has nothing to pull
+        (gone from the device). No error: the row goes back to what it
+        showed before the write (the newest version stays the newest).
+        """
+        self._pulling.discard(path)
+        self._toast_check.discard(path)
+        info = self._rows.get(path)
+        if info is None:
+            return  # a privacy auto-watch path (no row)
+        if path in self._auto_timers:
+            return  # written again: the pending auto-pull follows (SETTLING)
+        if info.state is RowState.SETTLING:
+            before = info.settled_from
+            if before in (None, RowState.SETTLING, RowState.ERROR):
+                before = RowState.UNCHANGED if info.version else RowState.NEVER_PULLED
+            info.state = before
+        info.settled_from = None
+        info.detail = detail
+        self._changed([path])
 
     @property
     def pending_auto(self) -> list[str]:
@@ -826,7 +876,18 @@ class WatchlistView(Widget):
         if outcome.quicklook:
             return
         if outcome.kind == watch_pull.KIND_ABSENT:
-            self._pulling.discard(path)
+            if outcome.trigger.startswith("rewind-"):
+                self._pulling.discard(path)
+            elif outcome.trigger == "session-start":
+                self._apply_gone(
+                    path, "Not on the device at the session start; nothing pulled."
+                )
+            else:
+                self._apply_gone(
+                    path,
+                    f"Gone before the auto-pull at {datetime.now():%H:%M:%S} "
+                    "(deleted or moved away on the device); nothing pulled.",
+                )
         elif outcome.kind == watch_pull.KIND_ERROR:
             self._apply_pull_result(path, RowState.ERROR, outcome.error, None)
         elif outcome.kind == watch_pull.KIND_CHECK:

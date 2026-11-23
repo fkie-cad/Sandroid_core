@@ -3039,6 +3039,35 @@ async def test_a_live_database_with_a_deleted_journal_is_not_now_deleted() -> No
 
 
 @pytest.mark.asyncio
+async def test_a_delete_in_a_later_batch_drops_the_pending_auto_pull() -> None:
+    """E2E (com.weather.Weather): the write and the delete of a short-lived
+    file came in different monitor batches, so the auto-pull ran and found
+    no file. A delete or rename-away in a later batch drops it; a write
+    after that arms a new one.
+    """
+    get_forensic_service().add_spotlight_file(PREFS)
+    app = _Harness()
+    async with app.run_test() as pilot:
+        panel = app.query_one(FilesPanel)
+        await pilot.pause()
+        wl = panel.watchlist
+        panel.ingest(_items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=T0)
+        assert wl.pending_auto == [PREFS]
+        later = T0 + timedelta(milliseconds=40)
+        panel.ingest(_items(_fse("FSE_DELETE", PREFS)), now=later)
+        assert wl.pending_auto == []
+        assert wl.rows[PREFS].state is RowState.NEVER_PULLED
+        # SharedPreferences: the .xml renamed to .xml.bak, then written anew.
+        panel.ingest(_items(_fse("FSE_CREATE_FILE", PREFS)), now=later)
+        assert wl.pending_auto == [PREFS]
+        panel.ingest(_items(_fse("FSE_RENAME", PREFS, PREFS + ".bak")), now=later)
+        assert wl.pending_auto == []
+        panel.ingest(_items(_fse("FSE_CREATE_FILE", PREFS)), now=later)
+        assert wl.pending_auto == [PREFS]
+        wl.note_gone(PREFS)
+
+
+@pytest.mark.asyncio
 async def test_a_restart_before_a_files_first_event_shows_in_its_events() -> None:
     """L1: ``places.sqlite-shm`` first touched after a restart showed the
     mark before it but not the restart line.

@@ -50,9 +50,22 @@ SQLITE_COMPANIONS = watchlist_store.SQLITE_COMPANIONS
 #: Outcome kinds of :func:`pull_version` / :func:`pull_quicklook`.
 KIND_VERSION = "version"  #: a new version was kept
 KIND_CHECK = "check"  #: no change: one checks.jsonl line, no copy
-KIND_ABSENT = "absent"  #: (Rewind only) the file is not on the device
+#: The file is not on the device: a Rewind role, or an automatic pull
+#: (:data:`AUTOMATIC_TRIGGERS`) of a file gone again before the pull.
+KIND_ABSENT = "absent"
 KIND_QUICKLOOK = "quicklook"  #: the quick-look copy was replaced
 KIND_ERROR = "error"  #: the pull failed (nothing kept)
+
+#: Pulls Sandroid starts on its own (auto-pull on change, privacy
+#: auto-watch, session-start baseline). A file such a pull no longer finds
+#: (an atomic write's ``.bak`` / ``.tmp``, a file deleted or renamed away
+#: within the quiet period) is a fact, not a failure: a ``KIND_ABSENT``
+#: outcome and no timeline line. A pull someone asked for (``manual``,
+#: ``watch``, ``ai``, the quick look) still reports it, in plain words.
+AUTOMATIC_TRIGGERS = frozenset({"auto", "privacy", "session-start"})
+
+#: The error / row text of a pull that found no file on the device.
+NOT_ON_DEVICE = "not on the device (deleted or moved away); nothing pulled"
 
 #: The row text of a kept version whose content did not change.
 BYTES_ONLY_DETAIL = "Bytes changed (kept as a version), but no change in the content."
@@ -346,6 +359,15 @@ def _says_missing(error: str) -> bool:
     return any(w in text for w in ("no such file", "does not exist", "file not found"))
 
 
+def _not_on_device(error: str, path: str, device: dict[str, dict]) -> bool:
+    """A failed pull of ``path`` found no file: adb says so, or the device
+    facts taken before the pull have other members (a companion) but not
+    the file itself. Empty facts alone prove nothing: they are also what a
+    failed stat (device gone, adb hiccup) returns.
+    """
+    return _says_missing(error) or bool(device and path not in device)
+
+
 def acquisition_record(
     path: str,
     current: Path,
@@ -480,6 +502,7 @@ def timeline_pull(
     error: str | None = None,
     actor: str | None = None,
     dev: str | None = None,
+    absent: bool = False,
 ) -> int | None:
     """A ``files/pull`` session-timeline line (never raises).
 
@@ -487,7 +510,8 @@ def timeline_pull(
     the first version) with its sha256; the diff itself is never copied.
     ``actor``: who asked (``"ai"`` for the AI tools; default ``"user"`` for
     a manual pull or quick look, else ``"sandroid"``). ``dev``: the device
-    (default: this thread's adb target).
+    (default: this thread's adb target). ``absent``: the file is not on the
+    device (``not on the device · <rel>`` instead of ``pull failed``).
     """
     try:
         from sandroid.core.timeline import get_timeline
@@ -526,6 +550,10 @@ def timeline_pull(
             else:
                 state = "changed" if changed else "no content change"
             summary = f"pulled {short} {rel} ({state})"
+        elif absent:
+            data["error"] = (error or "not on the device")[:500]
+            data["absent"] = True
+            summary = f"not on the device · {rel}"
         else:
             data["error"] = (error or "pull failed")[:500]
             summary = f"pull failed · {rel}"
@@ -736,7 +764,9 @@ def pull_version(
         event_time: When the change was seen (auto-pulls): the record's
             ``trigger_event_at`` and the time the active mark is taken at.
         rewind: ``{role, rec_id, run}`` of a Rewind role pull; a missing
-            file is then an ``absent`` outcome, not an error.
+            file is then an ``absent`` outcome, not an error (as for an
+            automatic trigger, :data:`AUTOMATIC_TRIGGERS`, which writes no
+            timeline line for it).
         active_mark: The label to record: a ``mark_entry`` dict, a callable
             ``when -> dict | None``, or ``None`` for the session timeline's
             labels (:func:`session_mark_at`).
@@ -832,11 +862,13 @@ def _pull_version_locked(
 
     current = watchlist_store.reset_current(path)
     current_main = current / basename
-    if rewind is not None:
+    automatic = rewind is None and trigger in AUTOMATIC_TRIGGERS
+    if rewind is not None or automatic:
         from sandroid.core.adb_utils import quiet_adb_warnings
 
         # A Rewind role may find no file (a file new in the recording has no
-        # Before, a deleted one no After): expected, so adb's "failed to
+        # Before, a deleted one no After), an automatic pull a file gone
+        # again (an atomic write's .bak): expected, so adb's "failed to
         # stat" is no WARNING. Real failures are logged below.
         with quiet_adb_warnings():
             result = access.pull_file(path, str(current_main))
@@ -844,13 +876,10 @@ def _pull_version_locked(
         result = access.pull_file(path, str(current_main))
     if not result.success:
         error = result.error or "Pull failed"
-        if rewind is not None and (
-            _says_missing(error) or (device and path not in device)
-        ):
+        missing = _not_on_device(error, path, device)
+        if rewind is not None and missing:
             # Not on the device (a new file at the start point, a deleted
-            # one after): a fact of the role, not an error. Empty facts
-            # alone prove nothing: they are also what a failed stat (device
-            # gone, adb hiccup) returns.
+            # one after): a fact of the role, not an error.
             logger.info(
                 f"Rewind: {path} is not on the device for "
                 f"{rewind.get('role')} (new or deleted in the recording)"
@@ -858,17 +887,35 @@ def _pull_version_locked(
             watchlist_store.discard_current(path)
             timeline_pull(
                 path, trigger, ok=True, error="not on the device", actor=actor,
-                dev=serial,
+                dev=serial, absent=True,
             )  # fmt: skip
             return PullOutcome(path, KIND_ABSENT, trigger, actor, serial=serial)
+        if automatic and missing:
+            # Written, then deleted or renamed away before the pull: nothing
+            # to keep, and no timeline line (the monitor's own lines show
+            # the create and the delete).
+            logger.debug(f"Watch pull ({trigger}): {path} gone before the pull")
+            watchlist_store.discard_current(path)
+            return PullOutcome(
+                path, KIND_ABSENT, trigger, actor, detail=NOT_ON_DEVICE,
+                serial=serial,
+            )  # fmt: skip
         if rewind is not None:
             logger.warning(
                 f"Rewind: pulling {path} for {rewind.get('role')} failed: {error}"
             )
+        elif automatic and "not found" in error.lower():
+            # quiet_adb_warnings made the service log this one at debug
+            # ("error: device 'x' not found"): a real failure, warn here.
+            logger.warning(f"Watch pull ({trigger}) of {path} failed: {error}")
         watchlist_store.discard_current(path)
         timeline_pull(
-            path, trigger, ok=False, error=result.error, actor=actor, dev=serial
-        )
+            path, trigger, ok=False, error=result.error, actor=actor, dev=serial,
+            absent=missing,
+        )  # fmt: skip
+        if missing:
+            # Asked for (manual, watch, ai): the answer, in plain words.
+            error = NOT_ON_DEVICE
         return PullOutcome(
             path, KIND_ERROR, trigger, actor, detail=error, serial=serial
         )
@@ -1050,9 +1097,15 @@ def _pull_quicklook_locked(
     serial = _serial(access)
     basename = os.path.basename(path.rstrip("/")) or "pulled_file"
 
-    def failed(error: str) -> PullOutcome:
+    def failed(error: str, absent_error: str | None = None) -> PullOutcome:
+        """``absent_error``: adb's words for a file not on the device (the
+        timeline line keeps them; the outcome says :data:`NOT_ON_DEVICE`).
+        """
         watchlist_store.discard_quicklook_staging(path)
-        timeline_pull(path, trigger, ok=False, error=error, actor=actor, dev=serial)
+        timeline_pull(
+            path, trigger, ok=False, error=absent_error or error, actor=actor,
+            dev=serial, absent=absent_error is not None,
+        )  # fmt: skip
         return PullOutcome(
             path, KIND_ERROR, trigger, actor, detail=error, serial=serial
         )
@@ -1071,7 +1124,10 @@ def _pull_quicklook_locked(
     main = staging / basename
     result = access.pull_file(path, str(main))
     if not result.success:
-        return failed(result.error or "Pull failed")
+        error = result.error or "Pull failed"
+        if _not_on_device(error, path, device):
+            return failed(NOT_ON_DEVICE, absent_error=error)
+        return failed(error)
     pulled = _pull_companions(access, path, main, device)
     stop = _stopped(access)
     if stop:
@@ -1103,12 +1159,14 @@ def _pull_quicklook_locked(
 
 
 __all__ = [
+    "AUTOMATIC_TRIGGERS",
     "BYTES_ONLY_DETAIL",
     "KIND_ABSENT",
     "KIND_CHECK",
     "KIND_ERROR",
     "KIND_QUICKLOOK",
     "KIND_VERSION",
+    "NOT_ON_DEVICE",
     "SQLITE_COMPANIONS",
     "PullAccess",
     "PullOutcome",

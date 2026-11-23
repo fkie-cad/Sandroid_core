@@ -552,10 +552,12 @@ def detect_adb_pull_error(output: str, error: str) -> str | None:
         Short error description, or ``None`` when no error detected.
     """
     combined = str(output) + str(error)
-    if "failed to stat remote object" in combined:
-        return "File not found on device"
+    # Before "failed to stat": adb says "failed to stat remote object 'x':
+    # Permission denied" for a file it may not read -- not a missing file.
     if "Permission denied" in combined:
         return "Permission denied"
+    if "failed to stat remote object" in combined:
+        return "File not found on device"
     if "error:" in combined.lower():
         return combined.strip()
     return None

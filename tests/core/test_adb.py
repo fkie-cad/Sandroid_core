@@ -503,3 +503,20 @@ def test_selinux_file_context_chatter_is_not_an_adb_warning():
     assert is_adb_error_actionable(chatter) is False
     assert is_adb_error_actionable(chatter + "chmod: x: Permission denied") is True
     assert is_adb_error_actionable("/data/x/file_contexts: Permission denied")
+
+
+def test_a_pull_denied_by_permission_is_not_a_missing_file() -> None:
+    """A file adb may not read ("failed to stat remote object 'x':
+    Permission denied") was "File not found on device", which the watch
+    pull treats as a vanished file (no error for an auto-pull).
+    """
+    from sandroid.core.adb_utils import detect_adb_pull_error
+
+    stat = "adb: error: failed to stat remote object '/data/data/x/a.xml'"
+    assert detect_adb_pull_error("", f"{stat}: Permission denied") == (
+        "Permission denied"
+    )
+    assert detect_adb_pull_error("", f"{stat}: No such file or directory") == (
+        "File not found on device"
+    )
+    assert detect_adb_pull_error("1 file pulled", "") is None

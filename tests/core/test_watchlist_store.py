@@ -628,8 +628,85 @@ class TestPullCore:
         assert absent.role_result == ("absent", None)
         failed = watch_pull.pull_version(CORE_PATH, access=device.access())
         assert failed.kind == "error"
-        assert "No such file" in failed.error
+        assert failed.error == watch_pull.NOT_ON_DEVICE
         assert not (watchlist_store.row_dir(CORE_PATH) / ".current").exists()
+
+    def test_a_manual_pull_of_a_missing_file_says_not_on_the_device(self):
+        """Asked for: still an answer (an error outcome, a warn line), in
+        plain words instead of "pull failed"; adb's words stay in the data.
+        """
+        from sandroid.core import timeline, watch_pull
+
+        device = _Device({})
+        rewind = {"role": "after", "rec_id": "r", "run": 1}
+        with timeline.capture() as lines:
+            manual = watch_pull.pull_version(CORE_PATH, access=device.access())
+            look = watch_pull.pull_quicklook(CORE_PATH, access=device.access())
+            watch_pull.pull_version(
+                CORE_PATH, access=device.access(), trigger="rewind-after",
+                rewind=rewind,
+            )  # fmt: skip
+        assert (manual.kind, manual.error) == ("error", watch_pull.NOT_ON_DEVICE)
+        assert (look.kind, look.error) == ("error", watch_pull.NOT_ON_DEVICE)
+        rel = "shared_prefs/p.xml"
+        assert [(ln["summary"], ln["level"]) for ln in lines] == [
+            (f"not on the device · {rel}", "warn"),
+            (f"not on the device · {rel}", "warn"),
+            # Rewind's absent role: a fact, info (it said "pull failed").
+            (f"not on the device · {rel}", "info"),
+        ]
+        assert "No such file" in lines[0]["data"]["error"]
+        assert lines[0]["data"]["absent"] is True
+
+    @pytest.mark.parametrize("trigger", ["auto", "privacy", "session-start"])
+    def test_a_file_gone_before_an_automatic_pull_is_no_error(self, trigger, caplog):
+        """E2E (com.weather.Weather): SharedPreferences' ``<name>.xml.bak``
+        is renamed in and deleted within milliseconds; the auto-pull found
+        it gone and wrote a "pull failed" warn line every ~10 s. Gone is a
+        fact: an ``absent`` outcome, no timeline line, no WARNING.
+        """
+        import logging
+
+        from sandroid.core import timeline, watch_pull
+
+        path = CORE_PATH + ".bak"
+        heard: list = []
+        watchlist_store.subscribe_pulls(lambda p, o: heard.append(o))
+        with caplog.at_level(logging.DEBUG), timeline.capture() as lines:
+            outcome = watch_pull.pull_version(
+                path, access=_Device({}).access(), trigger=trigger
+            )
+        assert (outcome.kind, outcome.ok, outcome.error) == ("absent", True, None)
+        assert outcome.detail == watch_pull.NOT_ON_DEVICE
+        assert lines == []
+        assert heard == [outcome]  # the row still hears it
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert not (watchlist_store.row_dir(path) / ".current").exists()
+        assert watchlist_store.version_dirs(path) == []
+
+    @pytest.mark.parametrize(
+        "error",
+        ["error: device 'emulator-5560' not found", "Permission denied"],
+    )
+    def test_a_real_failure_of_an_automatic_pull_stays_an_error(self, error, caplog):
+        import logging
+
+        from sandroid.core import timeline, watch_pull
+
+        device = _Device({})
+        device.pull_file = lambda remote, local: type(
+            "R", (), {"success": False, "error": error}
+        )()
+        with caplog.at_level(logging.DEBUG), timeline.capture() as lines:
+            outcome = watch_pull.pull_version(
+                CORE_PATH, access=device.access(), trigger="auto"
+            )
+        assert (outcome.kind, outcome.error) == ("error", error)
+        ((summary, level),) = [(ln["summary"], ln["level"]) for ln in lines]
+        assert (summary, level) == ("pull failed · shared_prefs/p.xml", "warn")
+        if "not found" in error:
+            # quiet_adb_warnings held the service's warning back: ours.
+            assert [r for r in caplog.records if r.levelno >= logging.WARNING]
 
     def test_should_stop_keeps_nothing(self):
         from sandroid.core import watch_pull

@@ -238,6 +238,89 @@ def test_there_is_no_polling_auto_mode_any_more() -> None:
         assert not hasattr(WatchlistView, name)
 
 
+@pytest.mark.asyncio
+async def test_a_delete_seen_before_the_auto_pull_skips_it(monkeypatch) -> None:
+    """E2E (com.weather.Weather): a write armed the auto-pull, the delete
+    came in the next monitor batch, the pull then found no file and the
+    timeline said "pull failed". The delete drops the pending pull; the
+    row goes back to what it showed before the write, never ERROR.
+    """
+    content = {PREFS: "<map/>\n"}
+    calls: list[str] = []
+    monkeypatch.setattr(
+        FileExtractionService, "pull_file", _fake_pull_file(content, calls)
+    )
+    monkeypatch.setattr(WatchlistView, "_device_facts", _fake_device_facts(content))
+    get_forensic_service().add_spotlight_file(PREFS)
+    app = _Harness()
+    async with app.run_test() as pilot:
+        view = app.query_one(WatchlistView)
+        await pilot.pause()
+        assert view.note_gone(PREFS, T0) is False  # nothing pending
+        assert view.note_write(PREFS, T0)
+        assert view.note_gone(PREFS, T0)
+        assert view.pending_auto == []
+        assert view.rows[PREFS].state is RowState.NEVER_PULLED
+        assert "nothing pulled" in view.rows[PREFS].detail
+        await settle(pilot)
+        assert calls == []
+        # With a version: the row shows that version's state again.
+        view.pull([PREFS])
+        await until(pilot, lambda: view.rows[PREFS].state is RowState.BASELINE_ONLY)
+        view.note_write(PREFS, T0)
+        assert view.rows[PREFS].state is RowState.SETTLING
+        view.note_gone(PREFS, T0)
+        assert view.rows[PREFS].state is RowState.BASELINE_ONLY
+        # A database's -journal going away is no reason to skip the database.
+        view.note_write(PREFS, T0)
+        assert view.note_gone(f"{PREFS}-journal", T0) is False
+        assert view.pending_auto == [PREFS]
+        view.note_gone(PREFS, T0)
+
+
+@pytest.mark.asyncio
+async def test_an_auto_pull_of_a_vanished_file_is_no_error(monkeypatch) -> None:
+    """The delete was not seen in time (or never): the pull finds no file.
+    No ERROR row, no timeline line; a real failure is still an error.
+    """
+    from sandroid.core import timeline
+
+    content: dict[str, str] = {}
+    calls: list[str] = []
+    monkeypatch.setattr(
+        FileExtractionService, "pull_file", _fake_pull_file(content, calls)
+    )
+    monkeypatch.setattr(WatchlistView, "_device_facts", _fake_device_facts(content))
+    get_forensic_service().add_spotlight_file(PREFS)
+    app = _Harness()
+    with timeline.capture() as lines:
+        async with app.run_test() as pilot:
+            view = app.query_one(WatchlistView)
+            await pilot.pause()
+            assert view.note_write(PREFS, T0)
+            await until(pilot, lambda: calls == [PREFS] and not view.is_pulling(PREFS))
+            info = view.rows[PREFS]
+            assert info.state is RowState.NEVER_PULLED
+            assert info.detail.startswith("Gone before the auto-pull")
+            assert [ln for ln in lines if ln["src"] == "files"] == []
+
+            def _denied(self, remote_path, local_path, compute_hash=False):
+                calls.append(remote_path)
+                return ExtractionResult(
+                    remote_path, local_path, False, error="Permission denied"
+                )
+
+            monkeypatch.setattr(FileExtractionService, "pull_file", _denied)
+            view.note_write(PREFS, T0)
+            await until(pilot, lambda: view.rows[PREFS].state is RowState.ERROR)
+            assert view.rows[PREFS].detail == "Permission denied"
+            (line,) = [ln for ln in lines if ln["src"] == "files"]
+            assert (line["summary"], line["level"]) == (
+                "pull failed · shared_prefs/p.xml",
+                "warn",
+            )
+
+
 def test_parse_device_facts_reads_stat_and_sha256sum() -> None:
     digest = "a" * 64
     out = (
