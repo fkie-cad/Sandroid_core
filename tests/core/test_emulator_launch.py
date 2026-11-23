@@ -1150,6 +1150,49 @@ def test_tui_launch_failure_is_logged_not_raised(env):
     assert dm.switched == []
 
 
+def test_tui_restart_reports_ready_and_can_skip_remembering(env):
+    """The Identity lens's cold restart: ``on_ready(True)`` after the boot,
+    its one-off options are not remembered as the AVD's.
+    """
+    adb = env["adb"]
+    adb.add("emulator-5556", avd="Pixel")
+    env["on_spawn"] = lambda command: adb.add("emulator-5556", avd="Pixel")
+    emu.remember_launch("Pixel", emu.AvdLaunchOptions(boot="normal"))
+    dm, logs = _Dm(active=type("D", (), {"serial": "emulator-5556"})()), []
+    controller = _controller(dm, logs)
+    _inline(controller)
+    ready, launched = [], []
+    controller.restart_emulator(
+        "emulator-5556",
+        emu.AvdLaunchOptions(boot="cold"),
+        on_done=lambda ok, msg: launched.append(ok),
+        on_ready=ready.append,
+        remember=False,
+    )
+    assert launched == [True]
+    assert ready == [True]
+    assert "-no-snapshot-load" in env["spawned"][-1]
+    assert emu.remembered_options("Pixel").boot == "normal"
+
+
+def test_tui_restart_reports_not_ready_when_the_launch_fails(env):
+    adb = env["adb"]
+    adb.add("emulator-5556", avd="Pixel")
+    env["startup"] = [(False, "PANIC: broken")]
+    dm, logs = _Dm(), []
+    controller = _controller(dm, logs)
+    _inline(controller)
+    ready, launched = [], []
+    controller.restart_emulator(
+        "emulator-5556",
+        on_done=lambda ok, msg: launched.append((ok, msg)),
+        on_ready=ready.append,
+    )
+    assert ready == [False]
+    assert launched
+    assert launched[0][0] is False
+
+
 # -- boot waiters: cancel on stop/restart, keep waiting after the timeout ----
 
 

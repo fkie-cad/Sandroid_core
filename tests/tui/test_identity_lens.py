@@ -59,6 +59,8 @@ class FakeIdentity:
         self.applied: list[tuple] = []
         self.verified: list[str] = []
         self.disruptive = False
+        #: SIM values wait for an emulator start (the phone number).
+        self.sim_waiting = False
         self.block: threading.Event | None = None
         #: What ``last_apply`` answers (the service keeps every apply/verify).
         self.times: tuple[float, float] | None = None
@@ -140,9 +142,13 @@ class FakeIdentity:
         steps = []
         if self.disruptive:
             steps.append(Step("locale", "framework", "de-DE"))
-        return IdentityPlan(
-            SERIAL, (PKG,), self.profile.id, FP, steps, self._infos(over)
-        )
+        infos = self._infos(over)
+        if self.sim_waiting and over is None:
+            phone = infos["phone_number"]
+            phone.status = "pending"
+            phone.reason = identity_mod.NEEDS_EMULATOR_START
+            phone.current = "+15551234567"
+        return IdentityPlan(SERIAL, (PKG,), self.profile.id, FP, steps, infos)
 
     # device
     def plan(self, serial, package=None, **_kw):
@@ -677,7 +683,7 @@ async def test_regenerate_asks_first(fakes) -> None:
 
 
 async def test_apply_runs_in_a_worker_and_asks_before_a_restart(fakes) -> None:
-    from sandroid.tui.modals.selection_modal import SelectionModal
+    SelectionModal = il.ApplyLevelModal
 
     fakes.ident.disruptive = True
     app = _app()
@@ -705,7 +711,7 @@ async def test_apply_runs_in_a_worker_and_asks_before_a_restart(fakes) -> None:
         assert threads
         assert threads[0] != ui_thread
         assert fakes.ident.applied == []
-        await pilot.press("enter")  # "Restart Android & apply"
+        await pilot.press("enter")  # "Restart Android and apply" (the default)
         await until(pilot, lambda: fakes.ident.applied)
         assert fakes.ident.applied == [(SERIAL, PKG, True)]
         await until(pilot, lambda: _cell(lens, "android_id", "status") == "verified")
@@ -1177,3 +1183,289 @@ async def test_w_needs_a_world_section_and_an_emulator(fakes, monkeypatch) -> No
         monkeypatch.setattr(il, "_target_serial", lambda: "R58M")
         await pilot.press("W")
         await until(pilot, lambda: any("emulators only" in m for m in _messages(app)))
+
+
+# --------------------------------------------------------------------------
+# apply levels (space): emulator restart / Android restart / no restart
+# --------------------------------------------------------------------------
+
+
+def _vi(vid, label, status="pending", reason="", current="", rendered="new"):
+    return identity_mod.ValueInfo(
+        vid,
+        vid,
+        label,
+        vid,
+        "native",
+        "none",
+        "",
+        "",
+        status=status,
+        reason=reason,
+        current=current,
+        rendered=rendered,
+    )
+
+
+def _levels_plan(*, framework=False, live=False, sim=False, verified=3, recovery=False):
+    infos = {f"v{n}": _vi(f"v{n}", f"V{n}", "verified") for n in range(verified)}
+    steps = []
+    if framework:
+        infos["locale"] = _vi("locale", "Locale", current="en-US", rendered="de-DE")
+        steps.append(Step("locale", "framework", "de-DE"))
+    if live:
+        infos["device_name"] = _vi(
+            "device_name", "Device name", current="Pixel", rendered="Maras Pixel"
+        )
+        steps.append(Step("device_name", "none", "Maras Pixel"))
+    if sim:
+        infos["phone_number"] = _vi(
+            "phone_number",
+            "Phone number",
+            reason=identity_mod.NEEDS_EMULATOR_START,
+            current="+15551234567",
+            rendered="+4915206727018",
+        )
+    return IdentityPlan(SERIAL, (PKG,), "mara-de", FP, steps, infos, recovery=recovery)
+
+
+def _keys(choice) -> list[str]:
+    return [lv.key for lv in choice.levels]
+
+
+def test_levels_offer_only_what_adds_something() -> None:
+    def levels(restart=True, **kw):
+        return il.apply_levels(_levels_plan(**kw), can_restart_emulator=restart)
+
+    assert levels().levels == []  # nothing waits for a restart: apply directly
+    assert levels(live=True).levels == []
+    # Android restart only; "without restart" would change nothing.
+    only = levels(framework=True)
+    assert _keys(only) == ["android"]
+    assert only.default == 0
+    assert only.levels[0].complete
+    both = levels(framework=True, live=True)
+    assert _keys(both) == ["android", "live"]
+    assert both.levels[1].pending == ["Locale"]
+    assert both.common == ["Device name Pixel to Maras Pixel"]
+    # SIM values too: three levels, the emulator restart is the default.
+    full = levels(framework=True, live=True, sim=True)
+    assert _keys(full) == ["emulator", "android", "live"]
+    assert full.default == 0
+    assert full.levels[0].complete
+    assert full.levels[0].adds == [
+        "Phone number +15551234567 to +4915206727018",
+        "Locale en-US to de-DE",
+    ]
+    assert full.levels[1].pending == ["Phone number"]
+    assert full.levels[2].pending == ["Locale", "Phone number"]
+    # Sandroid cannot restart this emulator: no emulator level, nothing is
+    # complete, the most thorough level is the default.
+    no_emu = levels(restart=False, framework=True, live=True, sim=True)
+    assert _keys(no_emu) == ["android", "live"]
+    assert no_emu.default == 0
+    assert not no_emu.levels[0].complete
+    # SIM only.
+    assert _keys(levels(sim=True)) == ["emulator"]
+    assert levels(restart=False, sim=True, live=True).levels == []
+    # The default is the cheapest complete level.
+    assert levels(framework=True, sim=True, restart=True).default == 0
+    # An interrupted restart window is finished by an Android restart.
+    rec = levels(recovery=True)
+    assert _keys(rec) == ["android"]
+    assert "interrupted" in rec.levels[0].adds[0]
+
+
+def test_level_texts_compare_with_the_device_in_plain_words() -> None:
+    choice = il.apply_levels(
+        _levels_plan(framework=True, live=True, sim=True, verified=12),
+        can_restart_emulator=True,
+        emulator_note=il.COLD_RESTART_NOTE,
+    )
+    message = il.choice_message(choice)
+    assert message.startswith("12 values already set on the device.")
+    assert "Every option sets: Device name Pixel to Maras Pixel." in message
+    emulator = il.level_text(choice.levels[0]).plain
+    assert "Restart the emulator and apply" in emulator
+    assert "Phone number +15551234567 to +4915206727018" in emulator
+    assert "nothing stays pending" in emulator
+    assert "installed apps and their data stay" in emulator
+    android = il.level_text(choice.levels[1]).plain
+    assert "still pending: Phone number" in android
+    for text in (message, emulator, android):
+        assert not set(GLYPHS + "→·") & set(text)
+    one = il.choice_message(il.ApplyChoice(already_set=1))
+    assert one == "1 value already set on the device."
+
+
+def test_change_words_per_kind() -> None:
+    assert il.change_words(_vi("x", "Time zone", rendered="Europe/Berlin")) == (
+        "Time zone to Europe/Berlin"
+    )
+    same = _vi("x", "Locale", current="de-DE", rendered="de-DE")
+    assert il.change_words(same) == "Locale to de-DE"
+    contacts = _vi("contacts", "Contacts", current="2/3 on device", rendered="3 items")
+    assert il.change_words(contacts) == "Contacts 3 items, 2/3 on device now"
+    aid = identity_mod.ValueInfo(
+        "android_id",
+        "android_id",
+        "Android ID",
+        "AID",
+        "native",
+        "framework",
+        "",
+        "",
+        per_app={PKG: {"status": "pending"}, "other.app": {"status": "verified"}},
+    )
+    assert il.change_words(aid) == f"Android ID for {PKG}"
+    long = _vi("x", "Device name", current="a" * 60, rendered="b" * 60)
+    assert len(il.change_words(long)) < 70
+
+
+def test_pending_words_say_what_waits_for_which_restart() -> None:
+    emu = identity_mod.NEEDS_EMULATOR_START
+    infos = [
+        _vi("a", "A", reason=emu),
+        _vi("b", "B", reason=emu),
+        _vi("c", "C", reason=identity_mod.NEEDS_RESTART),
+        _vi("d", "D", reason=f"{identity_mod.NOT_RESTARTED}: busy"),
+        _vi("e", "E", reason="no target app yet"),  # not a restart
+        _vi("f", "F", status="verified"),
+    ]
+    assert il.pending_words(infos) == (
+        "2 pending until the emulator restarts, 2 pending until Android restarts"
+    )
+    assert il.pending_words(infos, short=True) == "4 pending until restarts"
+    assert il.pending_words(infos[:2], short=True) == "2 pending until emulator restart"
+    assert il.pending_words(infos[2:3], short=True) == "1 pending until Android restart"
+    assert il.pending_words(infos[4:]) == ""
+
+
+class FakeController:
+    """The DeviceController's restart, answering at once (UI thread)."""
+
+    def __init__(self, ok=True, message="restarted") -> None:
+        self.ok = ok
+        self.message = message
+        self.calls: list[tuple] = []
+
+    def restart_emulator(self, serial, options=None, *, on_done, on_ready, remember):
+        self.calls.append((serial, options, remember))
+        on_done(self.ok, self.message)
+        on_ready(self.ok)
+
+
+async def test_the_emulator_level_restarts_from_the_disk_then_applies(
+    fakes, monkeypatch
+) -> None:
+    fakes.ident.disruptive = True
+    fakes.ident.sim_waiting = True
+    order: list[str] = []
+    cold = object()
+    monkeypatch.setattr(
+        il, "_relaunch_info", lambda serial: (True, il.COLD_RESTART_NOTE, cold)
+    )
+    monkeypatch.setattr(il, "_flush_guest", lambda serial: order.append("sync"))
+    monkeypatch.setattr(
+        il, "_wait_prepared_after", lambda serial, before: order.append("prepared")
+    )
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        await _open_lens(app, pilot)
+        controller = FakeController()
+        app._device_controller = controller
+        await pilot.press("space")
+        await until(pilot, lambda: isinstance(app.screen, il.ApplyLevelModal))
+        modal = app.screen
+        assert [lv.key for lv in modal.choice.levels] == ["emulator", "android"]
+        options = modal.query_one("#apply-levels")
+        assert options.highlighted == 0  # the emulator restart sets everything
+        text = str(options.get_option_at_index(0).prompt)
+        assert "+15551234567 to " in text
+        assert "installed apps and their data stay" in text
+        await pilot.press("enter")
+        await until(pilot, lambda: fakes.ident.applied)
+        assert order[0] == "sync"
+        assert controller.calls == [(SERIAL, cold, False)]
+        assert "prepared" in order
+        assert fakes.ident.applied == [(SERIAL, PKG, True)]
+        await until(pilot, lambda: not il.apply_in_progress())
+
+
+async def test_a_failed_emulator_restart_is_reported_and_frees_the_lens(
+    fakes, monkeypatch
+) -> None:
+    fakes.ident.sim_waiting = True
+    monkeypatch.setattr(
+        il, "_relaunch_info", lambda serial: (True, il.COLD_RESTART_NOTE, object())
+    )
+    monkeypatch.setattr(il, "_flush_guest", lambda serial: None)
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        lens = await _open_lens(app, pilot)
+        app._device_controller = FakeController(ok=False, message="port busy")
+        await pilot.press("space")
+        await until(pilot, lambda: isinstance(app.screen, il.ApplyLevelModal))
+        await pilot.press("enter")
+        await until(pilot, lambda: any("port busy" in m for m in _messages(app)))
+        assert fakes.ident.applied == []
+        assert not lens._busy
+        assert not il.apply_in_progress()
+
+
+async def test_no_emulator_level_when_it_cannot_be_restarted(
+    fakes, monkeypatch
+) -> None:
+    fakes.ident.sim_waiting = True
+    monkeypatch.setattr(il, "_relaunch_info", lambda serial: (False, "", None))
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        await _open_lens(app, pilot)
+        await pilot.press("space")
+        # Nothing else waits for a restart: applied at once, no question.
+        await until(pilot, lambda: fakes.ident.applied)
+        assert fakes.ident.applied == [(SERIAL, PKG, None)]
+        assert not isinstance(app.screen, il.ApplyLevelModal)
+
+
+async def test_esc_and_cancel_close_the_level_dialog(fakes, monkeypatch) -> None:
+    fakes.ident.disruptive = True
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        lens = await _open_lens(app, pilot)
+        for keys in (["escape"], ["down", "enter"]):  # Esc; the Cancel option
+            await pilot.press("space")
+            await until(pilot, lambda: isinstance(app.screen, il.ApplyLevelModal))
+            await pilot.press(*keys)
+            await until(pilot, lambda: not isinstance(app.screen, il.ApplyLevelModal))
+            assert fakes.ident.applied == []
+            assert not lens._busy
+        assert "Apply cancelled." in _messages(app)
+
+
+async def test_apply_notice_and_header_say_what_is_pending(fakes) -> None:
+    emu = identity_mod.NEEDS_EMULATOR_START
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        lens = await _open_lens(app, pilot)
+        plan = fakes.ident._plan()
+        for vid in ("phone_number", "imsi"):
+            plan.infos[vid].status, plan.infos[vid].reason = "pending", emu
+        plan.infos["locale"].status = "pending"
+        plan.infos["locale"].reason = identity_mod.NEEDS_RESTART
+        lens._applied(PKG, plan)
+        await until(
+            pilot,
+            lambda: any(
+                "2 pending until the emulator restarts, 1 pending until Android "
+                "restarts." in m
+                for m in _messages(app)
+            ),
+        )
+        fakes.ident.statuses = lambda: list(plan.infos.values())
+        header = app.screen.query_one("#shell-header")
+        header.refresh_privacy_state()
+        assert header.privacy_text == "PRIVACY mara-de, 3 pending until restarts"
+        fakes.privacy.found = 2
+        header.refresh_privacy_state()
+        assert header.privacy_text == "PRIVACY 2/12 found, 3 pending until restarts"

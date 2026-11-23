@@ -282,6 +282,7 @@ class DeviceController:
         on_launched: Callable[[bool, str], Any] | None = None,
         meta: dict[str, Any] | None = None,
         remember: bool = True,
+        on_ready: Callable[[bool], Any] | None = None,
     ) -> Any:
         """Worker: launch (or restart) an emulator, wait for its boot, attach.
 
@@ -300,6 +301,9 @@ class DeviceController:
             meta: Launch-record meta of a new launch (e.g. ``persona_id``).
             remember: Remember the options for the AVD's next start (a
                 persona start does not: its snapshot is the persona's).
+            on_ready: UI-thread callback ``(ok)``: True once the emulator
+                booted and ``on_emulator_ready`` ran, False when it failed
+                to start, never finished booting or was stopped meanwhile.
 
         Returns:
             The :class:`~sandroid.core.emulator.EmulatorLaunch`, or ``None``
@@ -328,11 +332,13 @@ class DeviceController:
         except EmulatorLaunchError as e:
             say(self._log_error, f"Failed to start AVD: {e}")
             say(on_launched, False, str(e))
+            say(on_ready, False)
             return None
         except Exception as e:
             logger.exception("Emulator launch failed")
             say(self._log_error, f"Failed to start AVD: {type(e).__name__}: {e}")
             say(on_launched, False, f"{type(e).__name__}: {e}")
+            say(on_ready, False)
             return None
         if remember:
             emulator.remember_launch(launch.avd, launch.options)
@@ -345,17 +351,20 @@ class DeviceController:
         say(on_launched, True, msg)
 
         if not self._wait_for_boot(launch, say):
+            say(on_ready, False)
             return launch
         try:
             self._get_device_manager().refresh_devices(auto_select=False)
         except Exception:
             logger.debug("Device refresh after boot failed", exc_info=True)
         if self._stale(launch):
+            say(on_ready, False)
             return launch
         if self._on_emulator_ready is not None:
             say(self._on_emulator_ready, launch.serial, launch.avd)
         else:
             self._attach_if_idle(launch.serial, launch.avd)
+        say(on_ready, True)
         return launch
 
     @staticmethod
@@ -647,6 +656,8 @@ class DeviceController:
         options: Any = None,
         *,
         on_done: Callable[[bool, str], Any] | None = None,
+        on_ready: Callable[[bool], Any] | None = None,
+        remember: bool = True,
     ) -> None:
         """Restart emulator *serial*: same AVD, same port (so same serial).
 
@@ -657,11 +668,20 @@ class DeviceController:
                 remembered ones; a wipe becomes a normal boot).
             on_done: UI-thread callback ``(ok, message)`` once the relaunched
                 process started or the restart failed.
+            on_ready: UI-thread callback ``(ok)`` once it booted (True) or
+                will not (False); see :meth:`_launch_and_watch`.
+            remember: Remember *options* as the AVD's options (False for a
+                one-off restart such as the Identity lens's cold boot).
         """
 
         def worker() -> None:
             self._launch_and_watch(
-                None, options, restart_serial=serial, on_launched=on_done
+                None,
+                options,
+                restart_serial=serial,
+                on_launched=on_done,
+                on_ready=on_ready,
+                remember=remember,
             )
 
         self._spawn(worker, f"restart-emulator-{serial}")

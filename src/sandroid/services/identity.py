@@ -124,7 +124,10 @@ NEEDS_RESTART = "needs a framework restart"
 #: The framework restart was refused (an app start holds the lifecycle lock).
 NOT_RESTARTED = "not restarted"
 #: A SIM value the running emulator did not start with.
-NEEDS_EMULATOR_START = "set when the emulator starts; restart it from the Devices hub"
+NEEDS_EMULATOR_START = (
+    "set when the emulator starts; Space in the Identity lens restarts it and "
+    "keeps its apps and data"
+)
 #: A SIM value the emulator started with but this Android version gives no
 #: read-back for.
 SIM_NOT_READ = "set when the emulator started; not read back on this Android version"

@@ -52,10 +52,11 @@ from rich.table import Table
 from rich.text import Text
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
-from textual.widgets import Button, DataTable, Input, Label, Static
+from textual.widgets import Button, DataTable, Input, Label, OptionList, Static
+from textual.widgets.option_list import Option
 
 from sandroid.tui.key_display import format_key
-from sandroid.tui.modals.base import KeyHintFooter
+from sandroid.tui.modals.base import ForensicModal, KeyHintFooter
 from sandroid.tui.modals.input_modal import InputModal
 from sandroid.tui.themes import lens_palette
 from sandroid.tui.utils.ui_thread import UiDispatcher
@@ -244,11 +245,30 @@ def privacy_indicator() -> tuple[str | None, str]:
         return None, ""
     found = int(getattr(summary, "values_found", 0) or 0)
     total = int(getattr(summary, "values_total", 0) or 0)
-    if found > 0:
-        return f"PRIVACY {found}/{total} found", "found"
     ident = identity_service()
     profile_id = _device_profile_id(ident) if ident is not None else ""
-    return (f"PRIVACY {profile_id}" if profile_id else "PRIVACY on"), ""
+    waiting = _pending_note(ident, profile_id)
+    if found > 0:
+        return f"PRIVACY {found}/{total} found{waiting}", "found"
+    return (f"PRIVACY {profile_id}" if profile_id else "PRIVACY on") + waiting, ""
+
+
+def _pending_note(ident: Any, profile_id: str) -> str:
+    """``, 4 pending until emulator restart`` from the service's last
+    statuses of ``profile_id`` (memory only), or ``""``.
+    """
+    if ident is None:
+        return ""
+    try:
+        infos = [
+            i
+            for i in ident.statuses()
+            if not getattr(i, "profile_id", "") or i.profile_id == profile_id
+        ]
+        words = pending_words(infos, short=True)
+    except Exception:
+        return ""
+    return f", {words}" if words else ""
 
 
 # ---------------------------------------------------------------------------
@@ -476,6 +496,325 @@ def where_words(hit: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
+# apply levels (space): which restart sets which values, compared with the
+# device as the plan read it
+# ---------------------------------------------------------------------------
+
+LEVEL_EMULATOR = "emulator"
+LEVEL_ANDROID = "android"
+LEVEL_LIVE = "live"
+#: Changes listed per option at most; the rest is "and N more".
+LEVEL_LIST_MAX = 6
+#: Longest device / profile value in a change line.
+CHANGE_VALUE_WIDTH = 26
+
+
+def _reasons() -> tuple[str, str, str]:
+    """``(NEEDS_EMULATOR_START, NEEDS_RESTART, NOT_RESTARTED)`` of the service."""
+    from sandroid.services import identity as mod
+
+    return mod.NEEDS_EMULATOR_START, mod.NEEDS_RESTART, mod.NOT_RESTARTED
+
+
+def waits_for_emulator(info: Any) -> bool:
+    """The value is set when the emulator starts (its SIM card)."""
+    emulator, _restart, _not = _reasons()
+    return info.status == "pending" and info.reason == emulator
+
+
+def waits_for_android(info: Any) -> bool:
+    """The value waits for an Android (framework) restart."""
+    _emulator, restart, not_restarted = _reasons()
+    reason = str(info.reason or "")
+    return info.status == "pending" and (
+        reason == restart or reason.startswith(not_restarted)
+    )
+
+
+def change_words(info: Any) -> str:
+    """One value an apply would change, compared with the device now:
+    ``Phone number +15551234567 to +4915206727018``.
+    """
+    label = info.label
+    if info.kind == "android_id" and not info.rendered:
+        apps = [
+            pkg
+            for pkg, entry in (info.per_app or {}).items()
+            if entry.get("status") != "verified"
+        ]
+        return f"{label} for {', '.join(apps)}" if apps else label
+    if info.id in LIST_IDS:
+        now = f", {info.current} now" if info.current else ""
+        return f"{label} {info.rendered}{now}".rstrip()
+    new = _clip(info.rendered, CHANGE_VALUE_WIDTH)
+    if info.current and info.current != info.rendered:
+        return f"{label} {_clip(info.current, CHANGE_VALUE_WIDTH)} to {new}"
+    return f"{label} to {new}" if new else label
+
+
+@dataclass
+class ApplyLevel:
+    """One way to apply: what it sets beyond the common changes, what stays
+    pending, what it costs.
+    """
+
+    key: str
+    title: str
+    cost: str
+    adds: list[str] = field(default_factory=list)
+    pending: list[str] = field(default_factory=list)
+    note: str = ""
+
+    @property
+    def complete(self) -> bool:
+        """Nothing stays pending after this level."""
+        return not self.pending
+
+
+@dataclass
+class ApplyChoice:
+    """The levels a plan offers (most thorough first) and the default."""
+
+    levels: list[ApplyLevel] = field(default_factory=list)
+    default: int = 0
+    #: Values the device already has (verified).
+    already_set: int = 0
+    #: Changes every level makes (no restart needed).
+    common: list[str] = field(default_factory=list)
+
+    def level(self, key: str) -> ApplyLevel | None:
+        return next((lv for lv in self.levels if lv.key == key), None)
+
+
+def apply_levels(
+    plan: Any, *, can_restart_emulator: bool, emulator_note: str = ""
+) -> ApplyChoice:
+    """The apply levels ``plan`` offers, compared with the device it read.
+
+    A level is offered only when it sets something the cheaper ones do not:
+    "Restart the emulator" when SIM values wait for an emulator start (and
+    Sandroid can restart it), "Restart Android" when values need a framework
+    restart, "Apply without restart" only next to one of those and only when
+    there is something to set without a restart. No level: apply directly.
+    The default is the cheapest level after which nothing is pending.
+
+    Args:
+        plan: An :class:`~sandroid.services.identity.IdentityPlan`.
+        can_restart_emulator: The target is an emulator Sandroid can relaunch.
+        emulator_note: What an emulator restart costs (shown with the level).
+    """
+    infos = plan.infos
+    steps = [s for s in plan.steps if s.value_id in infos]
+    framework = [s for s in steps if s.restart == "framework"]
+    live = [s for s in steps if s.restart != "framework"]
+    emulator = [i for i in infos.values() if waits_for_emulator(i)]
+    common = [change_words(infos[s.value_id]) for s in live]
+    fw_words = [change_words(infos[s.value_id]) for s in framework]
+    fw_labels = [infos[s.value_id].label for s in framework]
+    if getattr(plan, "recovery", False) and not framework:
+        fw_words = ["finishes an interrupted Android restart"]
+        fw_labels = ["an interrupted Android restart"]
+    emu_words = [change_words(i) for i in emulator]
+    emu_labels = [i.label for i in emulator]
+    choice = ApplyChoice(
+        already_set=sum(1 for i in infos.values() if i.status == "verified"),
+        common=common,
+    )
+    if emu_words and can_restart_emulator:
+        choice.levels.append(
+            ApplyLevel(
+                LEVEL_EMULATOR,
+                "Restart the emulator and apply",
+                "a few minutes",
+                adds=emu_words + fw_words,
+                note=emulator_note,
+            )
+        )
+    if fw_words:
+        choice.levels.append(
+            ApplyLevel(
+                LEVEL_ANDROID,
+                "Restart Android and apply",
+                "one to three minutes",
+                adds=fw_words,
+                pending=emu_labels,
+                note="Every app stops while Android restarts.",
+            )
+        )
+    if choice.levels and common:
+        choice.levels.append(
+            ApplyLevel(
+                LEVEL_LIVE,
+                "Apply without restart",
+                "seconds",
+                pending=fw_labels + emu_labels,
+            )
+        )
+    choice.default = next((n for n, lv in enumerate(choice.levels) if lv.complete), 0)
+    return choice
+
+
+def _listed(items: list[str], limit: int = LEVEL_LIST_MAX) -> list[str]:
+    if len(items) <= limit:
+        return list(items)
+    return [*items[: limit - 1], f"and {len(items) - limit + 1} more"]
+
+
+def level_text(level: ApplyLevel) -> Text:
+    """An option of the apply dialog: title and cost, then what it sets,
+    what stays pending and what it costs, in plain words.
+    """
+    text = Text()
+    text.append(level.title, style="bold")
+    text.append(f"   {level.cost}", style="dim")
+    for n, words in enumerate(_listed(level.adds)):
+        text.append("\n  also sets " if n == 0 else "\n            ")
+        text.append(words)
+    if level.pending:
+        text.append("\n  still pending: ", style="dim")
+        text.append(", ".join(level.pending), style="dim")
+    elif level.adds:
+        text.append("\n  nothing stays pending", style="dim")
+    if level.note:
+        text.append(f"\n  {level.note}", style="dim")
+    return text
+
+
+def choice_message(choice: ApplyChoice) -> str:
+    """The text above the options: what is set already and what every
+    option sets.
+    """
+    n = choice.already_set
+    lines = [f"{n} value{'s' if n != 1 else ''} already set on the device."]
+    if choice.common:
+        lines.append("Every option sets: " + "; ".join(_listed(choice.common)) + ".")
+    return "\n".join(lines)
+
+
+def pending_words(infos: Iterable[Any], *, short: bool = False) -> str:
+    """What is still pending and why: ``4 pending until the emulator
+    restarts, 2 pending until Android restarts`` (``""``: nothing waits for
+    a restart). ``short`` is the header's form.
+    """
+    infos = list(infos)
+    emulator = sum(1 for i in infos if waits_for_emulator(i))
+    android = sum(1 for i in infos if waits_for_android(i))
+    if short:
+        if emulator and android:
+            return f"{emulator + android} pending until restarts"
+        if emulator:
+            return f"{emulator} pending until emulator restart"
+        if android:
+            return f"{android} pending until Android restart"
+        return ""
+    parts = []
+    if emulator:
+        parts.append(f"{emulator} pending until the emulator restarts")
+    if android:
+        parts.append(f"{android} pending until Android restarts")
+    return ", ".join(parts)
+
+
+#: What "Restart the emulator and apply" costs (shown with the option).
+COLD_RESTART_NOTE = (
+    "A full start from the emulator's current disk, no snapshot is loaded: "
+    "installed apps and their data stay, running apps stop."
+)
+
+
+def _relaunch_info(serial: str | None) -> tuple[bool, str, Any]:
+    """``(Sandroid can restart this emulator, what the restart costs, the
+    launch options of the restart)``.
+
+    The restart is a cold boot (``-no-snapshot-load``) with the emulator's
+    other options: a normal boot would load the AVD's quick-boot snapshot
+    and throw away everything since it was saved (app installs, the data
+    an apply wrote). Worker thread only (an adb read and a host process
+    read for an emulator this process did not launch).
+    """
+    if not serial:
+        return False, "", None
+    try:
+        from dataclasses import replace
+
+        from sandroid.core import emulator
+
+        if emulator.serial_port(serial) is None:
+            return False, "", None
+        launch = emulator.get_launch(serial)
+        if launch is not None:
+            options = launch.options
+        else:
+            avd = emulator.avd_name_of(serial)
+            if not avd:
+                return False, "", None
+            options = emulator.running_options(serial, avd)
+            if options is None:
+                options = emulator.remembered_options(avd)
+        options = replace(options, boot="cold", snapshot=None, wipe_once=False)
+    except Exception:
+        logger.debug("identity lens: relaunch check failed", exc_info=True)
+        return False, "", None
+    return True, COLD_RESTART_NOTE, options
+
+
+#: Seconds before the guest ``sync``: Android's settings provider writes
+#: its files up to 2 s after a change.
+FLUSH_SETTLE_S = 3.0
+
+
+def _flush_guest(serial: str, settle_s: float = FLUSH_SETTLE_S) -> None:
+    """Worker: ``sync`` in the guest, so its writes reach the disk before
+    the emulator is stopped (``emu kill`` does not shut Android down).
+    Waits ``settle_s`` first for writes the framework delays.
+    """
+    from sandroid.core.adb import Adb
+
+    time.sleep(max(0.0, settle_s))
+    _out, err = Adb.send_adb_command("shell sync", serial=serial, timeout=60)
+    if err and "error" in err.lower():
+        raise RuntimeError(f"sync on {serial} failed: {err.strip()}")
+
+
+#: Seconds an emulator-restart apply waits for the device preparation of the
+#: new boot (its identity stage alone may take four minutes).
+PREPARE_WAIT_S = 420.0
+
+
+def _wait_prepared_after(
+    serial: str,
+    before: Any,
+    timeout: float = PREPARE_WAIT_S,
+    poll: float = 1.0,
+) -> bool:
+    """Worker: wait until the device preparation after a restart finished.
+
+    ``before`` is the preparation result from before the restart; a new
+    result with nothing running means the new boot was prepared (adb root,
+    SELinux, the identity stage). Without device preparation: at once.
+
+    Returns:
+        False on a timeout (the apply goes on anyway).
+    """
+    from sandroid.core import device_prep
+
+    if not device_prep.is_enabled():
+        return True
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if device_prep.last_result(serial) is not before and not (
+            device_prep.is_preparing(serial)
+        ):
+            return True
+        time.sleep(poll)
+    logger.warning(
+        f"identity: {serial} was not prepared {timeout:g} s after its restart; "
+        "applying anyway"
+    )
+    return False
+
+
+# ---------------------------------------------------------------------------
 # the value edit modal (InputModal with inline validation)
 # ---------------------------------------------------------------------------
 
@@ -532,6 +871,78 @@ class ValueEditModal(InputModal):
             self.query_one("#edit-error", Label).update(Text(error))
             return
         self._dismiss_with_refresh(value)
+
+
+class ApplyLevelModal(ForensicModal[str]):
+    """``space``: choose how far an apply goes (see :func:`apply_levels`).
+
+    Dismisses with the level key or ``None`` (Cancel, Esc). The default
+    level is highlighted.
+    """
+
+    DEFAULT_CSS = """
+    ApplyLevelModal .modal-container {
+        width: 88;
+        max-width: 95%;
+        max-height: 90%;
+    }
+    ApplyLevelModal .modal-message {
+        width: 100%;
+        padding-bottom: 1;
+    }
+    ApplyLevelModal #apply-levels {
+        height: auto;
+        max-height: 30;
+        background: $surface;
+        border: solid $panel;
+    }
+    ApplyLevelModal #apply-levels:focus {
+        border: solid $primary;
+    }
+    ApplyLevelModal #apply-levels > .option-list--option {
+        padding: 0 0 1 0;
+    }
+    """
+
+    BINDINGS = [Binding("enter", "select", "Select", priority=True)]
+
+    AUTO_FOCUS = "#apply-levels"
+
+    def __init__(self, title: str, choice: ApplyChoice) -> None:
+        super().__init__()
+        self.title_text = title
+        self.choice = choice
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="modal-container"):
+            yield Label(self.title_text, classes="modal-title")
+            yield Label(Text(choice_message(self.choice)), classes="modal-message")
+            yield OptionList(
+                *[Option(level_text(lv), id=lv.key) for lv in self.choice.levels],
+                Option(Text("Cancel"), id="cancel"),
+                id="apply-levels",
+            )
+            yield KeyHintFooter()
+
+    def on_mount(self) -> None:
+        super().on_mount()
+        self.query_one("#apply-levels", OptionList).highlighted = self.choice.default
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self._choose(event.option.id)
+
+    def action_select(self) -> None:
+        options = self.query_one("#apply-levels", OptionList)
+        index = options.highlighted
+        if index is not None:
+            self._choose(options.get_option_at_index(index).id)
+
+    def action_cancel(self) -> None:
+        self._dismiss_with_refresh(None)
+
+    def _choose(self, key: str | None) -> None:
+        self._dismiss_with_refresh(None if key in (None, "cancel") else key)
 
 
 # ---------------------------------------------------------------------------
@@ -1794,50 +2205,59 @@ class IdentityLens(Vertical):
         def plan() -> Any:
             if mode_off:
                 ident.set_active(mode="profile")
-            return ident.plan(serial, package)
+            result = ident.plan(serial, package)
+            # Only a plan with SIM values waiting needs to know whether
+            # Sandroid can restart the emulator (adb and host reads).
+            waiting = any(waits_for_emulator(i) for i in result.infos.values())
+            relaunch = _relaunch_info(serial) if waiting else (False, "", None)
+            return result, relaunch
 
-        def planned(result: Any) -> None:
+        def planned(outcome: Any) -> None:
             _set_applying(False)
-            if isinstance(result, Exception):
+            if isinstance(outcome, Exception):
                 self._busy = False
                 self._refresh_header()
-                self._failed("Planning the identity apply failed", result)
+                self._failed("Planning the identity apply failed", outcome)
                 return
+            result, (can_restart, note, options) = outcome
             if mode_off:
                 self.app.notify("Identity mode is on now.", timeout=3)
             self._statuses = {i.id: i for i in result.infos.values()}
             self.refresh_data()
-            if not result.disruptive or policy == "always":
+            choice = apply_levels(
+                result,
+                can_restart_emulator=can_restart and policy != "never",
+                emulator_note=note,
+            )
+            if not choice.levels:
                 self._start_apply(serial, package, None)
                 return
             if policy == "never":
                 self._start_apply(serial, package, False)
                 return
-            self._ask_restart(result, serial, package)
+            if policy == "always" and choice.level(LEVEL_EMULATOR) is None:
+                self._start_apply(serial, package, None)
+                return
+            self._ask_level(choice, serial, package, options)
 
         self._run_bg(plan, planned)
 
-    def _ask_restart(self, plan: Any, serial: str, package: str | None) -> None:
-        from sandroid.tui.modals.selection_modal import SelectionModal
+    def _ask_level(
+        self,
+        choice: ApplyChoice,
+        serial: str,
+        package: str | None,
+        options: Any = None,
+    ) -> None:
+        """Ask how far the apply goes (restart the emulator / Android / none)."""
+        name = self.profile.id if self.profile is not None else "the profile"
 
-        labels = sorted(
-            {
-                plan.infos[s.value_id].label
-                for s in plan.steps
-                if s.restart == "framework" and s.value_id in plan.infos
-            }
-        )
-        restart = "Restart Android & apply"
-        no_restart = "Apply without restart"
-        message = (
-            "Some values only take effect after Android restarts (every app "
-            "stops): " + (", ".join(labels) or "a pending restart") + "."
-        )
-
-        def chosen(choice: Any) -> None:
-            if choice == restart:
+        def chosen(key: str | None) -> None:
+            if key == LEVEL_EMULATOR:
+                self._restart_emulator_and_apply(serial, package, options)
+            elif key == LEVEL_ANDROID:
                 self._start_apply(serial, package, True)
-            elif choice == no_restart:
+            elif key == LEVEL_LIVE:
                 self._start_apply(serial, package, False)
             else:
                 self._busy = False
@@ -1845,11 +2265,7 @@ class IdentityLens(Vertical):
                 self.app.notify("Apply cancelled.", timeout=3)
 
         self.app.push_screen(
-            SelectionModal(
-                title="Apply identity profile",
-                options=[restart, no_restart],
-                message=message,
-            ),
+            ApplyLevelModal(f"Apply identity profile {name} on {serial}", choice),
             chosen,
         )
 
@@ -1867,30 +2283,108 @@ class IdentityLens(Vertical):
         def apply() -> Any:
             return ident.apply(serial, package, allow_restart=allow_restart)
 
-        def applied(result: Any) -> None:
-            _set_applying(False)
+        self._run_bg(apply, lambda result: self._applied(package, result))
+
+    def _applied(self, package: str | None, result: Any) -> None:
+        """UI thread: an apply finished (``result`` is the plan or the error)."""
+        _set_applying(False)
+        self._busy = False
+        self._refresh_header()
+        if isinstance(result, Exception):
+            self._failed("Applying the identity profile failed", result)
+            self.refresh_data()
+            return
+        self._statuses = {i.id: i for i in result.infos.values()}
+        self._note_running_app(package)
+        counts: dict[str, int] = {}
+        for info in result.infos.values():
+            word = STATUS_WORDS.get(info.status, info.status)
+            counts[word] = counts.get(word, 0) + 1
+        summary = ", ".join(f"{n} {w}" for w, n in sorted(counts.items()))
+        waiting = pending_words(result.infos.values())
+        failed = counts.get("failed", 0)
+        self.app.notify(
+            f"Identity profile applied: {summary}."
+            + (f" {waiting[0].upper()}{waiting[1:]}." if waiting else ""),
+            severity="warning" if failed else "information",
+            timeout=8 if waiting else 5,
+        )
+        self.refresh_data()
+
+    def _restart_emulator_and_apply(
+        self, serial: str, package: str | None, options: Any = None
+    ) -> None:
+        """Restart the emulator through the Devices screen's controller (its
+        SIM is set at the launch; a persona stays the persona), wait for the
+        boot and the device preparation, then apply with the Android restart
+        allowed.
+
+        ``options`` are the cold-boot launch options from
+        :func:`_relaunch_info`: the emulator comes back with its current disk
+        (apps and data stay), never from the quick-boot snapshot. They are
+        not remembered as the AVD's options. The guest's writes are flushed
+        (``sync``) before the emulator is stopped.
+        """
+        controller = getattr(self.app, "_device_controller", None)
+        restart = getattr(controller, "restart_emulator", None)
+        ident = identity_service()
+        if restart is None or ident is None or options is None:
             self._busy = False
             self._refresh_header()
-            if isinstance(result, Exception):
-                self._failed("Applying the identity profile failed", result)
-                self.refresh_data()
-                return
-            self._statuses = {i.id: i for i in result.infos.values()}
-            self._note_running_app(package)
-            counts: dict[str, int] = {}
-            for info in result.infos.values():
-                word = STATUS_WORDS.get(info.status, info.status)
-                counts[word] = counts.get(word, 0) + 1
-            summary = ", ".join(f"{n} {w}" for w, n in sorted(counts.items()))
-            failed = counts.get("failed", 0)
-            self.app.notify(
-                f"Identity profile applied: {summary}.",
-                severity="warning" if failed else "information",
-                timeout=5,
-            )
-            self.refresh_data()
+            self.app.notify("Emulator restarts are not available here.", timeout=5)
+            return
+        from sandroid.core import device_prep
 
-        self._run_bg(apply, applied)
+        before = device_prep.last_result(serial)
+        failure: list[str] = []
+        self._busy = True
+        _set_applying(True)
+        self._refresh_header()
+
+        def launched(ok: bool, message: str) -> None:
+            if not ok:
+                failure.append(message)
+
+        def ready(ok: bool) -> None:
+            if not self.is_mounted:
+                _set_applying(False)
+                return
+            if not ok:
+                self._applied(
+                    package,
+                    RuntimeError(
+                        failure[0] if failure else "the emulator did not finish booting"
+                    ),
+                )
+                return
+
+            def apply() -> Any:
+                _wait_prepared_after(serial, before)
+                return ident.apply(serial, package, allow_restart=True)
+
+            self._run_bg(apply, lambda result: self._applied(package, result))
+
+        def synced(result: Any) -> None:
+            if isinstance(result, Exception):
+                self._applied(package, result)
+                return
+            try:
+                restart(
+                    serial,
+                    options,
+                    on_done=launched,
+                    on_ready=ready,
+                    remember=False,
+                )
+            except Exception as exc:
+                self._applied(package, exc)
+
+        self.app.notify(
+            f"Restarting {serial} from its current disk, then applying the "
+            "identity profile…",
+            timeout=5,
+        )
+        self._run_bg(lambda: _flush_guest(serial), synced)
 
     def _note_running_app(self, package: str | None) -> None:
         """Remember the spotlight app if it ran during the apply (notice)."""
