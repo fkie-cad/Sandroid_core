@@ -427,6 +427,26 @@ BENIGN_ADB_PATTERNS = [
     "files pushed",
 ]
 
+# Whole stderr LINES that are chatter, dropped before the checks below (only
+# those lines: a real error in the same stderr still counts). restorecon and
+# other libselinux users print "SELinux: Loaded file context from:" plus the
+# file_contexts paths on every call (identity apply, persona build).
+_NOISE_LINE_PATTERNS = ("selinux: loaded file context from",)
+_NOISE_PATH_LINE = re.compile(r"^\s*/\S*file_contexts\S*\s*$", re.IGNORECASE)
+
+
+def _strip_noise_lines(stderr: str) -> str:
+    lines = stderr.splitlines()
+    noise = any(p in ln.lower() for ln in lines for p in _NOISE_LINE_PATTERNS)
+    kept = [
+        ln
+        for ln in lines
+        if not any(p in ln.lower() for p in _NOISE_LINE_PATTERNS)
+        and not (noise and _NOISE_PATH_LINE.match(ln))
+    ]
+    return "\n".join(kept)
+
+
 # Error indicators that always indicate a real problem
 ADB_ERROR_INDICATORS = [
     "no devices/emulators found",
@@ -454,6 +474,9 @@ def is_adb_error_actionable(stderr: str) -> bool:
         False if benign (should be logged but not displayed as error)
     """
     if not stderr:
+        return False
+    stderr = _strip_noise_lines(stderr)
+    if not stderr.strip():
         return False
 
     stderr_lower = stderr.lower()

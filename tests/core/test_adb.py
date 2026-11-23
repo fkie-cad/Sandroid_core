@@ -484,3 +484,22 @@ def test_snapshots_panel_header_without_emulator_reads_name_dot_state(monkeypatc
         "Emulator ○ not running · snapshots need one"
     )
     assert lens_palette().bad not in header
+
+
+def test_selinux_file_context_chatter_is_not_an_adb_warning():
+    """The restorecon calls (identity apply, persona build) print "SELinux: Loaded
+    file context from:" and the file_contexts paths on stderr: that showed as
+    a WARNING in the log bar. Only those lines are dropped; a real error in
+    the same stderr still counts.
+    """
+    from sandroid.core.adb_utils import is_adb_error_actionable
+
+    chatter = (
+        "SELinux: Loaded file context from:\n"
+        "\t\t/system/etc/selinux/plat_file_contexts\n"
+        "\t\t/system_ext/etc/selinux/system_ext_file_contexts\n"
+        "\t\t/vendor/etc/selinux/vendor_file_contexts\n"
+    )
+    assert is_adb_error_actionable(chatter) is False
+    assert is_adb_error_actionable(chatter + "chmod: x: Permission denied") is True
+    assert is_adb_error_actionable("/data/x/file_contexts: Permission denied")
