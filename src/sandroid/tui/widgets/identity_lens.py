@@ -9,14 +9,19 @@ Personal data. Each row is one seeded value::
 
 **Found** comes from the privacy scan
 (:mod:`sandroid.services.privacy_scan`): plain words (``3 recipients``,
-``stored on device``, ``sent and stored``) or a dim ``not seen``. A value
-that was found gets a subtle warn tint on its row.
+``stored on device``, ``sent and stored``) or a dim ``not seen``. Every hit
+counts, whichever app sent it: when other apps than the spotlight app sent
+the value (Google Play services, ...), the words say so (``other apps, 2
+recipients``; ``1 recipient, other apps 2``). A value that was found gets a
+subtle warn tint on its row.
 
 **Inspector** (Enter): a *Found* tab (the default when there are hits) lists
-the value's hits grouped by recipient (flows) or file (pulled files), each
-in words: time, recipient and party, where, how it was encoded, confidence
-and the snippet with the matched part highlighted. ``{`` / ``}`` move the
-selected hit, ``J`` jumps to its source (Network, Files or Timeline lens).
+the value's hits grouped by recipient and sending app (flows) or file
+(pulled files), the spotlight app's first, each in words: time, recipient
+and party, which app sent it, where, how it was encoded, confidence and the
+snippet with the matched part highlighted. ``{`` / ``}`` move the selected
+hit, ``J`` jumps to its source (Network, Files or Timeline lens); the
+Network lens lifts any filter that hides the flow and says so.
 The *Value* tab holds the profile value, markers, apply mechanism, the
 permission an app needs, the status and the value before the apply.
 
@@ -168,6 +173,17 @@ def _spotlight() -> Any | None:
         return get_spotlight_service()
     except Exception:
         return None
+
+
+def _spotlight_package() -> str:
+    """The spotlight app's package (``""``: none). Memory only, any thread."""
+    spot = _spotlight()
+    if spot is None:
+        return ""
+    try:
+        return str(spot.get_effective_package() or "")
+    except Exception:
+        return ""
 
 
 def _launch_persona() -> str:
@@ -412,15 +428,82 @@ def recipient_name(hit: Any) -> str:
     return str(rec.get("label") or rec.get("domain") or src.get("host") or "unknown")
 
 
+#: Plain names of the system apps that send most of the OS's own traffic.
+KNOWN_SENDERS = {
+    "com.google.android.gms": "Google Play services",
+    "com.google.android.gsf": "Google Services Framework",
+    "com.android.vending": "Google Play Store",
+}
+
+
+def sender_of(hit: Any) -> str:
+    """The package(s) that sent a flow hit (``"a.b,c.d"`` for apps sharing
+    one UID) or whose data holds a file hit; ``""`` when unknown.
+    """
+    src = getattr(hit, "source", None) or {}
+    if src.get("type") == "file":
+        return str(src.get("package") or "")
+    return str(src.get("app") or "")
+
+
+def from_app(hit: Any, package: str | None) -> bool | None:
+    """The hit came from ``package`` (True), another app (False) or an app
+    that is not known (None; also without a spotlight app).
+    """
+    sender = sender_of(hit)
+    if not package or not sender:
+        return None
+    return package in sender.split(",")
+
+
+def sender_words(sender: str) -> str:
+    """``com.google.android.gms,com.google.android.gsf`` ->
+    ``Google Play services (com.google.android.gms, com.google.android.gsf)``.
+    """
+    packages = [p for p in (sender or "").split(",") if p]
+    if not packages:
+        return "an app Sandroid could not name"
+    name = next((KNOWN_SENDERS[p] for p in packages if p in KNOWN_SENDERS), "")
+    listed = ", ".join(packages)
+    return f"{name} ({listed})" if name else listed
+
+
+def _n_recipients(n: int) -> str:
+    return f"{n} recipient{'s' if n != 1 else ''}"
+
+
 @dataclass
 class Found:
-    """The privacy scan's hits for one lens row."""
+    """The privacy scan's hits for one lens row.
+
+    ``app``: the spotlight app's package; with one, the words tell what it
+    sent from what other apps (Google Play services, ...) sent.
+    """
 
     hits: list[Any] = field(default_factory=list)
+    app: str = ""
 
     @property
     def recipients(self) -> set[str]:
         return {recipient_name(h) for h in self.hits if h.direction == "sent"}
+
+    def _recipients_by(self, came_from: bool | None) -> set[str]:
+        """Recipients of the hits :func:`from_app` says ``came_from``."""
+        return {
+            recipient_name(h)
+            for h in self.hits
+            if h.direction == "sent" and from_app(h, self.app) is came_from
+        }
+
+    @property
+    def app_recipients(self) -> set[str]:
+        """Recipients the spotlight app sent the value to."""
+        return self._recipients_by(True)
+
+    @property
+    def other_recipients(self) -> set[str]:
+        """Recipients other (named) apps sent the value to."""
+        return self._recipients_by(False)
 
     @property
     def stored(self) -> bool:
@@ -431,19 +514,53 @@ class Found:
         return any(h.direction == "received" for h in self.hits)
 
     def words(self) -> str:
-        """``3 recipients`` / ``stored on device`` / ``sent and stored`` /
+        """``3 recipients`` / ``other apps, 2 recipients`` / ``1 recipient,
+        other apps 2`` / ``stored on device`` / ``sent and stored`` /
         ``received`` / ``not seen``.
         """
         n = len(self.recipients)
         if n and self.stored:
             return "sent and stored"
         if n:
-            return f"{n} recipient{'s' if n != 1 else ''}"
+            other = self.other_recipients
+            if not self.app or not other:
+                return _n_recipients(n)
+            # The spotlight app's and unattributed flows' recipients.
+            rest = self.app_recipients | self._recipients_by(None)
+            if not rest:
+                return f"other apps, {_n_recipients(len(other))}"
+            return f"{_n_recipients(len(rest))}, other apps {len(other)}"
         if self.stored:
             return "stored on device"
         if self.received:
             return "received"
         return "not seen"
+
+    def sentence(self) -> str:
+        """The Inspector's long form: who sent the value to how many.
+
+        ``com.weather.Weather sent it to 1 recipient, other apps to 2``,
+        ``not sent by com.weather.Weather, other apps sent it to 2
+        recipients``; without a spotlight app :meth:`words`.
+        """
+        own = len(self.app_recipients)
+        other = len(self.other_recipients)
+        unnamed = len(self._recipients_by(None))
+        if not self.app or not (own or other):
+            return self.words()
+        parts = [] if own else [f"not sent by {self.app}"]
+        if own:
+            parts.append(f"{self.app} sent it to {_n_recipients(own)}")
+        if other:
+            parts.append(
+                f"other apps to {other}"
+                if own
+                else f"other apps sent it to {_n_recipients(other)}"
+            )
+        if unnamed:
+            parts.append(f"apps Sandroid could not name to {unnamed}")
+        text = ", ".join(parts)
+        return text + (", and stored on device" if self.stored else "")
 
 
 def group_hits(hits: Iterable[Any]) -> dict[str, list[Any]]:
@@ -459,24 +576,31 @@ def _hit_time(hit: Any) -> float:
     return float(t if t is not None else getattr(hit, "at", 0.0) or 0.0)
 
 
-def _group_key(hit: Any) -> tuple[str, str]:
+def _group_key(hit: Any) -> tuple[str, str, str]:
     src = hit.source or {}
     if src.get("type") == "file":
-        return "file", str(src.get("device_path") or "file")
-    return "flow", recipient_name(hit)
+        return "file", str(src.get("device_path") or "file"), ""
+    return "flow", recipient_name(hit), sender_of(hit)
 
 
-def ordered_hits(hits: Iterable[Any]) -> list[tuple[tuple[str, str], list[Any]]]:
-    """Hits grouped by recipient / file; groups and entries by time."""
-    groups: dict[tuple[str, str], list[Any]] = {}
+def ordered_hits(
+    hits: Iterable[Any], app: str = ""
+) -> list[tuple[tuple[str, str, str], list[Any]]]:
+    """Hits grouped by recipient and sending app / file; groups and entries
+    by time, the spotlight app's (``app``) groups first.
+    """
+    groups: dict[tuple[str, str, str], list[Any]] = {}
     for hit in sorted(hits, key=_hit_time):
         groups.setdefault(_group_key(hit), []).append(hit)
-    return list(groups.items())
+    items = list(groups.items())
+    if app:
+        items.sort(key=lambda item: not from_app(item[1][0], app))
+    return items
 
 
-def flat_hits(hits: Iterable[Any]) -> list[Any]:
+def flat_hits(hits: Iterable[Any], app: str = "") -> list[Any]:
     """The hits in Inspector order (the ``{`` / ``}`` selection order)."""
-    return [h for _key, group in ordered_hits(hits) for h in group]
+    return [h for _key, group in ordered_hits(hits, app) for h in group]
 
 
 def where_words(hit: Any) -> str:
@@ -1148,6 +1272,8 @@ class IdentityLens(Vertical):
         self._persona_work = ""
         #: The target device's persona the footer was last drawn for.
         self._shown_persona = ""
+        #: The spotlight package the rows were built for (Found words).
+        self._shown_app = ""
 
     # -- compose / mount ---------------------------------------------------
 
@@ -1267,6 +1393,9 @@ class IdentityLens(Vertical):
         self.refresh_data()
 
     def _tick(self) -> None:
+        if self.rows and _spotlight_package() != self._shown_app:
+            # Found says what the spotlight app sent: another app now.
+            self.request_refresh()
         self._update_notice()
         self._follow_device()
         self._auto_read()
@@ -1450,6 +1579,7 @@ class IdentityLens(Vertical):
 
     def _build_rows(self) -> list[LensRow]:
         by_section: dict[str, list[LensRow]] = {name: [] for name in SECTIONS}
+        self._shown_app = app = _spotlight_package()
         for info in self._infos():
             section = section_of(info.kind)
             by_section.setdefault(section, []).append(
@@ -1457,7 +1587,7 @@ class IdentityLens(Vertical):
                     info.id,
                     section,
                     info,
-                    Found(list(self._hits_by_row.get(info.id, ()))),
+                    Found(list(self._hits_by_row.get(info.id, ())), app),
                 )
             )
         rows: list[LensRow] = []
@@ -1775,7 +1905,7 @@ class IdentityLens(Vertical):
         return True
 
     def _hits_of(self, row: LensRow) -> list[Any]:
-        return flat_hits(row.found.hits)
+        return flat_hits(row.found.hits, row.found.app)
 
     def selected_hit(self, row: LensRow | None = None) -> Any | None:
         row = row or self.selected_row()
@@ -1818,6 +1948,7 @@ class IdentityLens(Vertical):
             info.current,
             info.rendered,
             len(row.found.hits),
+            row.found.app,
             self._hit_sel.get(row.id, 0),
         )
 
@@ -1846,7 +1977,7 @@ class IdentityLens(Vertical):
         value_tab = ("Value", self._value_sections(row))
         tabs = [found_tab, value_tab] if hits else [value_tab, found_tab]
         word = STATUS_WORDS.get(info.status, info.status)
-        found_words = row.found.words()
+        found_words = row.found.sentence()
         subtitle = f"{escape(word)}, " + (
             f"[{c.dim}]not seen[/]"
             if found_words == "not seen"
@@ -1884,12 +2015,21 @@ class IdentityLens(Vertical):
             return [("", Text(msg, style=c.dim))]
         selected = self.selected_hit(row)
         sections: list[tuple[str, Any]] = []
-        for (kind, name), group in ordered_hits(row.found.hits):
+        app = row.found.app
+        for (kind, name, sender), group in ordered_hits(row.found.hits, app):
             text = Text()
             text.append(name, "bold")
             word, token = party_word(group[0])
             text.append("   ")
             text.append(word, f"bold {getattr(c, token)}")
+            if kind == "flow":
+                mine = from_app(group[0], app)
+                text.append("\n  sent by ")
+                text.append(sender_words(sender), c.accent if mine else c.text)
+                if mine:
+                    text.append(", the spotlight app", c.accent)
+                elif app and sender:
+                    text.append(f", not {app}", c.muted)
             for hit in group:
                 text.append("\n")
                 self._hit_lines(text, hit, hit is selected)
@@ -3034,10 +3174,13 @@ __all__ = [
     "apply_in_progress",
     "describe_transform",
     "flat_hits",
+    "from_app",
     "group_hits",
     "ordered_hits",
     "part_words",
     "plain_world_message",
     "privacy_indicator",
     "row_id_for_marker",
+    "sender_of",
+    "sender_words",
 ]

@@ -35,7 +35,9 @@ Filters: ``/`` text (host, path, app, recipient, status; Esc clears it),
 Play services background traffic, Google ``*-pa`` APIs, Sandroid's own
 ``mitm.it`` probe; hidden by default, the caption counts what it hides). ``N`` is "show hidden noise" in the Files lens
 too, and ``v`` is only the Sessions lens's "review". The frame caption carries the
-counts ("38 of 412").
+counts ("38 of 412"). A flow that carries an identity-profile value is never
+hidden as noise (the Identity lens counts it, whichever app sent it), and a
+``J`` from another lens lifts every filter that hides its flow and says which.
 
 Identity profile values (:mod:`sandroid.services.privacy_scan`): a flow that
 carries a seeded value gets a faint warn-tinted row and, from 100 columns, an
@@ -1708,12 +1710,7 @@ class NetworkPanel(Widget):
             and not app_matches(row.app, self._focus_app)
         ):
             return False
-        if (
-            noise
-            and not self._show_noise
-            and is_noise(row.host, row.path, row.app, self._focus_app)
-            and not self._hl.bypass_noise(row.flow_id)
-        ):
+        if noise and self._noise_hides(row):
             return False
         if ai and not self._hl.passes(row.flow_id):
             return False
@@ -1749,6 +1746,20 @@ class NetworkPanel(Widget):
                 out[row.phase] = out.get(row.phase, 0) + 1
         return out
 
+    def _noise_hides(self, row: FlowRow) -> bool:
+        """The noise filter hides ``row``: OS noise while ``N`` is off.
+
+        Never a flow an AI highlight set names, nor one that carries an
+        identity-profile value: the Identity lens counts those, so the
+        Network lens lists them too (whichever app sent them).
+        """
+        return (
+            not self._show_noise
+            and is_noise(row.host, row.path, row.app, self._focus_app)
+            and not self._hl.bypass_noise(row.flow_id)
+            and not self._flow_tags(row)
+        )
+
     def _count_noise(self, rows: list[FlowRow]) -> int:
         """How many of ``rows`` the noise filter alone hides."""
         if self._show_noise:
@@ -1756,9 +1767,7 @@ class NetworkPanel(Widget):
         return sum(
             1
             for row in rows
-            if is_noise(row.host, row.path, row.app, self._focus_app)
-            and self._passes(row, noise=False)
-            and not self._hl.bypass_noise(row.flow_id)
+            if self._noise_hides(row) and self._passes(row, noise=False)
         )
 
     # -- table -------------------------------------------------------------
@@ -2466,6 +2475,14 @@ class NetworkPanel(Widget):
         if row is None:
             return False
         self._show_flow(row, cursor=False)
+        # Reviewing a run: the table lists only that run's flows.
+        with contextlib.suppress(Exception):
+            self.app.notify(
+                "This flow is not one of the reviewed run's flows, so the "
+                "table does not list it (L returns to live).",
+                timeout=6,
+                markup=False,
+            )
         return True
 
     def _listed_flow(self, flow_id: str) -> FlowRow | None:
@@ -2483,8 +2500,59 @@ class NetworkPanel(Widget):
             logger.debug("reveal_flow: bad record", exc_info=True)
             return None
 
+    def _lift_filters_for(self, row: FlowRow) -> list[str]:
+        """Turn off every filter that hides ``row``; what changed, in words.
+
+        A ``J`` from another lens always lands on its flow: the dry-run /
+        setup phase filter (``A``), ``!``, the spotlight-app filter (``T``),
+        the noise filter (``N``), the AI filter (``H``) and the ``/`` text
+        filter each give way when they hide it, and the caller says so.
+        """
+        lifted: list[str] = []
+        if self._passes(row):
+            return lifted
+        if self.in_review and not self._show_all_phases and row.phase in HIDDEN_PHASES:
+            self._show_all_phases = True
+            lifted.append("dry-run and setup flows shown (A hides them)")
+        if self._profile_only and not self._flow_tags(row):
+            self._profile_only = False
+            lifted.append("profile-values filter off (!)")
+        if (
+            self._app_only
+            and self._focus_app
+            and not app_matches(row.app, self._focus_app)
+        ):
+            self._app_only = False
+            sender = row.app or "an unknown app"
+            lifted.append(f"spotlight-app filter off (T), the flow came from {sender}")
+        if self._noise_hides(row):
+            self._show_noise = True
+            lifted.append("OS noise shown (N hides it again)")
+        if not self._hl.passes(row.flow_id) and self._hl.leave_filter():
+            lifted.append("AI filter off (H)")
+        if self._filter and self._filter.lower() not in self._haystack(row):
+            self._filter = ""
+            with contextlib.suppress(Exception):
+                box = self.query_one("#net-filter", Input)
+                with self.prevent(Input.Changed):
+                    box.value = ""
+                box.remove_class("-open")
+            lifted.append("text filter cleared (/)")
+        if lifted:
+            self._rebuild()
+            self._do_refresh_status()
+        return lifted
+
     def _show_flow(self, row: FlowRow, *, cursor: bool = True) -> None:
         if cursor:
+            lifted = self._lift_filters_for(row)
+            if lifted:
+                with contextlib.suppress(Exception):
+                    self.app.notify(
+                        "To show this flow: " + "; ".join(lifted) + ".",
+                        timeout=6,
+                        markup=False,
+                    )
             try:
                 table = self.table
                 index = table.get_row_index(row.key)
@@ -2894,9 +2962,8 @@ class NetworkPanel(Widget):
         wants_col = bool(self._privacy_columns(self.size.width or 120))
         everything = pending is None
         pending = pending or set()
-        if everything or self._profile_only or has_col != wants_col or not keys:
-            self._rebuild()
-        else:
+        rebuild = everything or self._profile_only or has_col != wants_col or not keys
+        if not rebuild:
             column = "ident" if has_col else "req"
             for row in self._model():
                 if row.flow_id not in pending:
@@ -2904,11 +2971,17 @@ class NetworkPanel(Widget):
                 try:
                     table.get_row_index(row.key)
                 except Exception:
+                    # Not drawn: hidden as noise until it carried a value?
+                    if self._passes(row):
+                        rebuild = True
+                        break
                     continue
                 cells = dict(
                     zip(keys, self._cells(row, self._net_layout), strict=False)
                 )
                 table.update_cell(row.key, column, cells[column])
+        if rebuild:
+            self._rebuild()
         if self._inspecting_flow():
             ms = self._main_screen()
             key = str(ms.inspector_content.key).removeprefix("network:row:")

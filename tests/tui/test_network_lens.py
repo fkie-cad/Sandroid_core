@@ -1995,6 +1995,9 @@ async def test_each_row_looks_up_its_profile_values_once(flow_dir, monkeypatch):
         panel._profile_only = True
         panel._filter = "a"
         fake.tag_calls = 0
+        # A new revision empties the cache (the first draw filled it: the
+        # noise rule asks too, a flow with a profile value is never noise).
+        fake.revision += 1
         panel._rebuild()
         assert 0 < fake.tag_calls <= len(flows)
         fake.tag_calls = 0
@@ -2210,6 +2213,93 @@ async def test_reveal_lands_on_a_flow_the_hidden_lens_has_not_loaded(flow_dir):
         await until(pilot, lambda: panel._pending_reveal is None)
         assert ms.inspector_content.key.startswith("network:row:")
         assert panel.table.row_count  # the table is unchanged
+
+
+GMS = "com.google.android.gms,com.google.android.gsf"
+
+
+async def test_a_noise_flow_carrying_a_profile_value_is_listed(flow_dir, monkeypatch):
+    """The Identity lens counted Play services flows that sent the SIM
+    operator name; the Network lens hid them as OS noise (N off), so the
+    user could not find them. A flow with a profile value is never noise.
+    """
+    import privacy_fakes
+    from privacy_fakes import flow_hit
+
+    fake = privacy_fakes.install(
+        monkeypatch,
+        [flow_hit("flow-5", "SIM operator name", "SimOp", app=GMS)],
+    )
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms, panel = await _lens_with_flows(app, pilot, flow_dir)
+        keys = {str(k.value) for k in panel.table.rows}
+        assert "f5" in keys  # play.googleapis.com from Play services
+        assert "f1" not in keys  # the connectivity check stays noise
+        assert "N: 1 OS noise hidden" in ms._lens_captions["network"][1]
+        # A hit found later on a hidden noise flow brings it in.
+        write_flows(
+            flow_dir,
+            time.time(),
+            specs=[("POST", "phonedeviceverification-pa.googleapis.com", "/Sync",
+                    200, GMS, "x", None, None)],
+            start_seq=60,
+        )  # fmt: skip
+        panel.poll_now()
+        await settle(pilot)
+        assert "f60" not in {str(k.value) for k in panel.table.rows}
+        fake.add(flow_hit("flow-60", "IMSI", "IMSI", app=GMS))
+        await until(pilot, lambda: "f60" in {str(k.value) for k in panel.table.rows})
+        # ! keeps them too (it filtered on top of the noise rule before).
+        await pilot.press("exclamation_mark")
+        await until(
+            pilot,
+            lambda: {str(k.value) for k in panel.table.rows} == {"f5", "f60"},
+        )
+
+
+async def test_reveal_lifts_the_filters_that_hide_the_flow_and_says_so(
+    flow_dir, monkeypatch
+):
+    """J from the Identity lens always lands on its flow: T, / and N give
+    way when they hide it, and a notice names each.
+    """
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        _ms, panel = await _lens_with_flows(app, pilot, flow_dir)
+        notes: list[str] = []
+        monkeypatch.setattr(app, "notify", lambda msg, **kw: notes.append(str(msg)))
+        await pilot.press("T")
+        panel.set_filter("fittrack")
+        await settle(pilot)
+        assert panel._app_only
+        assert "f7" not in {str(k.value) for k in panel.table.rows}
+        assert panel.reveal_flow("flow-7")
+        await settle(pilot)
+        assert not panel._app_only
+        assert panel._filter == ""
+        row_key = panel.table.coordinate_to_cell_key(
+            (panel.table.cursor_row, 0)
+        ).row_key.value
+        assert row_key == "f7"
+        assert len(notes) == 1
+        assert "spotlight-app filter off (T)" in notes[0]
+        assert "com.other.app" in notes[0]
+        assert "text filter cleared (/)" in notes[0]
+        assert "OS noise" not in notes[0]
+        assert "·" not in notes[0]
+        # A noise flow: N is turned on for it.
+        notes.clear()
+        assert panel.reveal_flow("flow-1")
+        await settle(pilot)
+        assert panel._show_noise
+        assert notes
+        assert "OS noise shown (N hides it again)" in notes[0]
+        # Nothing hides it: no notice.
+        notes.clear()
+        assert panel.reveal_flow("flow-2")
+        await settle(pilot)
+        assert notes == []
 
 
 async def test_caption_follows_ca_removal_and_app_proxy_changes(flow_dir, monkeypatch):

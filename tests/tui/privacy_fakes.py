@@ -130,6 +130,7 @@ def flow_hit(
     net_seq: int | None = None,
     direction: str = "sent",
     offsets=(28,),
+    app: str = "de.fittrack.pro",
 ) -> HitRecord:
     return HitRecord(
         v=1,
@@ -156,7 +157,7 @@ def flow_hit(
             "host": host,
             "method": "POST",
             "path": path,
-            "app": "de.fittrack.pro",
+            "app": app,
         },
         recipient={"label": recipient, "party": party, "host": host},
         tl_seq=tl_seq,

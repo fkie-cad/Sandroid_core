@@ -178,6 +178,7 @@ def _hit(marker_id, direction="sent", *, t=0.0, **kw) -> HitRecord:
         "host": kw.pop("host", "t.appsflyer.com"),
         "method": "POST",
         "path": "/api/v1/track",
+        "app": kw.pop("app", ""),
     }
     recipient = kw.pop("recipient", None)
     if recipient is None and source.get("type") == "flow":
@@ -541,6 +542,73 @@ async def test_found_column_reflects_hits_and_tints_rows(fakes) -> None:
         finally:
             il.REFRESH_MIN_S = 1.0
         assert lens.table.current_key() == "timezone"
+
+
+GMS = "com.google.android.gms,com.google.android.gsf"
+
+
+def test_found_words_tell_the_spotlight_app_from_other_apps() -> None:
+    """The SIM operator name "2 recipients" came from Play services and
+    eBay, not the spotlight app: the words say who sent it.
+    """
+    gms = _hit(
+        "sim_operator",
+        host="phonedeviceverification-pa.googleapis.com",
+        recipient={"label": "Google", "party": "third"},
+        app=GMS,
+    )
+    ebay = _hit("sim_operator", host="mobifts.ebay.com", app="com.ebay.mobile")
+    own = _hit("sim_operator", host="t.appsflyer.com", app=PKG)
+    unnamed = _hit("sim_operator", host="x.example", app="")  # fmt: skip
+    found = il.Found([gms, ebay], app=PKG)
+    assert found.words() == "other apps, 2 recipients"
+    assert found.sentence() == (
+        f"not sent by {PKG}, other apps sent it to 2 recipients"
+    )
+    found = il.Found([gms, ebay, own], app=PKG)
+    assert found.words() == "1 recipient, other apps 2"
+    assert found.sentence() == f"{PKG} sent it to 1 recipient, other apps to 2"
+    # Only the spotlight app, no spotlight app, or no app known: as before.
+    assert il.Found([own], app=PKG).words() == "1 recipient"
+    assert il.Found([gms, ebay, own]).words() == "3 recipients"
+    assert il.Found([unnamed], app=PKG).words() == "1 recipient"
+    assert il.Found([unnamed, gms], app=PKG).sentence() == (
+        f"not sent by {PKG}, other apps sent it to 1 recipient, "
+        "apps Sandroid could not name to 1"
+    )
+    assert il.sender_words(GMS) == (
+        "Google Play services (com.google.android.gms, com.google.android.gsf)"
+    )
+    assert il.sender_words("") == "an app Sandroid could not name"
+    # The spotlight app's groups come first in the Found tab.
+    keys = [k for k, _g in il.ordered_hits([gms, ebay, own], PKG)]
+    assert keys[0] == ("flow", "t.appsflyer.com", PKG)
+    for text in (found.words(), found.sentence()):
+        assert not set(GLYPHS + "·") & set(text)
+
+
+async def test_found_tab_names_the_sending_app(fakes) -> None:
+    fakes.privacy.records = [
+        _hit("gaid", host="phonedeviceverification-pa.googleapis.com",
+             recipient={"label": "Google", "party": "third"}, app=GMS, t=1),
+        _hit("gaid", host="t.appsflyer.com", flow_id="f2", app=PKG, t=2),
+    ]  # fmt: skip
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        lens = await _open_lens(app, pilot)
+        assert _cell(lens, "gaid", "found") == "1 recipient, other apps 1"
+        lens.select_value("gaid")
+        content = lens.content_for(lens.selected_row())
+        assert f"{PKG} sent it to 1 recipient, other apps to 1" in content.subtitle
+        sections = [t.plain for _h, t in content.tabs[0][1]]
+        assert sections[0].startswith("t.appsflyer.com")
+        assert f"sent by {PKG}, the spotlight app" in sections[0]
+        assert (
+            "sent by Google Play services (com.google.android.gms, "
+            f"com.google.android.gsf), not {PKG}"
+        ) in sections[1]
+        # { } and J follow the drawn order: the spotlight app's hit first.
+        assert lens.selected_hit().source["app"] == PKG
 
 
 async def test_columns_widen_when_a_live_hit_arrives(fakes) -> None:
