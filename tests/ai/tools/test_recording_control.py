@@ -37,6 +37,7 @@ class _FakeRecordingController:
         self.start_rewind_calls: list[dict[str, Any]] = []
         self.start_rewind_result: dict[str, Any] = {"success": True}
         self.review = {"rec_id": "rec-1", "changed_files": []}
+        self.scopes: list[str | None] = []
         self._is_recording = False
         self._is_replaying = False
         self.current_recording_label: str | None = None
@@ -45,7 +46,8 @@ class _FakeRecordingController:
         self.start_recording_calls.append(label)
         return self.start_recording_result
 
-    def stop_recording_chat(self):
+    def stop_recording_chat(self, scope=None):
+        self.scopes.append(scope)
         return self.stop_recording_result
 
     def start_rewind_chat(self, paths=None, replay=True, owner_id=None):
@@ -54,7 +56,8 @@ class _FakeRecordingController:
         )
         return self.start_rewind_result
 
-    def review_dict(self):
+    def review_dict(self, scope=None):
+        self.scopes.append(scope)
         return self.review
 
     def is_recording(self):
@@ -213,6 +216,17 @@ def test_get_recording_changes_is_read_only_passthrough(monkeypatch):
     assert recording_control.get_recording_changes() == fake.review
     spec = get_tool_registry().get_spec("get_recording_changes")
     assert spec.risk == RiskTier.READ_ONLY
+    assert recording_control.get_recording_changes(scope="device") == fake.review
+    assert fake.scopes == [None, "device"]
+
+
+def test_review_tools_take_only_the_three_scope_words(monkeypatch):
+    fake = _FakeRecordingController()
+    monkeypatch.setattr(controller_registry, "get_recording_controller", lambda: fake)
+    recording_control.stop_device_recording(scope="app")
+    with pytest.raises(ToolExecutionError):
+        recording_control.get_recording_changes(scope="everything")
+    assert fake.scopes == ["app"]
 
 
 # =============================================================================

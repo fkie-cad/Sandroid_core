@@ -4,11 +4,14 @@ The user-approved flow (see ``docs/REWIND_PLAN.md``):
 
 1. ``r`` saves a **start point** (an emulator snapshot named
    ``sandroid_rec_<YYYYmmdd_HHMMSS>``) and starts recording (Tracking input
-   lines + the file monitor). A file list of the app's folders is taken.
+   lines). A file list of the whole device's ``/data`` is taken. No app
+   needs to be selected, and the file monitor is not started.
 2. The user does the action on the device.
-3. ``r`` again stops: a second file list is taken, the two lists plus the
-   file monitor's paths give the **Review** list (new / changed / deleted),
-   with the requests seen during the recording.
+3. ``r`` again stops: a second file list is taken; the two lists give the
+   **Review** list (new / changed / deleted), shown by scope (the app's
+   folders, custom paths, the whole device) and owner. A running file
+   monitor only marks which process wrote a listed file. Every recording
+   is saved as a Sessions row at Stop.
 4. Selecting a file watches it (★) and pulls it at once: that pull is
    **After**.
 5. **Rewind** loads the start point and pulls **Before** of every selected
@@ -31,7 +34,6 @@ import json
 import logging
 import os
 import re
-import shlex
 import shutil
 import threading
 import time
@@ -259,6 +261,18 @@ class Recording:
     #: The device's timezone at the start (``persist.sys.timezone``); the
     #: verdict reads ISO times without a zone in it. None: unknown.
     device_tz: str | None = None
+    #: Its row in the Sessions lens (one per recording, saved at Stop and
+    #: after each Rewind; ``core/run_history``). Empty: not saved yet.
+    run_id: str = ""
+    #: ``{app id: [package, ...]}`` (``/data/system/packages.list``), app ids
+    #: as strings (JSON keys): who owns a file outside the app's folders.
+    owners: dict[str, list[str]] = field(default_factory=dict)
+    #: The monitor dialog's paths at the start: Review's "Custom paths".
+    custom_paths: list[str] = field(default_factory=list)
+    #: The file monitor ran at the start / at the stop (it only marks which
+    #: process wrote a listed file). None: unknown (older recordings).
+    monitor_on: bool | None = None
+    monitor_on_stop: bool | None = None
 
     @property
     def start_point_name(self) -> str | None:
@@ -622,13 +636,22 @@ def import_recording(
 
 @dataclass(frozen=True)
 class FileFact:
-    """``size`` bytes, ``mtime`` (epoch s on the device clock), ``stamp``
-    (the exact modification time text, sub-second where the device has it).
+    """One file of a file list.
+
+    ``size`` bytes, ``mtime`` (epoch s on the device clock), ``stamp`` (the
+    exact modification time text, sub-second where the device has it). Whole
+    device lists (v2) add ``ctime`` (the exact status-change time text),
+    ``inode``, the owner ``uid`` and ``perm`` (octal permissions); lists of
+    older recordings (v1) leave them None.
     """
 
     size: int
     mtime: int
     stamp: str
+    ctime: str | None = None
+    inode: int | None = None
+    uid: int | None = None
+    perm: str | None = None
 
 
 def app_dirs(pkg: str) -> list[str]:
@@ -638,43 +661,185 @@ def app_dirs(pkg: str) -> list[str]:
     return [d.format(pkg=pkg) for d in APP_DIRS]
 
 
-def file_list_command(pkg: str) -> str:
-    """Device shell command listing every file of the app's folders.
+#: The folder the whole device file list covers (one filesystem, ``-xdev``).
+LIST_ROOT = "/data"
+#: Pruned from the list: a bind mount of ``/data/data`` on the same
+#: filesystem (every app file would be listed twice).
+LIST_PRUNE = "/data/user/0"
+#: Fewer lines than this in a whole device list: adb is probably not root,
+#: and the list misses most of the device.
+LIST_FEW_LINES = 1000
+#: First line of a kept whole device list (v2: eight columns).
+LIST_HEADER = "#sandroid-files v2"
 
-    One line per file: ``<size> <mtime s> <mtime text> <path>`` (toybox
-    ``stat -c '%s %Y %y %n'``). Missing folders are skipped quietly.
+
+def file_list_command() -> str:
+    """Device shell command listing every file of the device's ``/data``.
+
+    One line per file: ``size|mtime s|mtime text|ctime text|inode|uid|
+    permissions|path`` (toybox ``stat -c``). ``-print0 | xargs -0`` and not
+    ``find -exec stat {} +``: toybox's ``-exec ... +`` silently drops a whole
+    batch on "Argument list too long". Shared storage is listed through its
+    lower filesystem ``/data/media/0`` (see :func:`list_path`).
     """
-    dirs = " ".join(shlex.quote(d) for d in app_dirs(pkg))
     return (
-        f'for d in {dirs}; do [ -d "$d" ] && '
-        "find \"$d\" -type f -exec stat -c '%s %Y %y %n' {} + ; "
-        "done 2>/dev/null"
+        f"find {LIST_ROOT} -xdev -path {LIST_PRUNE} -prune -o -type f -print0 "
+        "2>/dev/null | xargs -0 stat -c '%s|%Y|%y|%z|%i|%u|%a|%n' 2>/dev/null"
     )
 
 
+_LIST8_RE = re.compile(
+    r"^(\d+)\|(\d+)\|([^|]*)\|([^|]*)\|(\d+)\|(\d+)\|([0-7]+)\|(/.*)$"
+)
 _LIST_RE = re.compile(r"^(\d+) (\d+) (\S+ \S+(?: [+-]\d{4})?) (/.*)$")
 _LIST_SHORT_RE = re.compile(r"^(\d+) (\d+) (/.*)$")
 
 
+def list_path(path: str) -> str:
+    """The key a file list uses for ``path`` (``/data/media/0/x`` is
+    ``/sdcard/x``, aliases canonical): :func:`sandroid.core.adb_utils.list_path`.
+    """
+    from sandroid.core.adb_utils import list_path as _list_path
+
+    return _list_path(path)
+
+
 def parse_file_list(text: str) -> dict[str, FileFact]:
-    """``{path: FileFact}`` of :func:`file_list_command` output."""
+    """``{path: FileFact}`` of :func:`file_list_command` output.
+
+    Also reads the four-field lines of older Sandroid versions
+    (``stat -c '%s %Y %y %n'``). Paths are keyed by :func:`list_path`.
+    """
     out: dict[str, FileFact] = {}
     for raw in (text or "").splitlines():
         line = raw.rstrip("\r")
+        m = _LIST8_RE.match(line)
+        if m:
+            out[list_path(m[8])] = FileFact(
+                int(m[1]), int(m[2]), m[3], m[4], int(m[5]), int(m[6]), m[7]
+            )
+            continue
         m = _LIST_RE.match(line)
         if m:
-            out[m[4]] = FileFact(int(m[1]), int(m[2]), m[3])
+            out[list_path(m[4])] = FileFact(int(m[1]), int(m[2]), m[3])
             continue
         m = _LIST_SHORT_RE.match(line)
         if m:
-            out[m[3]] = FileFact(int(m[1]), int(m[2]), m[2])
+            out[list_path(m[3])] = FileFact(int(m[1]), int(m[2]), m[2])
     return out
 
 
+def _cell(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
 def write_file_list(path: Path, facts: dict[str, FileFact]) -> None:
-    """Keep a list as TSV (size, mtime, stamp, path) next to recording.json."""
-    lines = [f"{f.size}\t{f.mtime}\t{f.stamp}\t{p}" for p, f in sorted(facts.items())]
-    path.write_text("\n".join(lines) + ("\n" if lines else ""))
+    """Keep a list as TSV next to recording.json (v2: header + 8 columns)."""
+    lines = [LIST_HEADER] + [
+        "\t".join(
+            (
+                str(f.size),
+                str(f.mtime),
+                f.stamp,
+                _cell(f.ctime),
+                _cell(f.inode),
+                _cell(f.uid),
+                _cell(f.perm),
+                p,
+            )
+        )
+        for p, f in sorted(facts.items())
+    ]
+    path.write_text("\n".join(lines) + "\n")
+
+
+def _opt_int(text: str) -> int | None:
+    return int(text) if text else None
+
+
+def read_file_list(path: Path) -> dict[str, FileFact] | None:
+    """A list :func:`write_file_list` kept (v2), or the four-column TSV of
+    older recordings (v1: size, mtime, stamp, path). None: unreadable.
+    """
+    try:
+        text = path.read_text()
+    except OSError:
+        return None
+    out: dict[str, FileFact] = {}
+    lines = text.splitlines()
+    v2 = bool(lines) and lines[0].strip() == LIST_HEADER
+    try:
+        for line in lines[1:] if v2 else lines:
+            if not line:
+                continue
+            if v2:
+                size, mtime, stamp, ctime, inode, uid, perm, p = line.split("\t", 7)
+                out[p] = FileFact(
+                    int(size),
+                    int(mtime),
+                    stamp,
+                    ctime or None,
+                    _opt_int(inode),
+                    _opt_int(uid),
+                    perm or None,
+                )
+            else:
+                size, mtime, stamp, p = line.split("\t", 3)
+                out[list_path(p)] = FileFact(int(size), int(mtime), stamp)
+    except ValueError:
+        return None
+    return out
+
+
+def list_version(path: Path) -> int | None:
+    """2 for a whole device list, 1 for an app's-folders list, None:
+    unreadable.
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            first = handle.readline().strip()
+    except OSError:
+        return None
+    return 2 if first == LIST_HEADER else 1
+
+
+def only_app_dirs(facts: dict[str, FileFact], pkg: str | None) -> dict[str, FileFact]:
+    """The facts inside the app's folders (to diff a whole device list
+    against the app's-folders list of a recording made before whole device
+    lists).
+    """
+    return {p: f for p, f in facts.items() if in_app_dirs(p, pkg)}
+
+
+def classify(old: FileFact | None, new: FileFact | None) -> tuple[str, str] | None:
+    """``(state, detail)`` of one file between two lists, None: unchanged.
+
+    ``state`` is ``new`` / ``changed`` / ``deleted``. A changed file's
+    ``detail`` says what the size and time do not show: ``replaced`` (a new
+    file took its name: another inode), ``permissions changed`` (mode or
+    owner) or ``time unchanged`` (only the status-change time moved: content
+    rewritten and the modification time set back). A field is compared only
+    when both lists have it.
+    """
+    if old is None and new is None:
+        return None
+    if old is None:
+        return ("new", "")
+    if new is None:
+        return ("deleted", "")
+
+    def differs(a: Any, b: Any) -> bool:
+        return a is not None and b is not None and a != b
+
+    if differs(old.inode, new.inode):
+        return ("changed", "replaced")
+    if (old.size, old.stamp) != (new.size, new.stamp):
+        return ("changed", "")
+    if differs(old.perm, new.perm) or differs(old.uid, new.uid):
+        return ("changed", "permissions changed")
+    if differs(old.ctime, new.ctime):
+        return ("changed", "time unchanged")
+    return None
 
 
 def diff_file_lists(
@@ -683,25 +848,34 @@ def diff_file_lists(
     """New, changed and deleted files between two lists."""
     out: list[dict[str, Any]] = []
     for path, fact in stop.items():
-        old = start.get(path)
-        if old is None:
-            out.append(_entry(path, "new", fact))
-        elif (old.size, old.stamp) != (fact.size, fact.stamp):
-            out.append(_entry(path, "changed", fact))
+        verdict = classify(start.get(path), fact)
+        if verdict is not None:
+            out.append(_entry(path, verdict[0], fact, verdict[1]))
     for path, fact in start.items():
         if path not in stop:
             out.append(_entry(path, "deleted", fact))
     return sort_changes(out)
 
 
-def _entry(path: str, state: str, fact: FileFact | None) -> dict[str, Any]:
+def _entry(
+    path: str, state: str, fact: FileFact | None, detail: str = ""
+) -> dict[str, Any]:
     return {
         "path": path,
         "state": state,
+        "detail": detail,
         "size": fact.size if fact else None,
         "mtime": fact.mtime if fact else None,
+        "uid": fact.uid if fact else None,
         "source": "list",
     }
+
+
+def state_words(entry: dict[str, Any]) -> str:
+    """``changed``, ``changed, time unchanged``, ``new`` ..."""
+    state = str(entry.get("state") or "")
+    detail = entry.get("detail")
+    return f"{state}, {detail}" if detail else state
 
 
 def main_database(path: str) -> str:
@@ -728,67 +902,227 @@ def sort_changes(entries: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def in_app_dirs(path: str, pkg: str | None) -> bool:
     """``path`` is inside one of the app's data folders."""
-    from sandroid.core.adb_utils import canonical_device_path
-
     if not pkg:
         return False
-    path = canonical_device_path(path)
+    path = list_path(path)
     for d in APP_DIRS:
-        root = canonical_device_path(d.format(pkg=pkg))
+        root = list_path(d.format(pkg=pkg))
         if path == root or path.startswith(root + "/"):
             return True
     return False
 
 
-def monitor_changes(lines: Iterable[dict], pkg: str | None) -> list[dict[str, Any]]:
-    """The file monitor's paths (``files/create|modify|delete|rename``)."""
-    seen: dict[str, dict[str, Any]] = {}
+def in_paths(path: str, roots: Iterable[str]) -> bool:
+    """``path`` is one of ``roots`` or below one (all keyed by
+    :func:`list_path`).
+    """
+    path = list_path(path)
+    for root in roots:
+        root = list_path(root)
+        if root == "/" or path == root or path.startswith(root + "/"):
+            return True
+    return False
+
+
+# -- owners ---------------------------------------------------------------
+
+#: The command that reads the uid of every app (``adb root``).
+PACKAGES_LIST_COMMAND = "cat /data/system/packages.list 2>/dev/null"
+#: First app id; below it the uid is Android's own (system, media_rw ...).
+FIRST_APP_ID = 10000
+#: SDK sandbox processes run as their app's id + 10000.
+SDK_SANDBOX_IDS = (20000, 29999)
+#: Isolated processes (renderers, isolated services) and above.
+FIRST_ISOLATED_ID = 90000
+#: Shared storage folders that belong to one app by their path.
+_SHARED_APP_DIR_RE = re.compile(r"^/sdcard/Android/(?:data|media|obb)/([^/]+)(?:/|$)")
+
+
+def parse_packages_list(text: str) -> dict[int, list[str]]:
+    """``{app id: [package, ...]}`` of ``/data/system/packages.list``
+    (several packages share one id with ``sharedUserId``).
+    """
+    out: dict[int, list[str]] = {}
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 2 or not parts[1].isdigit():
+            continue
+        names = out.setdefault(int(parts[1]), [])
+        if parts[0] not in names:
+            names.append(parts[0])
+    return out
+
+
+def _owner_names(owners: dict[Any, list[str]] | None, app_id: int) -> list[str]:
+    owners = owners or {}
+    return list(owners.get(app_id) or owners.get(str(app_id)) or [])
+
+
+def _app_words(names: list[str], pkg: str | None) -> str:
+    if pkg and pkg in names:
+        return "the app"
+    return f"{'other app' if pkg else 'app'} {', '.join(names)}"
+
+
+def owner_words(
+    uid: int | None,
+    owners: dict[Any, list[str]] | None,
+    pkg: str | None,
+    path: str | None = None,
+) -> str:
+    """Who a file belongs to, in plain words.
+
+    ``the app`` (the selected one), ``other app <pkg>`` (``app <pkg>`` when
+    no app is selected), ``Android system``, ``shared storage``,
+    ``isolated process`` or ``unknown app (uid N)``. Files in shared
+    storage's app folders (``/sdcard/Android/data/<pkg>`` ...) belong to
+    that app by their path: MediaProvider owns them on disk.
+    """
+    if path:
+        p = list_path(path)
+        m = _SHARED_APP_DIR_RE.match(p)
+        if m:
+            return _app_words([m[1]], pkg)
+        if p == "/sdcard" or p.startswith("/sdcard/"):
+            names = _owner_names(owners, uid % 100000) if uid is not None else []
+            if (
+                uid is None
+                or uid % 100000 < FIRST_APP_ID
+                or any("providers.media" in n for n in names)
+            ):
+                return "shared storage"
+    if uid is None:
+        return "owner unknown"
+    app_id = uid % 100000
+    if app_id < FIRST_APP_ID:
+        return "Android system"
+    if app_id >= FIRST_ISOLATED_ID:
+        return "isolated process"
+    if SDK_SANDBOX_IDS[0] <= app_id <= SDK_SANDBOX_IDS[1]:
+        app_id -= 10000
+    names = _owner_names(owners, app_id)
+    if not names:
+        return f"unknown app (uid {uid})"
+    return _app_words(names, pkg)
+
+
+# -- the Review list --------------------------------------------------------
+
+#: Review's "Show:" choices (the monitor's scope words).
+SCOPES = (
+    ("app", "App's folders"),
+    ("custom", "Custom paths"),
+    ("device", "Whole device"),
+)
+SCOPE_WORDS = dict(SCOPES)
+#: Groups of the Review list.
+IN_APP_GROUP = "In the app's folders"
+ELSEWHERE_GROUP = "Elsewhere on the device"
+
+
+def default_scope(pkg: str | None) -> str:
+    """App's folders with an app, else the whole device."""
+    return "app" if pkg else "device"
+
+
+def scope_filter(
+    entries: Iterable[dict[str, Any]],
+    scope: str,
+    pkg: str | None,
+    custom_paths: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+    """The entries ``scope`` shows: ``app`` (the app's folders), ``custom``
+    (under the custom paths) or ``device`` (all of them).
+    """
+    entries = list(entries)
+    if scope == "app":
+        return [e for e in entries if in_app_dirs(e.get("path") or "", pkg)]
+    if scope == "custom":
+        roots = [p for p in custom_paths if p]
+        if not roots:
+            return []
+        return [e for e in entries if in_paths(e.get("path") or "", roots)]
+    return entries
+
+
+def group_changes(
+    entries: Iterable[dict[str, Any]],
+    pkg: str | None,
+    owners: dict[Any, list[str]] | None,
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    """``[(group words, entries)]``: the app's folders first, then the rest
+    by owner (most files first). Entries keep their order.
+    """
+    mine: list[dict[str, Any]] = []
+    rest: dict[str, list[dict[str, Any]]] = {}
+    for e in entries:
+        path = e.get("path") or ""
+        if in_app_dirs(path, pkg):
+            mine.append(e)
+            continue
+        who = owner_words(e.get("uid"), owners, pkg, path)
+        rest.setdefault(who, []).append(e)
+    out: list[tuple[str, list[dict[str, Any]]]] = []
+    if mine:
+        out.append((IN_APP_GROUP, mine))
+    for who, items in sorted(rest.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        title = f"{ELSEWHERE_GROUP}: {who}" if pkg else who[:1].upper() + who[1:]
+        out.append((title, items))
+    return out
+
+
+def monitor_writers(lines: Iterable[dict]) -> dict[str, list[str]]:
+    """``{path: [process, ...]}`` the file monitor saw write or touch
+    (``files/create|modify|delete|rename`` lines), keyed by
+    :func:`list_path`.
+    """
+    out: dict[str, list[str]] = {}
     for line in lines:
         if line.get("src") != "files":
             continue
         data = line.get("data") or {}
-        kind = line.get("kind")
-        if data.get("dir"):
+        if data.get("dir") or line.get("kind") not in (*_FILE_OPS, "rename"):
             continue
-        targets: list[tuple[str, str]] = []
-        if kind in _FILE_OPS and data.get("path"):
-            targets.append((data["path"], _FILE_OPS[kind]))
-        elif kind == "rename":
-            if data.get("path"):
-                targets.append((data["path"], "deleted"))
-            if data.get("new_path"):
-                targets.append((data["new_path"], "new"))
-        for path, state in targets:
-            prev = seen.get(path)
-            if prev is not None and prev["state"] == "new" and state == "changed":
-                state = "new"
-            seen[path] = {
-                "path": path,
-                "state": state,
-                "size": None,
-                "mtime": None,
-                "source": "monitor",
-                "outside_app": not in_app_dirs(path, pkg),
-            }
-    return list(seen.values())
+        process = data.get("process")
+        if not process:
+            continue
+        for p in (data.get("path"), data.get("new_path")):
+            if not p:
+                continue
+            names = out.setdefault(list_path(p), [])
+            if process not in names:
+                names.append(str(process))
+    return out
 
 
-def merge_changes(
-    listed: list[dict[str, Any]], monitored: list[dict[str, Any]]
+def annotate_changes(
+    listed: list[dict[str, Any]], writers: dict[str, list[str]]
 ) -> list[dict[str, Any]]:
-    """The list's entries, plus monitor paths the list does not have."""
-    from sandroid.core.adb_utils import canonical_device_path
+    """Mark the list's entries the monitor saw (``written_by``); never adds
+    rows: a file made and removed during the recording has no Before and
+    After (the live monitor view shows it).
+    """
+    for entry in listed:
+        names = writers.get(list_path(entry.get("path") or ""))
+        if names:
+            entry["written_by"] = list(names)
+        else:
+            entry.pop("written_by", None)
+    return listed
 
-    by_path = {canonical_device_path(e["path"]): e for e in listed}
-    out = list(listed)
-    for entry in monitored:
-        key = canonical_device_path(entry["path"])
-        if key in by_path:
-            by_path[key]["source"] = "list+monitor"
-            continue
-        by_path[key] = entry
-        out.append(entry)
-    return sort_changes(out)
+
+def monitor_words(on_start: bool | None, on_stop: bool | None) -> str:
+    """The Review line about the monitor ("" when it ran throughout)."""
+    if on_start and on_stop:
+        return ""
+    if on_start or on_stop:
+        return (
+            "Monitor was on for part of the recording: which process wrote a "
+            "file is shown only where it saw it."
+        )
+    if on_start is None and on_stop is None:
+        return ""
+    return "Monitor was off: which process wrote a file is not shown."
 
 
 # ---------------------------------------------------------------------------

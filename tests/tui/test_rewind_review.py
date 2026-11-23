@@ -103,14 +103,16 @@ async def test_review_lists_files_and_requests_and_selecting_calls_the_controlle
     async with app.run_test(size=(140, 50)) as pilot:
         await until(pilot, lambda: app.screen is modal)
         files = modal.query_one("#review-files", SelectionList)
-        assert files.option_count == 2
+        # The group header ("In the app's folders (2)") and the two files.
+        assert files.option_count == 3
+        assert "In the app's folders (2)" in str(files.get_option_at_index(0).prompt)
         reqs = modal.query_one("#review-requests", SelectionList)
         assert reqs.display
         assert reqs.option_count == 1
         hint = str(modal.query_one("#requests-hint", Static).render())
         assert "compared after Rewind + Replay" in hint
         files.focus()
-        files.highlighted = 0
+        files.highlighted = 1
         await pilot.press("space")  # a user toggle (not a programmatic select)
         await until(pilot, lambda: ctl.selected)
         assert ctl.selected == [("/data/data/org.x/databases/c.sqlite", True)]
@@ -667,6 +669,7 @@ def test_late_list_is_diffed_against_its_own_start_list(controller, monkeypatch)
     a, b = _rec(), _rec()
     b.rec_id = "rec-2"
     assert controller._begin_capture(a) is None
+    controller._rec = a  # what _start_worker does after the capture began
     assert controller._begin_capture(b) is None  # a newer recording starts
     controller._collect_changes(a, "files_late.tsv")
     assert {(e["path"], e["state"]) for e in a.changed} == {
@@ -758,11 +761,13 @@ def test_stopping_a_recording_sweeps_the_apps_data_on_its_own_thread(
     deadline = _time.monotonic() + 5
     while not calls and _time.monotonic() < deadline:
         _time.sleep(0.01)
+    # The records carry the recording's Sessions row, saved at Stop.
+    assert rec.run_id
     assert calls == [
         {
             "package": "org.x",
             "serial": "emulator-5560",
-            "run_id": None,
+            "run_id": rec.run_id,
             "wait": SWEEP_WAIT_S,
             "thread": "rewind-privacy-sweep",
         }
@@ -783,26 +788,32 @@ def test_stopping_a_recording_sweeps_the_apps_data_on_its_own_thread(
 def test_rewind_replay_sweeps_before_the_run_is_saved_with_its_id(
     controller, monkeypatch
 ):
-    """After a Rewind + Replay the sweep runs before the run is saved and
-    its records carry the run's id (the run's Privacy tab includes them).
-    A plain Rewind (the device back at the start point) sweeps nothing.
+    """After a Rewind + Replay the sweep runs before the recording's row is
+    saved and its records carry the id the row is saved with (the row's
+    Privacy tab includes them), also when a sealed row moves the recording
+    to a new id. A plain Rewind (the device back at the start point)
+    sweeps nothing.
     """
+    from sandroid.core import run_history
+
     calls = _sweep_calls(monkeypatch)
     order: list[str] = []
     saved: list = []
+    real_save = controller._save_row
 
     def run(self, replay=False):
         return rewind.RunOutcome(
             n=2, mode="rewind-replay" if replay else "rewind", result="replayed"
         )
 
-    def persist(rec, outcome, run_id=None):
+    def save_row(rec, notify=True, run_id=None):
         order.append("persist")
-        saved.append(run_id)
-        return run_id
+        out = real_save(rec, notify=notify, run_id=run_id)
+        saved.append(out)
+        return out
 
     monkeypatch.setattr(rewind.RewindRunner, "run", run)
-    monkeypatch.setattr(controller, "_persist", persist)
+    monkeypatch.setattr(controller, "_save_row", save_row)
     real = controller._privacy_sweep
     controller._privacy_sweep = lambda rec, run_id=None: (
         order.append("sweep"),
@@ -813,9 +824,20 @@ def test_rewind_replay_sweeps_before_the_run_is_saved_with_its_id(
     controller._state = "running"
     out = controller._rewind_worker(rec, True, controller.view)
     assert order == ["sweep", "persist"]
-    assert out["run_id"] == saved[0]
+    assert out["run_id"] == saved[0] == rec.run_id
     assert [c["run_id"] for c in calls] == [saved[0]]
     assert calls[0]["package"] == "org.x"
+    # The row was sealed (a report written): the recording moves to a new
+    # id, and the sweep's records carry that new id.
+    calls.clear()
+    order.clear()
+    sealed = rec.run_id
+    monkeypatch.setattr(run_history, "is_sealed", lambda run_id: run_id == sealed)
+    controller._state = "running"
+    out = controller._rewind_worker(rec, True, controller.view)
+    assert order == ["sweep", "persist"]
+    assert out["run_id"] == saved[1] != sealed
+    assert [c["run_id"] for c in calls] == [saved[1]]
     # Rewind only: no sweep.
     calls.clear()
     order.clear()
@@ -945,7 +967,9 @@ def test_snapshot_load_failure_resumes_the_monitor_and_pulls_nothing(
     )
     monkeypatch.setattr(rewind.RewindRunner, "_emit", lambda self, *a, **k: 1)
     monkeypatch.setattr(controller, "_stop_monitor_before_revert", lambda: "cfg")
-    monkeypatch.setattr(controller, "_persist", lambda rec, out, run_id=None: None)
+    monkeypatch.setattr(
+        controller, "_save_row", lambda rec, notify=True, run_id=None: None
+    )
     resumed: list = []
     toasts: list = []
     controller._resume_monitor = lambda cfg: resumed.append(cfg) or True
@@ -1099,10 +1123,17 @@ def test_late_list_and_rewind_never_overlap(controller, monkeypatch):
     t = threading.Thread(target=controller._late_writes, args=(rec, 0))
     t.start()
     assert entered.wait(5)
-    assert controller._list_lock.locked()  # a Rewind's worker waits here
+
+    def free() -> bool:  # from this thread: the lock is re-entrant
+        if controller._list_lock.acquire(blocking=False):
+            controller._list_lock.release()
+            return True
+        return False
+
+    assert not free()  # a Rewind's worker waits here
     release.set()
     t.join(5)
-    assert not controller._list_lock.locked()
+    assert free()
 
 
 def test_replay_requests_are_taken_by_time_including_late_ones(controller, monkeypatch):
@@ -1166,7 +1197,11 @@ async def test_results_are_visible_at_200x55():
         assert row.size.height <= 3  # was ~17 empty rows (height 1fr)
 
 
-def test_a_rewind_run_is_timed_from_its_own_start(controller, monkeypatch):
+def test_the_recording_row_keeps_its_window_and_lists_each_rewind(
+    controller, monkeypatch
+):
+    from datetime import datetime
+
     from sandroid.core import run_history
 
     saved = []
@@ -1174,13 +1209,56 @@ def test_a_rewind_run_is_timed_from_its_own_start(controller, monkeypatch):
     monkeypatch.setattr(
         "sandroid.core.timeline.timeline_folder", lambda: rewind.recordings_root()
     )
+    notified: list[str] = []
+    controller._on_run_saved = notified.append
     rec = _rec()
-    rec.runs = [{"n": 2, "kind": "rewind", "started": 5000.0, "loaded": True}]
-    outcome = rewind.RunOutcome(n=2, mode="rewind", result="rewound")
-    assert controller._persist(rec, outcome)
-    from datetime import datetime
+    # At Stop: one row for the recording, no Rewind yet.
+    run_id = controller._save_row(rec)
+    assert run_id
+    assert rec.run_id == run_id
+    assert notified == [run_id]
+    row = saved[-1]
+    assert (row.mode, row.result) == ("record", "recorded")
+    assert row.counts == {"changed": 1, "new": 1, "deleted": 0,
+                          "recorded": 2, "compared": 0}  # fmt: skip
+    assert row.changed_files == ["/data/data/org.x/databases/c.sqlite"]
+    assert row.new_files == ["/data/data/org.x/files/new.json"]
+    assert row.rewind["runs"] == []
+    assert row.rewind["start_point_gone"] is False
+    # After a Rewind: the same row, the recording's window, the run's own
+    # times in rewind["runs"].
+    rec.runs = [{"n": 2, "kind": "rewind", "started": 5000.0, "ended": 5010.0,
+                 "result": "rewound", "loaded": True}]  # fmt: skip
+    assert controller._save_row(rec, notify=False) == run_id
+    row = saved[-1]
+    assert datetime.fromisoformat(row.recorded_at).timestamp() == rec.started
+    assert datetime.fromisoformat(row.completed_at).timestamp() == 5010.0
+    assert row.record_window == [rec.started, rec.stopped]
+    assert (row.mode, row.result) == ("rewind", "rewound")
+    (run,) = row.rewind["runs"]
+    assert (run["n"], run["started"], run["result_words"]) == (2, 5000.0, "rewound")
+    assert rec.runs[-1]["run_id"] == run_id
+    assert notified == [run_id]  # the Rewind worker notifies itself
 
-    assert datetime.fromisoformat(saved[0].recorded_at).timestamp() == 5000.0
+
+def test_a_sealed_row_is_never_rewritten(controller, monkeypatch):
+    from sandroid.core import run_history, run_report
+
+    monkeypatch.setattr(
+        "sandroid.core.timeline.timeline_folder", lambda: rewind.recordings_root()
+    )
+    rec = _rec()
+    first = controller._save_row(rec, notify=False)
+    folder = run_history.run_dir_for_scope(first)
+    run_report.write_hash_manifest(folder)  # a report was written for it
+    before = (folder / "run.json").read_bytes()
+    rec.runs = [{"n": 2, "kind": "rewind", "result": "rewound", "loaded": True}]
+    second = controller._save_row(rec, notify=False)
+    assert second != first
+    assert rec.run_id == second
+    assert (folder / "run.json").read_bytes() == before
+    assert run_report.verify_hash_manifest(folder).ok
+    assert run_history.load_run(second).mode == "rewind"
 
 
 def test_selecting_a_wal_file_watches_its_database(controller):
@@ -1324,9 +1402,10 @@ async def test_companion_rows_keep_their_own_names():
         modal.set_file_state("/data/data/org.x/c.sqlite", "After saved")
         await settle(pilot)
         sel = modal.query_one("#review-files", SelectionList)
-        prompts = [str(sel.get_option_at_index(i).prompt) for i in range(2)]
-        assert "c.sqlite-wal" in prompts[1]
-        assert "its database" in prompts[1]
+        # Row 0 is the group header.
+        prompts = [str(sel.get_option_at_index(i).prompt) for i in range(3)]
+        assert "c.sqlite-wal" in prompts[2]
+        assert "its database" in prompts[2]
 
 
 def test_run_kind_and_stop_words_follow_the_phase(controller):
@@ -1807,8 +1886,7 @@ def test_volatile_verdicts_reach_run_json_recording_json_and_the_ai(
     rec = _rec()
     rec.selected = [rec.changed[0]["path"]]
     rec.runs = [{"n": 2, "kind": "rewind-replay", "result": "replayed"}]
-    outcome = rewind.RunOutcome(n=2, mode="rewind-replay", result="replayed")
-    controller._persist(rec, outcome)
+    controller._save_row(rec, notify=False)
 
     path = rec.selected[0]
     record = saved[0]
@@ -1938,6 +2016,264 @@ async def test_first_click_on_the_unfocused_file_list_selects_that_row():
         modal.query_one("#review-name").focus()
         await settle(pilot)
         assert not files.has_focus
-        await pilot.click(files, offset=(4, 1))  # the second row
+        await pilot.click(files, offset=(4, 2))  # the second file (0: header)
         await until(pilot, lambda: ctl.selected)
         assert ctl.selected == [("/data/data/org.x/files/new.json", True)]
+
+
+# ---------------------------------------------------------------------------
+# whole device lists: r without an app, owners, scope and groups in Review
+# ---------------------------------------------------------------------------
+
+
+def _device_rec() -> rewind.Recording:
+    rec = _rec(requests=False)
+    rec.owners = {"10100": ["org.x"], "10200": ["com.other"]}
+    rec.custom_paths = ["/sdcard/Download"]
+    rec.monitor_on = rec.monitor_on_stop = False
+    rec.changed = [
+        {"path": "/data/data/org.x/files/a", "state": "changed", "uid": 10100,
+         "detail": "time unchanged", "written_by": ["org.x:sync"]},
+        {"path": "/data/system/packages.xml", "state": "changed", "uid": 1000},
+        {"path": "/data/data/com.other/c", "state": "new", "uid": 10200},
+        {"path": "/sdcard/Download/d.pdf", "state": "new", "uid": 1023},
+    ]  # fmt: skip
+    return rec
+
+
+def test_r_needs_no_app_and_never_starts_the_monitor(controller, monkeypatch):
+    from types import SimpleNamespace
+
+    from sandroid import services
+
+    monkeypatch.setattr(
+        controller, "_active_device", lambda: SimpleNamespace(serial="emulator-5560")
+    )
+    monkeypatch.setattr(
+        services,
+        "get_spotlight_service",
+        lambda: SimpleNamespace(get_effective_package=lambda: None),
+    )
+    problem, device, pkg = controller._start_problem()
+    assert problem is None
+    assert pkg is None
+    assert device.serial == "emulator-5560"
+    import inspect
+
+    from sandroid.tui.controllers.recording_controller import RecordingController
+
+    assert "ensure_monitor" not in inspect.signature(RecordingController).parameters
+
+
+def test_file_list_reads_owners_in_the_same_call_and_warns_when_short(
+    controller, monkeypatch
+):
+    calls: list = []
+    out = (
+        "5|10|t|c|7|10100|660|/data/data/org.x/files/a\n"
+        "--sandroid-owners--\n"
+        "org.x 10100 0 /data/user/0/org.x default 3003\n"
+    )
+
+    def shell(serial, timeout=60):
+        def run(cmd):
+            calls.append((cmd, timeout))
+            return out
+
+        return run
+
+    monkeypatch.setattr(type(controller), "_shell", staticmethod(shell))
+    warnings: list[str] = []
+    controller._log_warning = warnings.append
+    rec = _rec()
+    rewind.recording_dir(rec.rec_id).mkdir(parents=True)  # _begin_capture does
+    facts = controller._file_list(rec, "files_start.tsv")
+    assert set(facts) == {"/data/data/org.x/files/a"}
+    assert rec.owners == {"10100": ["org.x"]}
+    ((cmd, timeout),) = calls
+    assert timeout == 180
+    assert cmd.startswith(rewind.file_list_command())
+    assert rewind.PACKAGES_LIST_COMMAND in cmd
+    assert any("adb may not run as root" in w for w in warnings)
+    kept = rewind.recording_dir(rec.rec_id) / "files_start.tsv"
+    assert rewind.list_version(kept) == 2
+
+
+def test_begin_capture_copies_custom_paths_and_the_monitor_state(
+    controller, monkeypatch
+):
+    from types import SimpleNamespace
+
+    _capture_fakes(controller, monkeypatch, [{}, {}])
+    controller._get_task_service = lambda: SimpleNamespace(
+        register=lambda **_k: None,
+        unregister=lambda _n: None,
+        is_running=lambda name: name == "monitor",
+    )
+    controller._custom_paths = lambda: ["/sdcard/Download"]
+    old = _rec()
+    old.rec_id = "rec-0"
+    controller._start_facts = {"rec-0": {}, "rec-old": {}}
+    controller._rec = old
+    rec = _rec()
+    rec.rec_id = "rec-9"
+    assert controller._begin_capture(rec) is None
+    assert rec.custom_paths == ["/sdcard/Download"]
+    assert rec.monitor_on is True
+    # Older recordings' lists are dropped; the previous one may still refresh.
+    assert set(controller._start_facts) == {"rec-0", "rec-9"}
+
+
+def test_a_recording_started_before_whole_device_lists_diffs_its_app_folders(
+    controller, monkeypatch
+):
+    rec = _rec()
+    folder = rewind.recording_dir(rec.rec_id)
+    folder.mkdir(parents=True)
+    (folder / "files_start.tsv").write_text("1\t1\tt\t/data/data/org.x/a\n")
+    rec.file_lists["start"] = "files_start.tsv"
+    stop = {
+        "/data/data/org.x/a": rewind.FileFact(2, 2, "t2", "c", 1, 10100, "660"),
+        "/data/system/x": rewind.FileFact(1, 1, "t", "c", 2, 1000, "600"),
+    }
+    monkeypatch.setattr(controller, "_file_list", lambda r, name: stop)
+    monkeypatch.setattr(rewind, "lines_between", lambda *a, **k: [])
+    controller._collect_changes(rec, "files_stop.tsv")
+    assert [(e["path"], e["state"]) for e in rec.changed] == [
+        ("/data/data/org.x/a", "changed")
+    ]
+
+
+def test_ai_review_is_scoped_capped_and_counted(controller, monkeypatch):
+    rec = _device_rec()
+    out = controller.review_dict(rec)
+    assert out["scope"] == "app"
+    assert [e["path"] for e in out["changed_files"]] == ["/data/data/org.x/files/a"]
+    assert out["changed_files"][0]["owner"] == "the app"
+    assert (out["changed_files_in_scope"], out["changed_files_total"]) == (1, 4)
+    assert out["hidden_by_scope"] == 3
+    assert any("scope='device'" in n for n in out["notes"])
+    assert any("Monitor was off" in n for n in out["notes"])
+    whole = controller.review_dict(rec, scope="device")
+    assert [g["files"] for g in whole["groups"]] == [1, 1, 1, 1]
+    monkeypatch.setattr(type(controller), "AI_ROWS", 2)
+    capped = controller.review_dict(rec, scope="device")
+    assert len(capped["changed_files"]) == 2
+    assert any("first 2 of 4" in n for n in capped["notes"])
+    rec.pkg = None
+    assert controller.review_dict(rec)["scope"] == "device"
+
+
+async def test_review_groups_rows_and_filters_by_scope():
+    from textual.widgets import Select
+
+    rec = _device_rec()
+    modal = ReviewModal(rec, FakeController())
+    app = Host(modal)
+    async with app.run_test(size=(160, 50)) as pilot:
+        await until(pilot, lambda: app.screen is modal)
+        await settle(pilot)
+        files = modal.query_one("#review-files", SelectionList)
+
+        def prompts() -> list[str]:
+            return [
+                str(files.get_option_at_index(i).prompt)
+                for i in range(files.option_count)
+            ]
+
+        shown = prompts()
+        assert shown[0] == "In the app's folders (1)"
+        assert "changed, time unchanged" in shown[1]
+        assert "written by org.x:sync" in shown[1]
+        assert files.get_option_at_index(0).disabled
+        more = str(modal.query_one("#files-more", Static).render())
+        assert (
+            more == "3 more files changed elsewhere on the device (Show: Whole device)"
+        )
+        monitor = str(modal.query_one("#review-monitor", Static).render())
+        assert monitor == "Monitor was off: which process wrote a file is not shown."
+        modal.query_one("#review-scope", Select).value = "device"
+        await until(pilot, lambda: files.option_count == 8)
+        shown = prompts()
+        assert "Elsewhere on the device: Android system (1)" in shown
+        assert "Elsewhere on the device: other app com.other (1)" in shown
+        assert any("shared storage" in p for p in shown)
+        assert not modal.query_one("#files-more", Static).display
+        modal.query_one("#review-scope", Select).value = "custom"
+        await until(pilot, lambda: files.option_count == 2)
+        assert "d.pdf" in prompts()[1]
+        rec.custom_paths = []
+        modal.query_one("#review-scope", Select).value = "device"
+        await until(pilot, lambda: files.option_count == 8)
+        modal.query_one("#review-scope", Select).value = "custom"
+        await until(pilot, lambda: not files.display)
+        hint = str(modal.query_one("#files-hint", Static).render())
+        assert hint == "No custom paths set."
+
+
+async def test_review_without_an_app_shows_the_whole_device():
+    from textual.widgets import Select
+
+    rec = _device_rec()
+    rec.pkg = None
+    modal = ReviewModal(rec, FakeController())
+    app = Host(modal)
+    async with app.run_test(size=(160, 50)) as pilot:
+        await until(pilot, lambda: app.screen is modal)
+        await settle(pilot)
+        scope = modal.query_one("#review-scope", Select)
+        assert scope.value == "device"
+        assert [v for _w, v in modal._scope_options()] == ["custom", "device"]
+        files = modal.query_one("#review-files", SelectionList)
+        first = str(files.get_option_at_index(0).prompt)
+        assert "In the app's folders" not in first
+
+
+async def test_esc_closes_an_open_show_list_before_the_review():
+    from textual.widgets import Select
+
+    ctl = FakeController()
+    modal = ReviewModal(_device_rec(), ctl)
+    app = Host(modal)
+    async with app.run_test(size=(160, 50)) as pilot:
+        await until(pilot, lambda: app.screen is modal)
+        scope = modal.query_one("#review-scope", Select)
+        scope.expanded = True
+        await settle(pilot)
+        modal.action_cancel()
+        await settle(pilot)
+        assert app.screen is modal
+        assert not scope.expanded
+        assert not ctl.closed
+        modal.action_cancel()
+        await until(pilot, lambda: app.screen is not modal)
+        assert ctl.closed
+
+
+async def test_review_head_says_when_the_start_point_is_gone():
+    rec = _rec()
+    rec.start_point = {"name": "sandroid_rec_20261120_133600", "saved_ok": False,
+                       "deleted": True}  # fmt: skip
+    modal = ReviewModal(rec, FakeController())
+    app = Host(modal)
+    async with app.run_test(size=(140, 50)) as pilot:
+        await until(pilot, lambda: app.screen is modal)
+        head = str(modal.query_one("#review-head", Static).render())
+        assert "start point gone, cannot rewind" in head
+
+
+def test_renaming_in_review_renames_the_sessions_row(controller, monkeypatch):
+    from sandroid.core import run_history
+
+    labels: list = []
+    monkeypatch.setattr(
+        run_history,
+        "update_label",
+        lambda run_id, label: labels.append((run_id, label)),
+    )
+    rec = _rec()
+    controller._rec = rec
+    controller.rename("Login")  # not saved yet: no row to rename
+    rec.run_id = "20261123_100000_aaaaaa"
+    controller.rename("Login flow")
+    assert labels == [("20261123_100000_aaaaaa", "Login flow")]

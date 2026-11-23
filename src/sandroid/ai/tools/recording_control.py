@@ -84,8 +84,10 @@ _BATCH_REMOVED = (
 @sandroid_tool(
     name="start_device_recording",
     description=(
-        "Rewind, step 1: save a start point (emulator snapshot) and start "
-        "recording the analyst's input on the selected app. Tell the analyst "
+        "Rewind, step 1: save a start point (emulator snapshot), list the "
+        "whole device's files and start recording the analyst's input (an "
+        "app need not be selected; the file monitor is not started). Tell "
+        "the analyst "
         "to do the action, then call stop_device_recording. The recording "
         "is named 'Recording HH:MM' unless a label is given. "
         "number_of_runs/noise_filter are accepted but ignored (the batch "
@@ -124,7 +126,7 @@ def start_device_recording(
     :meth:`~sandroid.tui.controllers.recording_controller.RecordingController.start_recording_chat`.
 
     Returns:
-        ``{"success": False, "message": str}`` (no app selected, no device,
+        ``{"success": False, "message": str}`` (no device,
         the start point could not be saved, ...) or ``{"success": True,
         "rec_id", "name", "start_point"}``; ``ignored`` lists old batch
         parameters that were passed.
@@ -145,27 +147,54 @@ def start_device_recording(
     return result
 
 
+#: The optional ``scope`` argument of the Review-list tools.
+_SCOPE_PARAM = {
+    "type": "string",
+    "enum": ["app", "custom", "device"],
+    "description": (
+        "Which changed files to list: 'app' (the app's folders; default when "
+        "an app was selected), 'custom' (the monitor dialog's paths) or "
+        "'device' (the whole device; default without an app). Rows are "
+        "capped; 'groups' counts them by owner and 'hidden_by_scope' says "
+        "how many the scope leaves out."
+    ),
+}
+
+
+def _scope_arg(scope: str | None) -> str | None:
+    if scope is None or scope in _SCOPE_PARAM["enum"]:
+        return scope
+    raise ToolExecutionError("scope must be 'app', 'custom' or 'device'")
+
+
 @sandroid_tool(
     name="stop_device_recording",
     description=(
         "Rewind, step 2: stop the recording. Returns the Review list: the "
-        "files that changed (new/changed/deleted) and the requests seen. "
-        "Pass the files to compare to start_replay."
+        "files that changed (new/changed/deleted; the whole device is "
+        "listed, shown by scope and owner) and the requests seen. Every "
+        "recording is saved as a Sessions row ('run_id'). Pass the files to "
+        "compare to start_replay."
     ),
-    parameters={"type": "object", "properties": {}, "required": []},
+    parameters={
+        "type": "object",
+        "properties": {"scope": _SCOPE_PARAM},
+        "required": [],
+    },
     risk=RiskTier.REVERSIBLE,
     category="recording",
     releases=frozenset({ResourceId.INPUT_RECORDING}),
 )
-def stop_device_recording() -> dict[str, Any]:
+def stop_device_recording(scope: str | None = None) -> dict[str, Any]:
     """Stop the current recording and return the Review list.
 
     Real integration point:
     :meth:`~sandroid.tui.controllers.recording_controller.RecordingController.stop_recording_chat`.
     Does NOT rewind: call ``start_replay`` separately.
     """
+    scope = _scope_arg(scope)
     controller = _require_recording_controller()
-    return controller.stop_recording_chat()
+    return controller.stop_recording_chat(scope=scope)
 
 
 @sandroid_tool(
@@ -258,18 +287,23 @@ def start_replay(
         "'only_in_your_run' / 'only_in_the_replay') or 'replay did not "
         "change it' ('could not compare' when a copy is missing)."
     ),
-    parameters={"type": "object", "properties": {}, "required": []},
+    parameters={
+        "type": "object",
+        "properties": {"scope": _SCOPE_PARAM},
+        "required": [],
+    },
     risk=RiskTier.READ_ONLY,
     category="recording",
 )
-def get_recording_changes() -> dict[str, Any]:
+def get_recording_changes(scope: str | None = None) -> dict[str, Any]:
     """The Review list and the latest results (read-only).
 
     Real integration point:
     :meth:`~sandroid.tui.controllers.recording_controller.RecordingController.review_dict`.
     """
+    scope = _scope_arg(scope)
     controller = _require_recording_controller()
-    return controller.review_dict()
+    return controller.review_dict(scope=scope)
 
 
 @sandroid_tool(

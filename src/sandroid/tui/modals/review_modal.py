@@ -1,8 +1,11 @@
 """Review: what the recorded action changed, and the two Rewind buttons.
 
 Opens when a recording stops (``r`` again) and on ``p``. It lists the files
-that changed (new / changed / deleted) and, when Network data exists, the
-requests seen during the recording. Selecting a file watches it (★ in the
+that changed (new / changed / deleted: the start and stop file lists of the
+whole device) and, when Network data exists, the requests seen during the
+recording. "Show:" picks the scope (the app's folders, the custom paths,
+the whole device); rows are grouped: the app's folders first, then the rest
+of the device by owner. A running file monitor marks who wrote a file. Selecting a file watches it (★ in the
 Files lens) and saves its current version as **After**. Selecting a request
 marks it for the comparison after **Rewind + Replay**.
 
@@ -24,7 +27,15 @@ from typing import TYPE_CHECKING, Any
 from rich.text import Text
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Button, Checkbox, Input, Label, SelectionList, Static
+from textual.widgets import (
+    Button,
+    Checkbox,
+    Input,
+    Label,
+    Select,
+    SelectionList,
+    Static,
+)
 from textual.widgets.selection_list import Selection
 
 from sandroid.tui.utils.markup import escape, plain
@@ -137,7 +148,21 @@ class ReviewModal(ForensicModal[None]):
         border: none;
         padding: 0;
     }
+    ReviewModal #review-scope-row {
+        height: auto;
+    }
+    ReviewModal #review-scope-row Label {
+        padding: 1 1 0 0;
+    }
+    ReviewModal #review-scope {
+        width: 30;
+    }
     """
+
+    #: Rows one group shows at most (the rest is counted in one line).
+    GROUP_ROWS = 2000
+    #: Value prefix of the group header rows (never a device path).
+    GROUP_VALUE = "#group:"
 
     # Enter in the name field must never press Rewind + Replay (the primary
     # button): that would revert the device while the user types a name.
@@ -157,6 +182,13 @@ class ReviewModal(ForensicModal[None]):
         self._building = False
         #: Rewind with no file selected was asked about once already.
         self._asked_empty = False
+        from sandroid.core import rewind
+
+        #: "Show:" (``app`` / ``custom`` / ``device``), a view filter only.
+        self._scope = rewind.default_scope(rec.pkg)
+        #: path -> its Review entry; database -> its rows' option indexes.
+        self._entries: dict[str, dict[str, Any]] = {}
+        self._rows_of: dict[str, list[int]] = {}
 
     # -- layout ----------------------------------------------------------------
 
@@ -174,7 +206,17 @@ class ReviewModal(ForensicModal[None]):
                 yield Static(
                     "Files that changed", id="files-title", classes="review-section"
                 )
+                with Horizontal(id="review-scope-row"):
+                    yield Label("Show")
+                    yield Select(
+                        self._scope_options(),
+                        value=self._scope,
+                        allow_blank=False,
+                        id="review-scope",
+                    )
+                yield Static("", id="review-monitor", classes="review-hint")
                 yield SelectionList[str](id="review-files")
+                yield Static("", id="files-more", classes="review-hint")
                 yield Static(
                     "Select a file to watch it. Its current version is saved as After.",
                     classes="review-hint",
@@ -238,7 +280,17 @@ class ReviewModal(ForensicModal[None]):
             parts.append("start point saved")
         elif not rec.emulator:
             parts.append("no start point on a physical device")
+        else:
+            parts.append("start point gone, cannot rewind")
         return plain("   ".join(parts))
+
+    def _scope_options(self) -> list[tuple[str, str]]:
+        """The choices of "Show:" (App's folders only with an app)."""
+        from sandroid.core import rewind
+
+        return [
+            (words, key) for key, words in rewind.SCOPES if key != "app" or self.rec.pkg
+        ]
 
     def refresh_lists(self, filling: bool | None = None) -> None:
         """Rebuild the file and request lists, results and buttons."""
@@ -256,9 +308,11 @@ class ReviewModal(ForensicModal[None]):
             self._building = False
 
     def _file_prompt(self, entry: dict[str, Any]) -> Text:
+        from sandroid.core import rewind
+
         path = entry.get("path") or ""
         line = Text()
-        line.append(f"{entry.get('state', ''):<8} ")
+        line.append(f"{rewind.state_words(entry):<8} ")
         line.append(_short(path, self.rec.pkg))
         size = _size(entry.get("size"))
         if size:
@@ -269,8 +323,12 @@ class ReviewModal(ForensicModal[None]):
 
             stamp = datetime.fromtimestamp(mtime).strftime("%H:%M:%S")
             line.append(f"  modified {stamp}", style="dim")
-        if entry.get("outside_app"):
-            line.append("  outside the app's folders", style="dim")
+        writers = entry.get("written_by")
+        if writers:
+            line.append(f"  written by {', '.join(writers)}", style="dim")
+        elif entry.get("uid") is not None:
+            who = rewind.owner_words(entry["uid"], self.rec.owners, self.rec.pkg, path)
+            line.append(f"  {who}", style="dim")
         from sandroid.core.rewind import main_database
 
         main = main_database(path)
@@ -286,30 +344,86 @@ class ReviewModal(ForensicModal[None]):
     def _fill_files(self) -> None:
         from sandroid.core import rewind
 
+        rec = self.rec
         sel = self.query_one("#review-files", SelectionList)
         sel.clear_options()
-        changed = self.rec.changed
+        self._entries = {e["path"]: e for e in rec.changed if e.get("path")}
+        self._rows_of = {}
         title = "Files that changed"
         if self._filling:
             title += "   (still filling: the app is writing)"
         self.query_one("#files-title", Static).update(title)
-        if not changed:
-            self.query_one("#files-hint", Static).update(
-                "No file in the app's folders changed during the recording."
-            )
+        monitor = rewind.monitor_words(rec.monitor_on, rec.monitor_on_stop)
+        line = self.query_one("#review-monitor", Static)
+        line.update(monitor)
+        line.display = bool(monitor)
+        shown = rewind.scope_filter(rec.changed, self._scope, rec.pkg, rec.custom_paths)
+        hidden = len(rec.changed) - len(shown)
+        more = self.query_one("#files-more", Static)
+        more.update(self._more_text(hidden))
+        more.display = bool(hidden)
+        hint = self.query_one("#files-hint", Static)
+        if not shown:
+            hint.update(self._empty_text())
             sel.display = False
             return
+        hint.update("Select a file to watch it. Its current version is saved as After.")
         sel.display = True
-        sel.add_options(
-            [
+        options: list[Selection[str]] = []
+        for n, (group, entries) in enumerate(
+            rewind.group_changes(shown, rec.pkg, rec.owners)
+        ):
+            # A group header: a disabled row (never selectable).
+            options.append(
                 Selection(
-                    self._file_prompt(e),
-                    e["path"],
-                    rewind.main_database(e["path"]) in self.rec.selected,
+                    Text(f"{group} ({len(entries)})", style="bold"),
+                    f"{self.GROUP_VALUE}{n}",
+                    False,
+                    disabled=True,
                 )
-                for e in changed
-            ]
+            )
+            for e in entries[: self.GROUP_ROWS]:
+                main = rewind.main_database(e["path"])
+                self._rows_of.setdefault(main, []).append(len(options))
+                options.append(
+                    Selection(self._file_prompt(e), e["path"], main in rec.selected)
+                )
+            if len(entries) > self.GROUP_ROWS:
+                options.append(
+                    Selection(
+                        Text(
+                            f"{len(entries) - self.GROUP_ROWS} more in this group "
+                            "are not listed here",
+                            style="dim",
+                        ),
+                        f"{self.GROUP_VALUE}{n}:more",
+                        False,
+                        disabled=True,
+                    )
+                )
+        sel.add_options(options)
+
+    def _more_text(self, hidden: int) -> str:
+        """The rows the "Show:" choice leaves out (never hidden silently)."""
+        if not hidden:
+            return ""
+        files = "file" if hidden == 1 else "files"
+        where = (
+            "outside the custom paths"
+            if self._scope == "custom"
+            else "elsewhere on the device"
         )
+        return f"{hidden} more {files} changed {where} (Show: Whole device)"
+
+    def _empty_text(self) -> str:
+        rec = self.rec
+        if self._scope == "custom" and not rec.custom_paths:
+            return "No custom paths set."
+        if self._scope == "app" and rec.changed:
+            return "No file in the app's folders changed during the recording."
+        if self._scope == "custom" and rec.changed:
+            return "No file under the custom paths changed during the recording."
+        return "No file changed during the recording."
 
     def _fill_requests(self) -> None:
         from sandroid.core import rewind
@@ -567,17 +681,14 @@ class ReviewModal(ForensicModal[None]):
         self._file_state[path] = text
         with contextlib.suppress(Exception):
             sel = self.query_one("#review-files", SelectionList)
-            for idx in range(sel.option_count):
+            for idx in self._rows_of.get(path, []):
                 option = sel.get_option_at_index(idx)
-                if main_database(option.value) == path:
-                    # Each row keeps its own name and size (a -wal row stays
-                    # the -wal row; it only shows that its database is
-                    # watched).
-                    entry = next(
-                        (e for e in self.rec.changed if e.get("path") == option.value),
-                        {"path": option.value, "state": ""},
-                    )
-                    sel.replace_option_prompt_at_index(idx, self._file_prompt(entry))
+                # Each row keeps its own name and size (a -wal row stays the
+                # -wal row; it only shows that its database is watched).
+                entry = self._entries.get(
+                    option.value, {"path": option.value, "state": ""}
+                )
+                sel.replace_option_prompt_at_index(idx, self._file_prompt(entry))
 
     # -- events -----------------------------------------------------------------
 
@@ -589,6 +700,8 @@ class ReviewModal(ForensicModal[None]):
         event.stop()
         value = event.selection.value
         on = value in event.selection_list.selected
+        if str(value).startswith(self.GROUP_VALUE):
+            return  # a group header (disabled; never a file)
         if event.selection_list.id == "review-files":
             self.controller.select_file(value, on)
             if not on:
@@ -597,6 +710,23 @@ class ReviewModal(ForensicModal[None]):
         elif event.selection_list.id == "review-requests":
             with contextlib.suppress(ValueError, IndexError):
                 self.controller.select_flow(self.rec.requests[int(value)], on)
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        """The "Show:" choice changed: the same list, another view of it."""
+        if event.select.id != "review-scope":
+            return
+        event.stop()
+        value = event.value
+        if not isinstance(value, str) or value == self._scope:
+            return
+        self._scope = value
+        self._building = True
+        try:
+            self._fill_files()
+        except Exception:
+            logger.debug("Review scope change failed", exc_info=True)
+        finally:
+            self._building = False
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "review-name" and event.value.strip():
@@ -666,7 +796,15 @@ class ReviewModal(ForensicModal[None]):
                 self._dismiss_with_refresh(None)
 
     def action_cancel(self) -> None:
-        """Esc: close, or ask to stop a running rewind (sync, see the base)."""
+        """Esc: close an open "Show:" list first; else close, or ask to stop
+        a running rewind (sync, see the base: the app's priority Esc calls
+        it, so the list's own Esc never runs).
+        """
+        for select in self.query(Select):
+            if select.expanded:
+                select.expanded = False
+                select.focus()
+                return
         if getattr(self.controller, "is_replaying", False):
             from .confirm_modal import ConfirmModal
 

@@ -438,7 +438,7 @@ class SandroidTUI(App):
             ),
             watchlist=self._rewind_watchlist,
             resume_monitor=self._rewind_resume_monitor,
-            ensure_monitor=self._rewind_ensure_monitor,
+            custom_paths=self._rewind_custom_paths,
         )
         # Publish the singleton instance so the AI chat's recording_control
         # tools can reach it without importing app.py/MainScreen directly
@@ -2690,27 +2690,28 @@ class SandroidTUI(App):
             logger.debug("monitor resume after rewind failed", exc_info=True)
             return False
 
-    def _rewind_ensure_monitor(self, package: str) -> None:
-        """``r``: start the file monitor on the app's folders if it is off."""
+    def _rewind_custom_paths(self) -> list[str]:
+        """Review's "Custom paths" (read at a recording's start, worker
+        thread): the running monitor's paths in Path mode, else the paths
+        the monitor dialog started with last.
+        """
         try:
-            mc = self._monitor_controller
-            if mc.is_running():
-                return
-            from sandroid.core import rewind
-            from sandroid.tui.controllers.monitor_controller import MonitorConfig
-
-            dirs = rewind.app_dirs(package)
-            mc.start_with_config(
-                MonitorConfig(
-                    mode="path",
-                    target_path=dirs[0],
-                    target_paths=dirs,
-                    target_pid=None,
-                    app_name=package,
-                )
-            )
+            status = self._monitor_controller.get_status()
+            if (
+                status.get("running")
+                and status.get("mode") == "path"
+                and not status.get("whole_device")
+            ):
+                paths = list(status.get("target_paths") or [])
+                if not paths and status.get("target_path"):
+                    paths = [status["target_path"]]
+                if paths:
+                    return [str(p) for p in paths]
         except Exception:
-            logger.debug("Could not start the file monitor for Rewind", exc_info=True)
+            logger.debug("monitor paths unavailable", exc_info=True)
+        from sandroid.tui.modals.monitor_modal import MonitorConfigModal
+
+        return list(MonitorConfigModal._last_paths or [])
 
     def _notify_diffs_new_run(self, run_id: str) -> None:
         """Tell DiffsView a new run was saved (RecordingController's on_run_saved).

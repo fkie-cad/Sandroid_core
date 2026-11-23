@@ -437,6 +437,23 @@ def _index_lock() -> Iterator[None]:
                 handle.close()
 
 
+#: A bundle holding either file is sealed (``run_report.write_hash_manifest``,
+#: written when a report is made for the run): its ``run.json`` must never
+#: be rewritten.
+_SEAL_NAMES = ("SHA256SUMS", "manifest.json")
+
+
+def is_sealed(run_id: str) -> bool:
+    """``run_id``'s bundle has a hash manifest (rewriting it would break the
+    seal). False for an unknown run.
+    """
+    try:
+        folder = _bundle_dir(run_id)
+        return any((folder / name).exists() for name in _SEAL_NAMES)
+    except (OSError, ValueError):
+        return False
+
+
 def load_run(run_id: str) -> RunRecord:
     """Load one run's full data (diffs included).
 
@@ -815,6 +832,7 @@ __all__ = [
     "delete_run",
     "file_diff_rows",
     "is_run_count_high",
+    "is_sealed",
     "load_index",
     "load_run",
     "load_run_dir",

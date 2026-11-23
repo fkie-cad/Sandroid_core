@@ -487,7 +487,22 @@ class DiffsView(FilesSubViewBase):
         new run if the user was on the latest run, or there were none.
         Otherwise the row arrives unread (``N new`` on the lens tab) and a toast,
         and the cursor stays on the older run the user is looking at.
+
+        A run id already listed was saved again (a recording's row after its
+        late writes or a Rewind): reloaded in place, no unread mark, no toast.
         """
+        if self._index_of(run_id) is not None:
+            self._facts.pop(run_id, None)
+            self._facts_pending.discard(run_id)
+            summaries, device_name = self._fetch_summaries()
+            self._device_name = device_name
+            self._summaries = summaries
+            if run_id == self._selected_run_id:
+                self._detail_record = None
+                self._load_run_detail(run_id)
+            self._rebuild_table()
+            self._follow_in_inspector()
+            return
         was_on_latest_or_empty = (
             not self._summaries or self._selected_run_id == self._summaries[0]["run_id"]
         )
@@ -603,17 +618,52 @@ class DiffsView(FilesSubViewBase):
         if not missing:
             return
         self._facts_pending.update(missing)
-        self._run_bg(functools.partial(self._facts_worker, missing), "diffs_facts")
+        summaries = {r: self._summary(r) for r in missing}
+        self._run_bg(
+            functools.partial(self._facts_worker, missing, summaries), "diffs_facts"
+        )
 
-    def _facts_worker(self, run_ids: list[str]) -> None:
-        facts = {run_id: self._read_facts(run_id) for run_id in run_ids}
+    def _facts_worker(
+        self, run_ids: list[str], summaries: dict[str, Any] | None = None
+    ) -> None:
+        summaries = summaries or {}
+        facts = {r: self._read_facts(r, summaries.get(r)) for r in run_ids}
         self._post(self._apply_facts, facts)
 
     @staticmethod
-    def _read_facts(run_id: str) -> dict[str, Any]:
+    def _start_point_gone(summary: dict[str, Any] | None) -> bool | None:
+        """A recording's start point is gone (its ``recording.json`` says
+        so now: replaced by a newer recording, deleted at quit). None:
+        unknown (not a recording, or its recording is not readable).
+        """
+        import json
+        import re
+        from pathlib import Path
+
+        s = summary or {}
+        rec_id, folder = s.get("rec_id"), s.get("timeline_folder")
+        if not s.get("mode") or not rec_id or not folder:
+            return None
+        if not re.match(r"^rec-[0-9A-Za-z-]+$", str(rec_id)):
+            return None
+        path = Path(str(folder)) / "recordings" / str(rec_id) / "recording.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or not data.get("emulator", True):
+            return None  # a physical device never had one
+        sp = data.get("start_point") or {}
+        return not (isinstance(sp, dict) and sp.get("saved_ok") and sp.get("name"))
+
+    @classmethod
+    def _read_facts(
+        cls, run_id: str, summary: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Errors, settings, hosts and report files of one run (disk I/O)."""
         run_dir = run_history.run_dir_for_scope(run_id)
         facts: dict[str, Any] = {"run_dir": str(run_dir) if run_dir else None}
+        facts["start_point_gone"] = cls._start_point_gone(summary)
         if run_dir is None:
             return facts
         doc = run_history.read_results_doc(run_dir) or {}
@@ -942,7 +992,10 @@ class DiffsView(FilesSubViewBase):
         files = sum(int(counts.get(k, 0) or 0) for k in ("changed", "new", "deleted"))
         facts = self._facts.get(s.get("run_id", "")) or {}
         parts: list[tuple[str, str]] = []
-        if s.get("mode") and "recorded" in counts:
+        if s.get("mode") == "record":
+            # A recording not rewound yet: what your run changed.
+            parts.append((f"{int(counts.get('recorded') or 0)} changed", ""))
+        elif s.get("mode") and "recorded" in counts:
             # A Rewind run: what your run changed and what was compared
             # ("159 changed, 0 compared"), never "no changes".
             recorded = int(counts.get("recorded") or 0)
@@ -994,6 +1047,8 @@ class DiffsView(FilesSubViewBase):
             return "aborted", _c("bad")
         if steps:
             return f"{steps} error{'s' if steps != 1 else ''}", _c("warn")
+        if s.get("mode") == "record":
+            return "recorded", _c("ok")  # a recording, no Rewind yet
         if s.get("mode") and s.get("result") in ("rewound", "replayed"):
             return str(s["result"]), _c("ok")  # a Rewind that finished
         return None
@@ -1165,6 +1220,10 @@ class DiffsView(FilesSubViewBase):
         if facts.get("app"):
             grid.add_row("App", Text(str(facts["app"])))
         grid.add_row("Status", self._status_text(s, facts))
+        if facts.get("start_point_gone"):
+            grid.add_row(
+                "Rewind", Text("start point gone, cannot rewind", style=_c("dim"))
+            )
         grid.add_row("Evidence", self._evidence_text(run_id))
 
         settings = facts.get("settings") or {}
@@ -1275,7 +1334,11 @@ class DiffsView(FilesSubViewBase):
         if record is None:
             sections.append(("", Text("loading…", style=_c("dim"))))
             return sections
-        if getattr(record, "mode", ""):
+        if getattr(record, "mode", "") == "record" and facts.get("start_point_gone"):
+            sections.append(
+                ("", Text("start point gone, cannot rewind", style=_c("dim")))
+            )
+        if getattr(record, "mode", "") not in ("", "record"):
             return [*sections, *self._rewind_sections(record)]
         rows = run_history.file_diff_rows(record)
         for kind, title in (

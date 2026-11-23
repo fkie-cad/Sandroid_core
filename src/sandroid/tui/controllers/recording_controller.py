@@ -4,15 +4,18 @@ The user-approved Rewind flow (``docs/REWIND_PLAN.md``, data model and
 device steps in :mod:`sandroid.core.rewind`):
 
 * ``r`` saves a **start point** (an emulator snapshot) and starts recording
-  (Tracking's input lines through the shared getevent lease, the file
-  monitor, a file list of the app's folders);
-* ``r`` again stops and opens **Review** (``tui/modals/review_modal.py``):
-  the files that changed and the requests seen;
+  (Tracking's input lines through the shared getevent lease, a file list
+  of the whole device). No app is needed, and the file monitor is not
+  started: when it runs, it only marks which process wrote a file;
+* ``r`` again stops, saves the recording as a Sessions row and opens
+  **Review** (``tui/modals/review_modal.py``): the files that changed and
+  the requests seen;
 * selecting a file watches it (★) and pulls it at once: its **After**;
 * **Rewind** loads the start point and pulls **Before**; **Rewind +
   Replay** then repeats the steps and pulls **After (replay)**.
 
-Each Rewind saves a run (``core/run_history``) shown in the Sessions lens.
+Each recording is one run (``core/run_history``) in the Sessions lens: saved
+at Stop, updated after the late writes and after each Rewind.
 The old batch Play (replay count, dry run, noise filter) is gone from the
 TUI; the command line and headless runs keep it (``analysis/engine.py``).
 
@@ -110,8 +113,8 @@ class RecordingController:
         notify: ``(message, severity)`` toast (UI thread).
         watchlist: Returns the Files lens's ``WatchlistView`` (UI thread).
         resume_monitor: ``(config) -> bool`` restarts the monitor (UI thread).
-        ensure_monitor: ``(pkg)`` starts the file monitor for the app if it
-            is not running (UI thread).
+        custom_paths: ``() -> list[str]``: the monitor dialog's paths (Review's
+            "Custom paths"); copied into the recording at its start.
     """
 
     def __init__(
@@ -135,7 +138,7 @@ class RecordingController:
         notify: Callable[[str, str], None] | None = None,
         watchlist: Callable[[], Any] | None = None,
         resume_monitor: Callable[[Any], bool] | None = None,
-        ensure_monitor: Callable[[str], None] | None = None,
+        custom_paths: Callable[[], list[str]] | None = None,
     ) -> None:
         self._log_info = log_info or self._default_log
         self._log_warning = log_warning or self._default_log
@@ -156,7 +159,7 @@ class RecordingController:
         self._notify = notify
         self._watchlist = watchlist
         self._resume_monitor = resume_monitor
-        self._ensure_monitor = ensure_monitor
+        self._custom_paths = custom_paths
         #: idle | saving | recording | stopping | running
         self._state = "idle"
         self._state_lock = threading.Lock()
@@ -182,8 +185,14 @@ class RecordingController:
         #: Files Review put on the watchlist (not watched before): a deselect
         #: in Review unwatches them again.
         self._review_watched: set[str] = set()
-        #: Serialises the late file list with a Rewind's snapshot load.
-        self._list_lock = threading.Lock()
+        #: Serialises the late file list with a Rewind's snapshot load, and
+        #: every save of the recording's Sessions row (re-entrant: the late
+        #: list saves the row while it holds it).
+        self._list_lock = threading.RLock()
+        #: Review's name field renames the Sessions row (newest name wins).
+        self._label_lock = threading.Lock()
+        self._label_pending: tuple[str, str] | None = None
+        self._label_busy = False
         #: The end-of-recording privacy file sweep pulls (a Rewind waits).
         self._sweeping = threading.Event()
         #: Sandroid quits: no privacy sweep after the recording stops.
@@ -276,14 +285,14 @@ class RecordingController:
             return None
 
     @staticmethod
-    def _shell(serial: str | None) -> Callable[[str], str]:
+    def _shell(serial: str | None, timeout: int = 60) -> Callable[[str], str]:
         """A device shell runner for ``serial`` (raises when it is gone)."""
         from sandroid.core.adb import Adb
         from sandroid.core.adb_utils import device_shell_command
 
         def run(command: str) -> str:
             stdout, stderr = Adb.send_adb_command(
-                device_shell_command(command), serial=serial, timeout=60
+                device_shell_command(command), serial=serial, timeout=timeout
             )
             err = str(stderr or "").strip()
             low = err.lower()
@@ -364,7 +373,9 @@ class RecordingController:
         return self.start_recording()
 
     def _start_problem(self) -> tuple[str | None, Any, str | None]:
-        """``(problem, device, package)`` for a new recording."""
+        """``(problem, device, package)`` for a new recording (the package
+        may be None: a recording lists the whole device either way).
+        """
         if self._state != "idle":
             if self._state == "running":
                 return "A rewind is still running. Wait for it to finish.", None, None
@@ -378,13 +389,7 @@ class RecordingController:
             pkg = get_spotlight_service().get_effective_package()
         except Exception:
             pkg = None
-        if not pkg:
-            return (
-                "Select an app first: Rewind needs to know whose files to list.",
-                device,
-                None,
-            )
-        return None, device, pkg
+        return None, device, pkg or None
 
     def start_recording(self, name: str | None = None) -> bool:
         """``r``: save a start point, then start recording (UI thread).
@@ -423,9 +428,6 @@ class RecordingController:
         error = None
         try:
             error = self._save_start_point(rec)
-            if error is None and self._ensure_monitor is not None:
-                # After the save: the snapshot blinks the adb transport.
-                self._ui(self._ensure_monitor, rec.pkg)
             if error is None:
                 error = self._begin_capture(rec)
         except Exception as exc:  # never leave the state stuck
@@ -550,10 +552,15 @@ class RecordingController:
 
         folder = rewind.recording_dir(rec.rec_id)
         folder.mkdir(parents=True, exist_ok=True)
+        rec.custom_paths = self._read_custom_paths()
+        rec.monitor_on = self._monitor_running()
         start = self._file_list(rec, "files_start.tsv")
         rec.file_lists["start"] = "files_start.tsv" if start is not None else ""
-        # Per recording: the late-writes refresh of an older recording may
-        # still run when a newer one starts. None: the list failed.
+        # Per recording: the late-writes refresh of the previous recording
+        # may still run while this one starts. Older lists are dropped (a
+        # whole device list is tens of thousands of files). None: it failed.
+        current = self._rec.rec_id if self._rec is not None else None
+        self._start_facts = {k: v for k, v in self._start_facts.items() if k == current}
         self._start_facts[rec.rec_id] = start
         wrapper = RecordingWrapper(
             output_file=str(folder / "recording.getevent.txt"), serial=rec.serial
@@ -611,16 +618,52 @@ class RecordingController:
             with contextlib.suppress(Exception):
                 stream.release()
 
+    def _read_custom_paths(self) -> list[str]:
+        """The monitor dialog's paths now (Review's "Custom paths")."""
+        if self._custom_paths is None:
+            return []
+        try:
+            return [str(p) for p in (self._custom_paths() or []) if p]
+        except Exception:
+            logger.debug("custom paths unavailable", exc_info=True)
+            return []
+
+    def _monitor_running(self) -> bool | None:
+        """The file monitor runs (None: unknown)."""
+        try:
+            return bool(self._get_task_service().is_running("monitor"))
+        except Exception:
+            return None
+
+    #: Separates the file list from packages.list in one shell call.
+    _OWNERS_MARK = "--sandroid-owners--"
+
     def _file_list(self, rec: Any, name: str) -> dict | None:
-        """List the app's folders on the device and keep it as TSV."""
+        """List the whole device's files, keep the list as TSV, and read who
+        owns each app id (``packages.list``) in the same shell call.
+        """
         from sandroid.core import rewind
 
+        command = (
+            f"{rewind.file_list_command()}; echo {self._OWNERS_MARK}; "
+            f"{rewind.PACKAGES_LIST_COMMAND}"
+        )
         try:
-            text = self._shell(rec.serial)(rewind.file_list_command(rec.pkg))
+            text = self._shell(rec.serial, timeout=180)(command)
         except Exception:
             logger.debug("file list failed", exc_info=True)
             return None
-        facts = rewind.parse_file_list(text)
+        listing, _mark, packages = text.partition(self._OWNERS_MARK)
+        facts = rewind.parse_file_list(listing)
+        owners = rewind.parse_packages_list(packages)
+        if owners:
+            rec.owners = {str(k): v for k, v in owners.items()}
+        if len(facts) < rewind.LIST_FEW_LINES:
+            self._ui(
+                self._log_warning,
+                f"The file list has only {len(facts)} files: adb may not run as "
+                "root, so most of the device is missing from Review.",
+            )
         with contextlib.suppress(Exception):
             rewind.write_file_list(rewind.recording_dir(rec.rec_id) / name, facts)
         return facts
@@ -823,6 +866,7 @@ class RecordingController:
             with contextlib.suppress(Exception):
                 self._get_task_service().unregister("recording")
             rec.stopped = time.time()
+            rec.monitor_on_stop = self._monitor_running()
             rec.seq["stop"] = self._emit_phase(
                 "live",
                 None,
@@ -834,6 +878,7 @@ class RecordingController:
             self._collect_changes(rec, "files_stop.tsv")
             self._emit_result(rec)
             rewind.save_recording(rec)
+            self._save_row(rec)
         except Exception as exc:
             logger.exception("Stopping the recording failed")
             self._ui(self._log_error, f"Stopping the recording failed: {exc}")
@@ -856,37 +901,44 @@ class RecordingController:
             threading.Thread(
                 target=self._privacy_sweep,
                 args=(rec,),
+                kwargs={"after_stop": True},
                 name="rewind-privacy-sweep",
                 daemon=True,
             ).start()
         return self.review_dict(rec)
 
-    def _privacy_sweep(self, rec: Any, run_id: str | None = None) -> bool:
+    def _privacy_sweep(
+        self, rec: Any, run_id: str | None = None, *, after_stop: bool = False
+    ) -> bool:
         """Sweep the recorded app's data folders for identity-profile values
         (an active profile only; worker thread, bounded by ``SWEEP_WAIT_S``).
+        The records carry the recording's Sessions row id, so its Privacy
+        tab and report list what the app stored.
 
-        After a recording stops (``run_id`` None): on its own thread,
+        After a recording stops (``after_stop``): on its own thread,
         holding the list lock, so a Rewind's snapshot load waits for the
-        pulls. After a Rewind + Replay (``run_id``: the run about to be
-        saved): before the run is saved, so its Privacy tab and report list
-        what the app stored; the records carry the run id.
+        pulls; the row saved at Stop (``rec.run_id``). After a Rewind +
+        Replay (``run_id``: the id the row is about to be saved with, see
+        :meth:`_row_id`): before the row is saved.
         """
         from sandroid.services.privacy_scan import SWEEP_WAIT_S, sweep_after_run
 
         try:
-            if run_id is not None:
+            if not after_stop:
                 return sweep_after_run(
                     rec.pkg, rec.serial, run_id=run_id, wait=SWEEP_WAIT_S
                 )
             with self._list_lock:
                 if self._rec is not rec or self._state != "idle":
                     return False  # a new recording started meanwhile
-                return sweep_after_run(rec.pkg, rec.serial, wait=SWEEP_WAIT_S)
+                return sweep_after_run(
+                    rec.pkg, rec.serial, run_id=rec.run_id or None, wait=SWEEP_WAIT_S
+                )
         except Exception:
             logger.debug("privacy sweep after the recording failed", exc_info=True)
             return False
         finally:
-            if run_id is None:
+            if after_stop:
                 self._sweeping.clear()
 
     def _collect_changes(self, rec: Any, list_name: str) -> None:
@@ -898,7 +950,12 @@ class RecordingController:
             rec.file_lists["stop"] = list_name
         start = self._start_facts.get(rec.rec_id)
         if start is None and rec.file_lists.get("start"):
-            start = _read_tsv(rewind.recording_dir(rec.rec_id) / "files_start.tsv")
+            kept = rewind.recording_dir(rec.rec_id) / "files_start.tsv"
+            start = rewind.read_file_list(kept)
+            if stop is not None and rewind.list_version(kept) == 1:
+                # Started before whole device lists: its first list has the
+                # app's folders only (anything else would read as new).
+                stop = rewind.only_app_dirs(stop, rec.pkg)
         listed = (
             rewind.diff_file_lists(start or {}, stop)
             if stop is not None and start is not None
@@ -912,9 +969,9 @@ class RecordingController:
         in_window = rewind.in_time(
             lines, rec.started, (rec.stopped or 0) + rewind.REQUEST_SLACK_S
         )
-        rec.changed = rewind.merge_changes(
-            listed, rewind.monitor_changes(lines, rec.pkg)
-        )
+        # Rows come from the lists only; a running monitor marks which
+        # process wrote a listed file.
+        rec.changed = rewind.annotate_changes(listed, rewind.monitor_writers(lines))
         rec.requests = rewind.requests_in(in_window)
         if rec.emulator and not rec.start_point_name:
             rec.note = "The start point is gone. Record again to rewind."
@@ -954,6 +1011,7 @@ class RecordingController:
                 with contextlib.suppress(Exception):
                     self._collect_changes(rec, "files_late.tsv")
                     rewind.save_recording(rec)
+                    self._save_row(rec)
         self._ui(self._review_refresh, rec, False)
 
     def _review_refresh(self, rec: Any, filling: bool) -> None:
@@ -1000,6 +1058,31 @@ class RecordingController:
         rec.name = name.strip()[:80]
         with contextlib.suppress(Exception):
             rewind.save_recording(rec)
+        if not rec.run_id:
+            return
+        # The Sessions row's label lives outside its bundle (which may be
+        # sealed). The name field calls this on every key: one worker
+        # writes, always ending with the newest name.
+        with self._label_lock:
+            self._label_pending = (rec.run_id, rec.name)
+            if self._label_busy:
+                return
+            self._label_busy = True
+        self._spawn(self._label_worker, "rewind_rename")
+
+    def _label_worker(self) -> None:
+        from sandroid.core import run_history
+
+        while True:
+            with self._label_lock:
+                item, self._label_pending = self._label_pending, None
+                if item is None:
+                    self._label_busy = False
+                    return
+            try:
+                run_history.update_label(*item)
+            except Exception:
+                logger.debug("renaming the Sessions row failed", exc_info=True)
 
     def set_pinned(self, pinned: bool) -> None:
         from sandroid.core import rewind
@@ -1249,7 +1332,7 @@ class RecordingController:
         )
 
     def _rewind_worker(self, rec: Any, replay: bool, view: Any) -> dict[str, Any]:
-        from sandroid.core import rewind, run_history
+        from sandroid.core import rewind
 
         outcome = None
         run_id = None
@@ -1262,12 +1345,13 @@ class RecordingController:
             outcome = runner.run(replay=replay)
             if outcome.monitor_config is not None:
                 self._ui(self._resume_after, outcome.monitor_config)
-            run_id = run_history.new_run_id()
+            # The id the save below uses (the replay sweep's records carry it).
+            run_id = self._row_id(rec)
             if replay and not self._cancel.is_set():
                 # The replayed app's stored data, before the run is saved.
                 self._status("Sweeping the app's data for profile values")
                 self._privacy_sweep(rec, run_id=run_id)
-            run_id = self._persist(rec, outcome, run_id=run_id)
+            run_id = self._save_row(rec, notify=False, run_id=run_id)
         except Exception as exc:
             logger.exception("Rewind failed")
             self._ui(self._log_error, f"Rewind failed: {exc}")
@@ -1496,97 +1580,174 @@ class RecordingController:
         t1 = end + rewind.REQUEST_SLACK_S if isinstance(end, (int, float)) else None
         return rewind.in_time(lines, t0, t1)
 
-    def _persist(self, rec: Any, outcome: Any, run_id: str | None = None) -> str | None:
-        """Save the Rewind as a run (Sessions lens); returns its id
-        (``run_id``, else a new one).
+    #: Per-run keys kept in the Sessions row (``rewind["runs"]``).
+    _RUN_KEYS = (
+        "n",
+        "kind",
+        "result",
+        "error",
+        "started",
+        "replay_started",
+        "ended",
+        "stopped_at_step",
+        "diverged_at_step",
+        "diverged",
+        "unchecked_steps",
+        "loaded",
+        "replay_copied",
+        "verdicts",
+    )
+
+    @staticmethod
+    def _row_id(rec: Any) -> str:
+        """The run id the next save of ``rec``'s Sessions row uses: its own,
+        or a new one when it has none yet or its bundle was sealed (a report
+        was written for it).
         """
+        from sandroid.core import run_history
+
+        run_id = rec.run_id
+        if not run_id or run_history.is_sealed(run_id):
+            run_id = run_history.new_run_id()
+        return run_id
+
+    def _save_row(
+        self, rec: Any, *, notify: bool = True, run_id: str | None = None
+    ) -> str | None:
+        """Save the recording as its one Sessions row; returns its run id.
+
+        Idempotent: the whole row is built from ``rec`` each time (the
+        recording, what changed, its requests, and every Rewind in
+        ``rewind["runs"]`` with the latest one's results on top). Called at
+        Stop, after the late writes and after each Rewind, always holding
+        ``_list_lock`` so two saves never interleave. A row whose bundle
+        was sealed (a report was written for it) is never rewritten: the
+        recording moves to a new row, and the sealed one stays as that
+        report's evidence. ``run_id``: the id :meth:`_row_id` decided before
+        (a Rewind + Replay's privacy sweep ran with it); else decided here.
+        """
+        from sandroid.core import rewind, run_history
+
+        with self._list_lock:
+            try:
+                run_id = run_id or self._row_id(rec)
+                record, verdicts = self._row_record(rec, run_id)
+                run_history.save_run(record)
+                rec.run_id = run_id
+                if rec.runs:
+                    rec.runs[-1]["run_id"] = run_id
+                    rec.runs[-1]["verdicts"] = verdicts
+                rewind.save_recording(rec)
+                self._last_run_id = run_id
+            except Exception as exc:
+                logger.exception("Saving the recording's Sessions row failed")
+                self._ui(self._log_error, f"Could not save the recording: {exc}")
+                return None
+        if notify:
+            self._ui(self._on_run_saved, run_id)
+        return run_id
+
+    def _row_record(self, rec: Any, run_id: str) -> tuple[Any, dict[str, str]]:
+        """The Sessions row of ``rec`` and the latest run's verdicts."""
         from sandroid.core import rewind, run_history
         from sandroid.core.timeline import timeline_folder
 
-        try:
-            # run.json is read by the Sessions lens and the AI: masked when
-            # either reader masks.
-            res = self.results(rec, reader="any")
-            files: list[Any] = []
-            new, deleted, verdicts, volatile = [], [], {}, {}
-            for fr in res["files"]:
-                files.append({fr.path: rewind.result_lines(fr)})
-                verdicts[fr.path] = fr.verdict
-                if fr.volatile:
-                    volatile[fr.path] = fr.volatile
-                if fr.before == rewind.ABSENT:
-                    new.append(fr.path)
-                if fr.after == rewind.ABSENT:
-                    deleted.append(fr.path)
-            flows = [rewind.flow_result_lines(f) for f in res["flows"]]
-            requests = {
-                k: [rewind.request_text(r) for r in v]
-                for k, v in self.run_requests(rec).items()
-            }
-            mode_word = (
-                "Rewind + Replay" if outcome.mode == "rewind-replay" else "Rewind"
-            )
-            run_id = run_id or run_history.new_run_id()
-            now = datetime.now().isoformat()
-            record = run_history.RunRecord(
-                schema_version=run_history.SCHEMA_VERSION,
-                run_id=run_id,
-                label=f"{rec.name} · {mode_word}",
-                # The run's own start: the Sessions lens's "Took" is this run.
-                recorded_at=datetime.fromtimestamp(
-                    (rec.runs[-1].get("started") if rec.runs else None) or time.time()
-                ).isoformat(),
-                completed_at=now,
-                device_name=rec.avd or self._active_device_name() or "unknown",
-                recording_path=self.get_recording_path(),
-                duration=int((rec.stopped or 0) - (rec.started or 0)),
-                error=outcome.error,
-                changed_files=files,
-                new_files=new,
-                deleted_files=deleted,
-                counts={
-                    "changed": len(files) - len(new) - len(deleted),
-                    "new": len(new),
-                    "deleted": len(deleted),
-                    # The Review list (changed in your run) and how many of
-                    # its files were selected for comparison.
-                    "recorded": len(rec.changed),
-                    "compared": len(files),
-                },
-                timeline_folder=str(timeline_folder()),
-                record_window=[rec.started or 0.0, rec.stopped or 0.0],
-                mode=outcome.mode,
-                rec_id=rec.rec_id,
-                result=outcome.result or "stopped",
-                unchecked_count=len(outcome.unchecked_steps),
-                verdicts=verdicts,
-                rewind={
-                    "steps": outcome.steps,
-                    "stopped_at_step": outcome.stopped_at_step,
-                    "diverged_at_step": outcome.diverged_at_step,
-                    "diverged": outcome.diverged,
-                    "unchecked_steps": outcome.unchecked_steps,
-                    "result_words": rewind.result_words(
-                        rec.runs[-1] if rec.runs else None
-                    ),
-                    "note": rewind.diverged_note(rec.runs[-1] if rec.runs else None),
-                    "flows": flows,
-                    "requests": requests,
-                    "run": outcome.n,
-                    # Per file: the fields a rule explains (both values).
-                    "volatile": volatile,
-                },
-            )
-            run_history.save_run(record)
-            rec.runs[-1]["run_id"] = run_id
-            rec.runs[-1]["verdicts"] = verdicts
-            rewind.save_recording(rec)
-            self._last_run_id = run_id
-            return run_id
-        except Exception as exc:
-            logger.exception("Saving the rewind run failed")
-            self._ui(self._log_error, f"Could not save the rewind results: {exc}")
-            return None
+        last = rec.runs[-1] if rec.runs else None
+        # run.json is read by the Sessions lens and the AI: masked when
+        # either reader masks.
+        res = self.results(rec, reader="any") if last else {"files": [], "flows": []}
+        compared: dict[str, list[str]] = {}
+        verdicts: dict[str, str] = {}
+        volatile: dict[str, Any] = {}
+        for fr in res["files"]:
+            compared[fr.path] = rewind.result_lines(fr)
+            verdicts[fr.path] = fr.verdict
+            if fr.volatile:
+                volatile[fr.path] = fr.volatile
+        # Compared files carry their result lines; the rest are bare paths.
+        changed: list[Any] = [{p: lines} for p, lines in compared.items()]
+        new: list[str] = []
+        deleted: list[str] = []
+        counts = {"changed": 0, "new": 0, "deleted": 0}
+        for entry in rec.changed:
+            path = str(entry.get("path") or "")
+            state = entry.get("state")
+            state = state if state in counts else "changed"
+            counts[state] += 1
+            if path in compared:
+                continue
+            {"new": new, "deleted": deleted}.get(state, changed).append(path)
+        requests = {
+            k: [rewind.request_text(r) for r in v]
+            for k, v in self.run_requests(rec).items()
+        }
+        ends = [rec.stopped or 0.0] + [
+            r["ended"] for r in rec.runs if isinstance(r.get("ended"), (int, float))
+        ]
+        started = rec.started or time.time()
+        unchecked = list((last or {}).get("unchecked_steps") or [])
+        record = run_history.RunRecord(
+            schema_version=run_history.SCHEMA_VERSION,
+            run_id=run_id,
+            label=rec.name,
+            # The recording's window: the scope the lenses and the privacy
+            # findings read; each Rewind's own window is in rewind["runs"].
+            recorded_at=datetime.fromtimestamp(started).isoformat(),
+            completed_at=datetime.fromtimestamp(max(ends) or started).isoformat(),
+            device_name=rec.avd or self._active_device_name() or "unknown",
+            recording_path=str(
+                rewind.recording_dir(rec.rec_id) / "recording.getevent.txt"
+            ),
+            duration=int((rec.stopped or 0) - (rec.started or 0)),
+            error=(last or {}).get("error"),
+            changed_files=changed,
+            new_files=new,
+            deleted_files=deleted,
+            counts={
+                **counts,
+                # The Review list (changed in your run) and how many of its
+                # files were selected for comparison.
+                "recorded": len(rec.changed),
+                "compared": len(compared),
+            },
+            timeline_folder=str(timeline_folder()),
+            record_window=[rec.started or 0.0, rec.stopped or 0.0],
+            mode=(last.get("kind") or "rewind") if last else "record",
+            rec_id=rec.rec_id,
+            result=(last.get("result") or "stopped") if last else "recorded",
+            unchecked_count=len(unchecked),
+            verdicts=verdicts,
+            rewind={
+                # The latest Rewind (the Sessions lens and reports read these).
+                "steps": (last or {}).get("steps") or [],
+                "stopped_at_step": (last or {}).get("stopped_at_step"),
+                "diverged_at_step": (last or {}).get("diverged_at_step"),
+                "diverged": (last or {}).get("diverged"),
+                "unchecked_steps": unchecked,
+                "result_words": rewind.result_words(last) if last else "recorded",
+                "note": rewind.diverged_note(last),
+                "flows": [rewind.flow_result_lines(f) for f in res["flows"]],
+                "requests": requests,
+                "run": (last or {}).get("n", 1),
+                # Per file: the fields a rule explains (both values).
+                "volatile": volatile,
+                # Every Rewind of the recording, oldest first.
+                "runs": [
+                    {
+                        **{k: r.get(k) for k in self._RUN_KEYS},
+                        "result_words": rewind.result_words(r),
+                    }
+                    for r in rec.runs
+                ],
+                # The recording itself.
+                "package": rec.pkg,
+                "emulator": bool(rec.emulator),
+                "start_point_gone": bool(rec.emulator and not rec.start_point_name),
+                "monitor_on": rec.monitor_on,
+                "monitor_on_stop": rec.monitor_on_stop,
+            },
+        )
+        return record, verdicts
 
     # -- quit ---------------------------------------------------------------------
 
@@ -1663,13 +1824,17 @@ class RecordingController:
         )
         return self._start_worker(rec)
 
-    def stop_recording_chat(self) -> dict[str, Any]:
-        """Stop the recording from the AI chat; returns the Review list."""
+    def stop_recording_chat(self, scope: str | None = None) -> dict[str, Any]:
+        """Stop the recording from the AI chat; returns the Review list
+        (``scope``: see :meth:`review_dict`).
+        """
         if self._state != "recording":
             return {"success": False, "message": "No recording in progress"}
         self._set_state("stopping")
         self._tick_stop.set()
-        return {"success": True, **self._stop_worker(self._rec, open_review=False)}
+        rec = self._rec
+        self._stop_worker(rec, open_review=False)
+        return {"success": True, **self.review_dict(rec, scope=scope)}
 
     def start_rewind_chat(
         self,
@@ -1722,14 +1887,45 @@ class RecordingController:
             "mode": "rewind-replay" if replay else "rewind",
         }
 
-    def review_dict(self, rec: Any = None) -> dict[str, Any]:
-        """The Review list and the latest results, for the AI tools."""
+    #: Review rows the AI tools get at most (the counts cover every row).
+    AI_ROWS = 200
+
+    def review_dict(self, rec: Any = None, scope: str | None = None) -> dict[str, Any]:
+        """The Review list and the latest results, for the AI tools.
+
+        ``scope`` is Review's "Show:" choice: ``app`` (the app's folders,
+        the default with an app), ``custom`` (the monitor dialog's paths at
+        the start) or ``device`` (the whole device, the default without an
+        app). At most :attr:`AI_ROWS` rows; ``groups`` counts the scope's
+        rows by owner, and ``hidden_by_scope`` the rows the scope leaves out.
+        """
         rec = rec or self._rec
         if rec is None:
             return {"recording": None}
         res = self.results(rec, reader="ai")
         from sandroid.core import rewind
 
+        if scope not in rewind.SCOPE_WORDS:
+            scope = rewind.default_scope(rec.pkg)
+        shown = rewind.scope_filter(rec.changed, scope, rec.pkg, rec.custom_paths)
+        groups = rewind.group_changes(shown, rec.pkg, rec.owners)
+        rows = [
+            {**e, "owner": rewind.owner_words(e.get("uid"), rec.owners, rec.pkg,
+                                              e.get("path"))}
+            for e in shown[: self.AI_ROWS]
+        ]  # fmt: skip
+        hidden = len(rec.changed) - len(shown)
+        notes = []
+        if len(shown) > len(rows):
+            notes.append(f"Only the first {len(rows)} of {len(shown)} rows are listed.")
+        if hidden:
+            notes.append(
+                f"{hidden} more changed files are outside this scope "
+                "(scope='device' shows the whole device)."
+            )
+        monitor = rewind.monitor_words(rec.monitor_on, rec.monitor_on_stop)
+        if monitor:
+            notes.append(monitor)
         return {
             "rec_id": rec.rec_id,
             "name": rec.name,
@@ -1738,7 +1934,17 @@ class RecordingController:
             "pinned": rec.pinned,
             "rewind_possible": self.rewind_problem(rec) is None,
             "rewind_problem": self.rewind_problem(rec),
-            "changed_files": rec.changed,
+            "scope": scope,
+            "custom_paths": list(rec.custom_paths),
+            "changed_files": rows,
+            "changed_files_in_scope": len(shown),
+            "changed_files_total": len(rec.changed),
+            "hidden_by_scope": hidden,
+            "groups": [
+                {"group": title, "files": len(items)} for title, items in groups
+            ],
+            "notes": notes,
+            "run_id": rec.run_id or None,
             "selected": list(rec.selected),
             "requests": rec.requests,
             "selected_requests": rec.selected_flows,
@@ -1846,19 +2052,6 @@ def _rewound(rec: Any) -> bool:
     after-the-action state). A failed load or an Esc before it did not.
     """
     return any(run.get("loaded", True) for run in rec.runs)
-
-
-def _read_tsv(path: Any) -> dict | None:
-    from sandroid.core.rewind import FileFact
-
-    try:
-        out = {}
-        for line in path.read_text().splitlines():
-            size, mtime, stamp, p = line.split("\t", 3)
-            out[p] = FileFact(int(size), int(mtime), stamp)
-        return out
-    except (OSError, ValueError):
-        return None
 
 
 def _raw_reader() -> Callable[[str, int, int], list[str]]:

@@ -1279,3 +1279,80 @@ async def test_confirm_hint_names_the_buttons() -> None:
         assert text == "y Stop  n or Esc Continue"
         assert "Yes" not in text
         assert "Cancel" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_recording_saved_again_reloads_in_place_without_unread() -> None:
+    """One row per recording: a save after the late writes or a Rewind
+    reloads that row (fresh facts and detail), no unread mark, no toast.
+    """
+    old = "20260101_000000_aaaaaa"
+    rec_row = "20260101_000001_bbbbbb"
+    _save(old, label="Run A")
+    _save(rec_row, label="Recording 10:00", mode="record", result="recorded",
+          counts={"changed": 2, "new": 0, "deleted": 0, "recorded": 2,
+                  "compared": 0})  # fmt: skip
+
+    app = _DiffsHarness()
+    async with app.run_test() as pilot:
+        view = app.query_one(DiffsView)
+        await until(pilot, lambda: view._detail_record is not None)
+        view._select_run(old)
+        await until(
+            pilot,
+            lambda: view._detail_record is not None
+            and view._detail_record.run_id == old,
+        )
+        await until(pilot, lambda: rec_row in view._facts)
+        toasts: list[str] = []
+        view._toast_new_run = toasts.append
+        _save(rec_row, label="Recording 10:00", mode="rewind", result="rewound",
+              counts={"changed": 2, "new": 0, "deleted": 0, "recorded": 2,
+                      "compared": 1})  # fmt: skip
+        view.on_new_run(rec_row)
+        assert rec_row not in view._unread_run_ids
+        assert toasts == []
+        assert view._summary(rec_row)["mode"] == "rewind"
+        assert view._selected_run_id == old
+        await until(pilot, lambda: rec_row in view._facts)
+
+
+def test_recording_rows_read_as_recorded_and_say_when_the_start_point_is_gone(
+    tmp_path,
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from rich.text import Text
+
+    summary = {"run_id": "r1", "mode": "record", "result": "recorded",
+               "counts": {"changed": 3, "new": 1, "deleted": 0, "recorded": 4,
+                          "compared": 0},
+               "rec_id": "rec-20261123-100000-abcd",
+               "timeline_folder": str(tmp_path)}  # fmt: skip
+    fake = SimpleNamespace(
+        _facts={}, _problem=lambda s: DiffsView._problem(fake, s),
+        divergence=lambda run_id: [],
+    )  # fmt: skip
+    assert DiffsView._changes_cell(fake, summary).plain.startswith("4 changed")
+    assert DiffsView._problem(fake, summary)[0] == "recorded"
+    assert DiffsView._start_point_gone(summary) is None  # no recording.json
+    folder = tmp_path / "recordings" / summary["rec_id"]
+    folder.mkdir(parents=True)
+    data = {"emulator": True, "start_point": {"name": "sandroid_rec_x",
+                                              "saved_ok": True}}  # fmt: skip
+    (folder / "recording.json").write_text(json.dumps(data))
+    assert DiffsView._start_point_gone(summary) is False
+    data["start_point"]["saved_ok"] = False
+    (folder / "recording.json").write_text(json.dumps(data))
+    assert DiffsView._start_point_gone(summary) is True
+    assert DiffsView._start_point_gone({**summary, "rec_id": "../x"}) is None
+    record = _make_record("r1", mode="record")
+    sections = DiffsView._changes_sections(
+        SimpleNamespace(_short_path=DiffsView._short_path,
+                        _rewind_sections=lambda r: [("rewind", Text("x"))]),
+        summary, record, {"start_point_gone": True},
+    )  # fmt: skip
+    texts = [body.plain for _t, body in sections if isinstance(body, Text)]
+    assert "start point gone, cannot rewind" in texts
+    assert all(title != "rewind" for title, _b in sections)

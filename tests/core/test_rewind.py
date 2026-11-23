@@ -44,12 +44,13 @@ def test_default_name_is_recording_hh_mm():
     assert rewind.default_name(datetime(2026, 1, 1, 9, 5)) == "Recording 09:05"
 
 
-def test_file_list_command_quotes_and_validates_the_package():
-    cmd = rewind.file_list_command("org.mozilla.firefox")
-    assert "/data/data/org.mozilla.firefox" in cmd
-    assert "stat -c '%s %Y %y %n'" in cmd
-    with pytest.raises(ValueError):
-        rewind.file_list_command("a; rm -rf /")
+def test_file_list_command_lists_the_whole_device_safely():
+    cmd = rewind.file_list_command()
+    assert cmd.startswith("find /data -xdev -path /data/user/0 -prune -o -type f")
+    # -print0 | xargs -0, never find -exec stat {} + (drops whole batches)
+    assert "-print0" in cmd
+    assert "xargs -0 stat -c '%s|%Y|%y|%z|%i|%u|%a|%n'" in cmd
+    assert "-exec" not in cmd
 
 
 def test_parse_file_list_keeps_spaces_and_subseconds():
@@ -89,28 +90,25 @@ def test_diff_file_lists_new_changed_deleted_in_order():
     ]
 
 
-def test_monitor_changes_and_merge():
+def test_monitor_annotates_listed_rows_and_never_adds_any():
     lines = [
-        {"src": "files", "kind": "create", "data": {"path": "/data/data/p/x"}},
-        {"src": "files", "kind": "modify", "data": {"path": "/data/data/p/x"}},
-        {"src": "files", "kind": "modify", "data": {"path": "/sdcard/Download/y"}},
-        {
-            "src": "files",
-            "kind": "create",
-            "data": {"path": "/data/data/p/d", "dir": 1},
-        },
+        {"src": "files", "kind": "create",
+         "data": {"path": "/data/data/p/x", "process": "p"}},
+        {"src": "files", "kind": "modify",
+         "data": {"path": "/data/user/0/p/x", "process": "p:sync"}},
+        {"src": "files", "kind": "modify",
+         "data": {"path": "/sdcard/Download/y", "process": "p"}},
+        {"src": "files", "kind": "create",
+         "data": {"path": "/data/data/p/d", "dir": 1, "process": "p"}},
         {"src": "input", "kind": "tap", "data": {}},
-    ]
-    mon = rewind.monitor_changes(lines, "p")
-    by = {e["path"]: e for e in mon}
-    assert by["/data/data/p/x"]["state"] == "new"  # created, then written
-    assert by["/sdcard/Download/y"]["outside_app"] is True
-    assert "/data/data/p/d" not in by
-    listed = [{"path": "/data/user/0/p/x", "state": "new", "mtime": 5, "size": 1}]
-    merged = rewind.merge_changes(listed, mon)
-    assert len(merged) == 2  # /data/user/0 is /data/data: one row
-    by_merged = {e["path"]: e for e in merged}
-    assert by_merged["/data/user/0/p/x"]["source"] == "list+monitor"
+    ]  # fmt: skip
+    writers = rewind.monitor_writers(lines)
+    assert writers["/data/data/p/x"] == ["p", "p:sync"]  # /data/user/0 is /data/data
+    assert "/data/data/p/d" not in writers
+    listed = [{"path": "/data/data/p/x", "state": "new", "mtime": 5, "size": 1}]
+    out = rewind.annotate_changes(listed, writers)
+    assert len(out) == 1  # /sdcard/Download/y is not added: it has no Before
+    assert out[0]["written_by"] == ["p", "p:sync"]
 
 
 def test_app_pids_finds_main_and_sub_processes():
