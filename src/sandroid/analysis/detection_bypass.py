@@ -1027,6 +1027,34 @@ def frida_server_down(message: str | None) -> bool:
     return "need gadget" in text or FRIDA_SERVER_DOWN_MSG.lower() in text
 
 
+#: frida-core's answer when the package manager has no such app (the app is
+#: not installed, e.g. after a snapshot load) -- no restart or retry helps.
+_MISSING_MARKERS = (
+    "unable to find application with identifier",
+    "unable to find executable",
+    "is not installed on",
+)
+
+
+def app_missing(message: str | None) -> bool:
+    """True if a spawn failure means the package is not installed."""
+    text = (message or "").lower()
+    return any(m in text for m in _MISSING_MARKERS)
+
+
+def not_installed_message(package: str) -> str:
+    """User-facing reason for a spawn of a package that is not installed."""
+    serial = None
+    try:
+        from sandroid.core.adb import Adb
+
+        serial = Adb.get_target_device()
+    except Exception:
+        serial = None
+    where = serial or "this device"
+    return f"{package} is not installed on {where} — install it first (n Install APK)"
+
+
 # Substrings that mark the *target process* dying (anti-Frida self-kill, hook
 # load crash) — the remedy is a fresh re-spawn.
 _CRASH_MARKERS = (
@@ -1066,7 +1094,9 @@ def classify_spawn_failure(message: str | None, exc: Exception | None = None) ->
             message is inconclusive.
 
     Returns:
-        One of ``"dirty"``, ``"crash"``, ``"benign"``, ``"other"``.
+        One of ``"missing"``, ``"dirty"``, ``"crash"``, ``"benign"``,
+        ``"other"``. ``missing`` (the app is not installed) comes first: a
+        frida-server restart or a re-spawn cannot help there.
     """
     text = (message or "").lower()
     if exc is not None:
@@ -1075,6 +1105,8 @@ def classify_spawn_failure(message: str | None, exc: Exception | None = None) ->
         exc_name = type(exc).__name__.lower()
         text = f"{text} {exc_name}"
 
+    if app_missing(text):
+        return "missing"
     # dirty BEFORE crash — see docstring.
     if any(m in text for m in _DIRTY_MARKERS):
         return "dirty"
@@ -4350,6 +4382,8 @@ class BypassService:
             reason = getattr(spotlight, "last_spawn_error", None)
             if isinstance(reason, str) and frida_server_down(reason):
                 return False, f"{FRIDA_SERVER_DOWN_MSG} (spawn of {package})"
+            if isinstance(reason, str) and app_missing(reason):
+                return False, not_installed_message(package)
             return False, (
                 f"Failed to spawn {package} (no PID — is frida-server running?)"
             )
@@ -4491,6 +4525,11 @@ class BypassService:
                 if klass == "benign":
                     # "already running" — process is up with hooks; success.
                     return True, msg
+                if klass == "missing":
+                    # Not installed: no frida-server restart, no re-spawn.
+                    logger.warning("[Bypass] %s", msg)
+                    self._teardown_failed_spawn(spotlight, package)
+                    return False, msg
                 logger.warning(
                     "[Bypass] spawn attempt %d/%d for %s failed (%s): %s",
                     attempt,

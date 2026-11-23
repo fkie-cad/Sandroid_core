@@ -71,6 +71,17 @@ def _inputs(**kw) -> StartInputs:
         # R2: not running.
         ({"liveness": Liveness.NOT_RUNNING}, "spawn", "owns"),
         (
+            {"liveness": Liveness.NOT_RUNNING, "installed": True},
+            "spawn",
+            "owns",
+        ),
+        # R2: not installed (fail fast, no spawn); unknown still spawns.
+        (
+            {"liveness": Liveness.NOT_RUNNING, "installed": False},
+            "refuse",
+            "not_installed",
+        ),
+        (
             {"liveness": Liveness.NOT_RUNNING, "allow_spawn": False},
             "refuse",
             "not_running",
@@ -210,6 +221,38 @@ def adb(monkeypatch):
 
     monkeypatch.setattr(Adb, "send_adb_command", staticmethod(send))
     return answers
+
+
+def test_not_installed_refusal_names_the_device():
+    d = decide_start(
+        _inputs(
+            liveness=Liveness.NOT_RUNNING,
+            installed=False,
+            serial="emulator-5572",
+            tool="Start",
+        )
+    )
+    assert d.reason.startswith(f"{PKG} is not installed on emulator-5572")
+    assert "frida-server" not in d.reason
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (("package:/data/app/x/base.apk\nrc=0\n", ""), True),
+        (("rc=1\n", ""), False),
+        (("", ""), None),  # no answer at all (a fake, an adb hiccup)
+        (("", "error: device offline"), None),
+    ],
+)
+def test_probe_installed(adb, answer, expected):
+    adb["shell 'pm path"] = answer
+    assert app_start.probe_installed(PKG) is expected
+
+
+def test_probe_installed_refuses_odd_package_names(adb):
+    adb["shell"] = ("rc=1\n", "")
+    assert app_start.probe_installed("a; reboot") is None
 
 
 def test_probe_liveness_running(adb):

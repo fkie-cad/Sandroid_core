@@ -21,7 +21,8 @@ R1    JobManager holds a *paused* session of     JOIN (paused); REFUSE when a Ja
                                                  loads its hooks
 R2    the app is not running                     SPAWN (owned) or REFUSE when
                                                  spawning is not allowed / Frida is
-                                                 busy with another target
+                                                 busy with another target / the
+                                                 app is not installed
 R3    running, ``fresh`` and no consent          NEEDS_CONFIRM
 R4    running, ``fresh`` and consent             RESPAWN (owned)
 R5    JobManager holds a live session on it      JOIN (running)
@@ -105,8 +106,9 @@ class AppStartError(RuntimeError):
             tools): ``"needs_consent"`` (a pre-start step stops every app and
             there is no dialog to ask), ``"declined"`` (the dialog got no
             yes: Cancel, Esc, a timeout or nobody answered; do not retry
-            unasked), ``"busy"`` (another start holds the lifecycle lock);
-            None otherwise.
+            unasked), ``"busy"`` (another start holds the lifecycle lock),
+            ``"not_installed"`` (the package is not on the device); None
+            otherwise.
     """
 
     expected = True
@@ -161,6 +163,9 @@ class StartInputs:
         parkable: The live jobs on the session are only another app's bypass
             script, which stays loaded there (parked) while this app gets
             the session.
+        installed: ``pm path`` found the package (None: not asked or no
+            clear answer, e.g. an adb error -- then the spawn decides).
+        serial: The device asked, for messages.
     """
 
     package: str
@@ -181,6 +186,8 @@ class StartInputs:
     java_agent: bool = True
     tool: str = "this tool"
     parkable: bool = False
+    installed: bool | None = None
+    serial: str | None = None
 
 
 @dataclass(frozen=True)
@@ -296,6 +303,17 @@ def decide_start(i: StartInputs) -> StartDecision:
         if not i.allow_spawn:
             return _refuse(
                 i, "not_running", f"{pkg} is not running — press Space to start it."
+            )
+        if i.installed is False:
+            # Fail fast: a spawn would only fail as "unable to find
+            # application" (once read as a wedged frida-server: restart and
+            # four re-spawns).
+            where = i.serial or "this device"
+            return _refuse(
+                i,
+                "not_installed",
+                f"{pkg} is not installed on {where} — install it first "
+                "(n Install APK).",
             )
         return StartDecision(
             StartAction.SPAWN,
@@ -590,6 +608,47 @@ def probe_liveness(
     return Liveness.NOT_RUNNING, None
 
 
+def probe_installed(package: str) -> bool | None:
+    """Ask the package manager whether ``package`` is installed.
+
+    ``pm path`` prints ``package:<apk>`` lines and exits 0 for an installed
+    package and prints nothing with exit 1 otherwise. The exit code is
+    echoed so "not installed" is told from no answer at all (adb error,
+    timeout): only a clear ``rc=1`` without a ``package:`` line is False.
+
+    Returns:
+        True / False, or None when there is no clear answer.
+    """
+    import re
+
+    from sandroid.core.adb import Adb
+
+    if not re.fullmatch(r"[A-Za-z0-9_.]+", package or ""):
+        return None
+    try:
+        out, _err = Adb.send_adb_command(
+            f"shell 'pm path {package}; echo rc=$?'", timeout=10
+        )
+    except Exception as exc:
+        logger.debug("pm path %s failed: %s", package, exc)
+        return None
+    lines = [line.strip() for line in (out or "").splitlines()]
+    if any(line.startswith("package:") for line in lines):
+        return True
+    if "rc=1" in lines:
+        return False
+    return None
+
+
+def _target_serial() -> str | None:
+    try:
+        from sandroid.core.adb import Adb
+
+        return Adb.get_target_device()
+    except Exception:
+        return None
+
+
 def _job_manager() -> Any | None:
     try:
         from sandroid.core.toolbox import Toolbox
@@ -741,6 +800,14 @@ def gather_inputs(
         parkable = bool(alive and spid and _bypass().can_park_for(package, jm))
     except Exception:
         parkable = False
+    # Only a spawn needs the app installed; a held spawn of it is installed.
+    installed = None
+    if (
+        allow_spawn
+        and liveness == Liveness.NOT_RUNNING
+        and _session_package(jm) != package
+    ):
+        installed = probe_installed(package)
     return StartInputs(
         package=package,
         liveness=liveness,
@@ -760,6 +827,8 @@ def gather_inputs(
         java_agent=java_agent,
         tool=tool,
         parkable=parkable,
+        installed=installed,
+        serial=_target_serial(),
     )
 
 
@@ -1603,6 +1672,13 @@ def _spawn_paused(package: str, tool: str = "") -> Opened:
         jm, pid = spotlight.spawn_app_paused(package)
         if not pid or pid <= 0:
             reason = getattr(spotlight, "last_spawn_error", None) or "no PID"
+            from sandroid.analysis.detection_bypass import (
+                app_missing,
+                not_installed_message,
+            )
+
+            if app_missing(reason):
+                raise AppStartError(not_installed_message(package), "not_installed")
             raise AppStartError(f"Failed to spawn {package}: {reason}")
     except BaseException:
         end_setup(tool)

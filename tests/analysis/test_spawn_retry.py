@@ -211,6 +211,15 @@ class TestClassify:
         real = "Failed to spawn com.x (no PID — is frida-server running?)"
         assert classify_spawn_failure(real) == "dirty"
 
+    def test_missing_app_is_its_own_class(self):
+        """frida-core's answer for a package that is not installed must not be
+        read as a wedged frida-server (it once restarted the server and
+        re-spawned four times).
+        """
+        raw = "unable to find application with identifier 'com.weather.Weather'"
+        assert classify_spawn_failure(raw) == "missing"
+        assert classify_spawn_failure(db.not_installed_message("com.x")) == "missing"
+
     def test_exc_type_fastpath(self):
         assert (
             classify_spawn_failure("", exc=frida.ProcessNotFoundError("x")) == "crash"
@@ -288,6 +297,42 @@ class TestRetryLadder:
 
         assert ok is True
         assert len(sfn.calls) == 2  # the PID vanished: re-spawned
+
+    def test_missing_app_fails_fast_without_server_restart(
+        self, bypass, spotlight, cfg, force_stop_spy, monkeypatch
+    ):
+        cfg(attempts=4, window=0.0)
+        recover = Mock(return_value=True)
+        monkeypatch.setattr(bypass, "_recover_frida_server", recover)
+        msg_in = db.not_installed_message("com.x")
+        sfn = make_spawn_fn([(False, msg_in)] * 4, spotlight)
+
+        ok, msg = bypass.apply_to_fresh_spawn_with_retry("com.x", {"ssl"}, spawn_fn=sfn)
+
+        assert ok is False
+        assert msg == msg_in
+        assert "is not installed on" in msg
+        assert len(sfn.calls) == 1  # no re-spawn
+        recover.assert_not_called()  # no frida-server restart
+
+    def test_spawn_of_a_missing_app_says_not_installed(
+        self, bypass, cfg, force_stop_spy, monkeypatch
+    ):
+        """apply_to_fresh_spawn turns frida's error into the plain reason."""
+        from sandroid.core.adb import Adb
+
+        sl = FakeSpotlight(pid=-1)
+        sl.last_spawn_error = (
+            "unable to find application with identifier 'com.weather.Weather'"
+        )
+        monkeypatch.setattr("sandroid.services.get_spotlight_service", lambda: sl)
+        monkeypatch.setattr(Adb, "get_target_device", classmethod(lambda c: "emu-1"))
+
+        ok, msg = bypass.apply_to_fresh_spawn("com.weather.Weather", set())
+
+        assert ok is False
+        assert msg.startswith("com.weather.Weather is not installed on emu-1")
+        assert "frida-server" not in msg
 
     def test_resume_false_no_liveness(self, bypass, spotlight, cfg, monkeypatch):
         poll = Mock(return_value=True)
