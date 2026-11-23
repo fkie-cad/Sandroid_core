@@ -126,6 +126,13 @@ OFFLINE_HELP = (
     "replug it / run `adb reconnect offline`, or restart the emulator (Shift+R)."
 )
 
+NOT_ANSWERING_HELP = (
+    "Not answering: adb lists the device, but it did not answer a short "
+    "readiness check (busy, still starting, or stuck). The list keeps "
+    "checking it; Enter still tries to attach it. Restart the emulator "
+    "(Shift+R) if it stays like this."
+)
+
 
 class RowState(Enum):
     """State of a running-device row."""
@@ -137,6 +144,8 @@ class RowState(Enum):
     NO_PERMISSIONS = "no permissions"
     #: Online, but someone else's under a pin: never probed (shared lab).
     UNPROBED = "in use · not probed"
+    #: Online, but its readiness probe got no answer (timed out).
+    NOT_ANSWERING = "not answering"
     OTHER = "other"
 
 
@@ -360,6 +369,7 @@ def build_snapshot(
     notes: Sequence[str] = (),
     locked_avds: Collection[str] = (),
     unprobed: Collection[str] = (),
+    silent: Collection[str] = (),
     ports: dict[str, tuple[int, str]] | None = None,
     snapshot_warnings: dict[str, dict[str, str]] | None = None,
     personas: dict[str, str] | None = None,
@@ -386,6 +396,8 @@ def build_snapshot(
         unprobed: Serials deliberately not probed (someone else's devices
             under a pin): online ones show as :attr:`RowState.UNPROBED`,
             never as ready.
+        silent: Serials whose readiness probe got no answer (timed out):
+            online ones show as :attr:`RowState.NOT_ANSWERING`.
         ports: ``(port, reason)`` a start of each stopped AVD would use
             (:func:`~sandroid.core.emulator.preferred_console_port`).
         snapshot_warnings: Per AVD, ``{snapshot: why it may not load}``
@@ -444,6 +456,8 @@ def build_snapshot(
         state = classify(entry.state, probe, booting)
         if state is RowState.READY and probe is None and serial in unprobed:
             state = RowState.UNPROBED
+        elif state is RowState.READY and probe is None and serial in silent:
+            state = RowState.NOT_ANSWERING
         is_emulator = serial_port(serial) is not None
         rows[serial] = DeviceRow(
             serial=serial,
@@ -776,10 +790,81 @@ class HubCollector:
         self._naming: threading.Thread | None = None
         self._naming_done = True
         self._naming_late = False
+        #: Called (from a probe or naming thread) when an answer arrived
+        #: after the collect that asked for it returned: refresh again.
         self.on_names: Callable[[], None] | None = None
+        #: ``(kind, serial)`` of the per-device probes running now (one
+        #: daemon thread each): a slow device is never asked twice at once.
+        self._running: set[tuple[str, str]] = set()
+        #: Serials whose last readiness probe got no answer.
+        self._silent: set[str] = set()
 
     #: Seconds a collect waits for the host scan before showing the rows.
     HOST_NAMES_WAIT_S = 1.0
+    #: Seconds a collect waits for each round of per-device probes (they
+    #: run in parallel); later answers refresh the list via ``on_names``.
+    PROBE_WAIT_S = 1.5
+
+    def _fan_out(
+        self,
+        kind: str,
+        fn: Callable[[str], Any],
+        serials: Iterable[str],
+        store: Callable[[str, Any], None],
+    ) -> None:
+        """Run ``fn(serial)`` per serial in its own daemon thread and
+        ``store(serial, result)`` as each answers; wait at most
+        :attr:`PROBE_WAIT_S` for them all.
+
+        One stuck device (busy, booting, adbd hung) never holds back the
+        others' rows, the collect, or the app's exit (daemon threads; every
+        adb call has its own timeout). A serial whose ``kind`` probe still
+        runs is not started again. An answer after the wait calls
+        :attr:`on_names`, so the screen refreshes with it.
+        """
+        with self._lock:
+            todo = [s for s in serials if (kind, s) not in self._running]
+            self._running.update((kind, s) for s in todo)
+        if not todo:
+            return
+        done = threading.Event()
+        state = {"left": len(todo), "late": False}
+
+        def run(serial: str) -> None:
+            try:
+                result = fn(serial)
+            except Exception:
+                logger.debug(f"Devices screen: {kind} of {serial}", exc_info=True)
+                result = None
+            try:
+                store(serial, result)
+            except Exception:
+                logger.debug(f"Devices screen: storing {kind}", exc_info=True)
+            with self._lock:
+                self._running.discard((kind, serial))
+                state["left"] -= 1
+                if state["left"] <= 0:
+                    done.set()
+                late = state["late"]
+            callback = self.on_names
+            if late and callback is not None:
+                try:
+                    callback()
+                except Exception:
+                    logger.debug("Devices screen: on_names failed", exc_info=True)
+
+        for serial in todo:
+            threading.Thread(
+                target=run, args=(serial,), name=f"hub-{kind}-{serial}", daemon=True
+            ).start()
+        done.wait(self.PROBE_WAIT_S)
+        with self._lock:
+            state["late"] = True
+
+    def _probing(self, serial: str) -> bool:
+        """Whether a readiness probe of *serial* is still running."""
+        with self._lock:
+            return ("probe", serial) in self._running
 
     def _name_from_host(self, serials: list[str]) -> None:
         """Name *serials* from the host's qemu command lines (blocking at
@@ -924,7 +1009,15 @@ class HubCollector:
         active_serial = None
         try:
             from sandroid.core.toolbox import Toolbox
+            from sandroid.services import get_device_service
 
+            # Only a device manager that exists already: creating one here
+            # enumerates and probes EVERY listed device one by one (30 s adb
+            # timeouts each), which held the startup picker on "Looking for
+            # devices…" for minutes with a busy emulator attached -- and it
+            # asked other sessions' devices that the pin rule keeps us off.
+            if not get_device_service().has_device_manager():
+                raise LookupError("no device manager yet")
             dm = Toolbox.get_device_manager()
             active = dm.active_device
             active_serial = active.serial if active is not None else None
@@ -945,6 +1038,7 @@ class HubCollector:
                     self._probes.pop(serial, None)
                     self._avd_names.pop(serial, None)
                     self._restored.pop(serial, None)
+            self._silent &= listed
         # Emulators that are not ours, named from the host (their qemu
         # command line): never asked anything, but their row carries the
         # AVD name, so the AVD is not listed a second time as "running
@@ -987,12 +1081,14 @@ class HubCollector:
             )
 
         unprobed = {entry.serial for entry in entries if foreign(entry.serial)}
+        to_probe: list[str] = []
         for entry in entries:
             serial = entry.serial
             if entry.state != "device":
                 with self._lock:
                     if self._probes.get(serial, SerialProbe()).booted:
                         self._probes.pop(serial, None)
+                    self._silent.discard(serial)
                 continue
             if foreign(serial):
                 continue  # someone else's device in a shared lab
@@ -1000,17 +1096,25 @@ class HubCollector:
                 cached = self._probes.get(serial)
             if cached is not None and cached.booted and serial not in unconfirmed:
                 continue  # readiness is sticky until the serial goes away
-            probe = self._probe(serial)
-            if probe is None:
-                continue
+            to_probe.append(serial)
+
+        def store_probe(serial: str, probe: SerialProbe | None) -> None:
+            if probe is None:  # no answer within ADB_TIMEOUT
+                with self._lock:
+                    self._silent.add(serial)
+                return
             if probe.booted and serial in alive:
                 # Our launch booted: it no longer counts as booting (nor is
                 # it kept from auto-selection) even if its waiter gave up.
                 emulator.mark_ready(serial)
             with self._lock:
+                self._silent.discard(serial)
                 self._probes[serial] = probe
                 if probe.avd_name:
                     self._avd_names[serial] = probe.avd_name
+
+        self._fan_out("probe", self._probe, to_probe, store_probe)
+        to_name: list[str] = []
         for entry in entries:
             serial = entry.serial
             if emulator.serial_port(serial) is None or entry.state != "device":
@@ -1019,12 +1123,18 @@ class HubCollector:
                 continue
             if serial in alive:
                 continue  # our launch knows its AVD
+            if self._probing(serial):
+                continue  # its probe may still name it
             with self._lock:
-                if serial in self._avd_names:
-                    continue
-            name = self._console_avd_name(serial)
-            with self._lock:
-                self._avd_names[serial] = name
+                if serial in self._avd_names or serial in self._silent:
+                    continue  # named, or not answering adb at all
+            to_name.append(serial)
+
+        def store_name(serial: str, name: str | None) -> None:
+            with self._lock:  # "" (unknown) is cached too
+                self._avd_names[serial] = name or ""
+
+        self._fan_out("console", self._console_avd_name, to_name, store_name)
 
         avds = self._catalogue(force_avds, notes)
         notes.extend(self._pin_notes)
@@ -1041,6 +1151,7 @@ class HubCollector:
         with self._lock:
             probes = dict(self._probes)
             avd_names = {k: v for k, v in self._avd_names.items() if v}
+            silent = set(self._silent)
         personas = self._personas(entries, unprobed)
         restored = self._restored_records(entries, ours)
         screens = screen_serials(entry.serial for entry in entries)
@@ -1057,6 +1168,7 @@ class HubCollector:
             notes=notes,
             locked_avds=locked,
             unprobed=unprobed,
+            silent=silent,
             ports=ports,
             snapshot_warnings=warnings,
             personas=personas,
@@ -1208,6 +1320,7 @@ _STATE_STYLE = {
     RowState.UNAUTHORIZED: "bad",
     RowState.NO_PERMISSIONS: "bad",
     RowState.UNPROBED: "dim",
+    RowState.NOT_ANSWERING: "warn",
     RowState.OTHER: "dim",
 }
 
@@ -1846,6 +1959,8 @@ class DevicesScreen(ModalScreen[str | None]):
             label = row.raw_state
         elif row.state is RowState.UNPROBED:
             label = "in use · ◌ not probed" if row.is_emulator else "◌ not probed"
+        elif row.state is RowState.NOT_ANSWERING:
+            label = "◌ not answering"
         return Text(label, style=_c(_STATE_STYLE[row.state]))
 
     @staticmethod
@@ -2221,6 +2336,7 @@ class DevicesScreen(ModalScreen[str | None]):
             RowState.NO_PERMISSIONS: NO_PERMISSIONS_HELP,
             RowState.OFFLINE: OFFLINE_HELP,
             RowState.UNPROBED: UNPROBED_HELP,
+            RowState.NOT_ANSWERING: NOT_ANSWERING_HELP,
         }.get(row.state)
         if help_text:
             text.append(help_text, style=_c("warn"))
@@ -2501,7 +2617,7 @@ class DevicesScreen(ModalScreen[str | None]):
         row = self.current_row()
         if not isinstance(row, DeviceRow):
             return
-        if row.state is RowState.READY:
+        if row.state in (RowState.READY, RowState.NOT_ANSWERING):
             self.dismiss(row.serial)
             return
         if row.state is RowState.UNPROBED:

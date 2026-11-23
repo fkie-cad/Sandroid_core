@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -453,6 +454,100 @@ def test_collector_forgets_avd_names_of_vanished_serials(collector_env) -> None:
     adb.avd = "New_AVD"  # its image has no avd_name property
     adb.devices = "emulator-5554\tdevice\n"
     assert collector.collect().devices[0].avd_name == "New_AVD"
+
+
+class _HangingAdb(_FakeAdb):
+    """A fake adb whose readiness probe of ``hang`` blocks until released
+    (a busy or stuck emulator), or answers nothing (``silent``).
+    """
+
+    def __init__(self, devices: str, hang: str = "", silent: str = ""):
+        super().__init__(devices)
+        self.hang = hang
+        self.silent = silent
+        self.release = threading.Event()
+
+    def send_adb_command(self, command, serial=None, timeout=30):
+        if serial == self.hang and command != "devices -l":
+            self.calls.append((command, serial))
+            self.release.wait(10)
+            return super().send_adb_command(command, serial, timeout)
+        if serial == self.silent and command != "devices -l":
+            self.calls.append((command, serial))
+            return "", "timed out"
+        return super().send_adb_command(command, serial, timeout)
+
+
+def test_collector_never_creates_the_device_manager(collector_env, monkeypatch) -> None:
+    """Creating it would probe every listed device one by one (30 s adb
+    timeouts): the startup picker hung on "Looking for devices…".
+    """
+    from sandroid.services import get_device_service
+
+    monkeypatch.setattr(get_device_service(), "_device_manager", None)
+
+    def boom(cls):
+        raise AssertionError("the hub must not create the device manager")
+
+    monkeypatch.setattr(
+        "sandroid.core.toolbox.Toolbox.get_device_manager", classmethod(boom)
+    )
+    adb = _FakeAdb("emulator-5554\tdevice\nemulator-5556\tdevice\n")
+    snap = hub.HubCollector(adb).collect()
+    assert {r.serial for r in snap.devices} == {"emulator-5554", "emulator-5556"}
+
+
+def test_collector_a_stuck_device_holds_back_no_other_row(
+    collector_env, monkeypatch
+) -> None:
+    monkeypatch.setattr(hub.HubCollector, "PROBE_WAIT_S", 0.3)
+    adb = _HangingAdb(
+        "emulator-5554\tdevice\nemulator-5556\tdevice\nemulator-5558\tdevice\n",
+        hang="emulator-5556",
+    )
+    collector = hub.HubCollector(adb)
+    late = threading.Event()
+    collector.on_names = late.set
+    try:
+        started = time.monotonic()
+        snap = collector.collect()
+        assert time.monotonic() - started < 3.0
+        rows = {r.serial: r for r in snap.devices}
+        assert rows["emulator-5554"].avd_name == "AVD_5554"
+        assert rows["emulator-5558"].avd_name == "AVD_5558"
+        assert rows["emulator-5554"].state is RowState.READY
+        # The stuck probe runs in a daemon thread: the app's exit never
+        # waits for it.
+        stuck = [t for t in threading.enumerate() if t.name.endswith("emulator-5556")]
+        assert stuck
+        assert all(t.daemon for t in stuck)
+        # Not asked a second time while the first probe still hangs.
+        collector.collect()
+        assert sum(1 for _c, s in adb.calls if s == "emulator-5556") == 1
+    finally:
+        adb.release.set()
+    # Its late answer asks the screen for another refresh, which shows it.
+    assert late.wait(5)
+    snap = collector.collect()
+    rows = {r.serial: r for r in snap.devices}
+    assert rows["emulator-5556"].avd_name == "AVD_5556"
+    assert rows["emulator-5556"].state is RowState.READY
+
+
+def test_collector_shows_a_silent_device_as_not_answering(collector_env) -> None:
+    adb = _HangingAdb(
+        "emulator-5554\tdevice\nemulator-5556\tdevice\n", silent="emulator-5556"
+    )
+    collector = hub.HubCollector(adb)
+    rows = {r.serial: r for r in collector.collect().devices}
+    assert rows["emulator-5556"].state is RowState.NOT_ANSWERING
+    assert rows["emulator-5554"].state is RowState.READY
+    # No console call for a device that does not answer adb at all.
+    assert ("emu avd name", "emulator-5556") not in adb.calls
+    # Once it answers, it is ready again.
+    adb.silent = ""
+    rows = {r.serial: r for r in collector.collect().devices}
+    assert rows["emulator-5556"].state is RowState.READY
 
 
 def test_collector_reports_locked_avds(collector_env, monkeypatch) -> None:
