@@ -1044,6 +1044,14 @@ class KprobeTracer:
         return parse_app_listing(cls._shell(cmd), package)
 
     @classmethod
+    def list_process_names(cls) -> dict[int, str] | None:
+        """``{pid: process name}`` of every process (``None``: not read).
+
+        ONE adb round-trip; parsed by :func:`parse_process_names`.
+        """
+        return parse_process_names(cls._shell("ps -A -o PID,NAME 2>/dev/null"))
+
+    @classmethod
     def add_pids(cls, pids: list[int]) -> AddResult:
         """Append every TID of each pid to the monitor's ``set_event_pid``.
 
@@ -1985,6 +1993,9 @@ class AppListing:
     #: False when the output didn't look like a process table (adb failure):
     #: never read as "every process exited".
     ok: bool = False
+    #: ``pid -> NAME`` of EVERY process in the table (not only the app's):
+    #: the monitor's process-name cache learns from each poll.
+    names: dict[int, str] = dc_field(default_factory=dict)
 
 
 @dataclass
@@ -2051,9 +2062,32 @@ def parse_app_listing(text: str, package: str) -> AppListing:
         app_uid = main.uid if main is not None else None
         listing.app_uid = app_uid
     for row in rows:
+        listing.names[row.pid] = row.name
         if is_app_process(row.name, row.uid, package, app_uid):
             listing.processes[row.pid] = row
     return listing
+
+
+def parse_process_names(text: str) -> dict[int, str] | None:
+    """``ps -A -o PID,NAME`` -> ``{pid: name}`` (``None``: no table read).
+
+    NAME is the process's full name (its ``argv[0]``, e.g.
+    ``android.process.acore``), not the kernel's 15-character thread
+    ``comm``. ``None`` when the output has no ps header (an adb failure),
+    so a failed read is never taken for "no process has a name".
+    """
+    names: dict[int, str] = {}
+    ok = False
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "PID" and "NAME" in parts:
+            ok = True
+            continue
+        if len(parts) >= 2 and parts[0].isdigit():
+            names[int(parts[0])] = " ".join(parts[1:])
+    return names if ok else None
 
 
 def parse_add_output(text: str) -> AddResult:

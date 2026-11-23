@@ -103,6 +103,36 @@ def test_only_app_dirs_keeps_the_app_folders_for_an_old_start_list():
 # -- classification -----------------------------------------------------------
 
 
+def test_monitor_writers_name_the_process_never_its_thread():
+    lines = [
+        # known at the time: the full name (data.proc)
+        {"src": "files", "kind": "modify", "dev": "emu", "pid": 1234, "tid": 1300,
+         "data": {"path": "/data/data/com.android.providers.contacts/db",
+                  "process": "android.process.acore · ackgroundThread",
+                  "proc": "android.process.acore"}},
+        # unknown then, named by a later monitor/names line
+        {"src": "files", "kind": "modify", "dev": "emu", "pid": 1897, "tid": 1901,
+         "data": {"path": "/sdcard/Alarms/a", "process": "pid 1897 · Alarm"}},
+        # exited before any read: stays "pid N"
+        {"src": "files", "kind": "create", "dev": "emu", "pid": 4242, "tid": 4242,
+         "data": {"path": "/sdcard/Alarms/a", "process": "pid 4242 · sh"}},
+        # App scope (no full name): the label, not the thread
+        {"src": "files", "kind": "modify", "dev": "emu", "pid": 4665, "tid": 4700,
+         "data": {"path": "/data/data/org.x/f", "process": "main · Cache2 I/O"}},
+        {"src": "monitor", "kind": "names", "dev": "emu",
+         "data": {"names": {"1897": "com.google.android.deskclock"}}},
+        # another device's pid 4242 says nothing about this one's
+        {"src": "monitor", "kind": "names", "dev": "other",
+         "data": {"names": {"4242": "elsewhere"}}},
+    ]  # fmt: skip
+    writers = rewind.monitor_writers(lines)
+    assert writers == {
+        "/data/data/com.android.providers.contacts/db": ["android.process.acore"],
+        "/sdcard/Alarms/a": ["com.google.android.deskclock", "pid 4242"],
+        "/data/data/org.x/f": ["main"],
+    }
+
+
 @pytest.mark.parametrize(
     ("old", "new", "expected"),
     [

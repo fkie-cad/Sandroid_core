@@ -895,6 +895,35 @@ async def test_running_monitor_with_no_events_says_so() -> None:
         assert empty.startswith("Watching for file activity in com.example.fit")
 
 
+@pytest.mark.asyncio
+async def test_a_whole_device_session_never_says_the_selected_app() -> None:
+    app = _Harness()
+    async with app.run_test() as pilot:
+        panel = app.query_one(FilesPanel)
+        config = MonitorConfig(
+            mode="path",
+            target_path="/data",
+            target_paths=["/data", "/sdcard"],
+            app_name=PKG,  # the dialog keeps the selected app
+            whole_device=True,
+        )
+        get_task_service().register(
+            name="monitor",
+            display_name="Monitor",
+            instance=type("W", (), {"config": config})(),
+            stop_callback=lambda: None,
+            app_name="whole device",
+        )
+        await pilot.pause()
+        panel.refresh_rows()
+        empty = str(panel.query_one("#files-empty").render())
+        assert empty.startswith("Watching for file activity on the whole device")
+        assert PKG not in empty
+        panel.offer_resume(config)
+        assert panel.notice.endswith("whole device")
+        assert PKG not in panel.notice
+
+
 # --------------------------------------------------------------------------
 # lens: REVIEW scope
 # --------------------------------------------------------------------------
@@ -2837,6 +2866,73 @@ async def test_path_mode_by_maps_a_thread_to_its_process() -> None:
         by = next(line for line in summary.splitlines() if "by" in line.split())
         assert "PID 5680" in by
         assert "19037" not in by
+
+
+@pytest.mark.asyncio
+async def test_inspector_names_the_process_and_takes_a_late_name() -> None:
+    from dataclasses import replace
+
+    app = _Harness()
+    async with app.run_test() as pilot:
+        panel = app.query_one(FilesPanel)
+        await pilot.pause()
+        base = _items(_fse("FSE_CONTENT_MODIFIED", DB))[0]
+        panel.ingest(
+            [
+                replace(
+                    base,
+                    process="android.process.acore · ackgroundThread",
+                    pid=1234,
+                    tid=1300,
+                ),
+                replace(base, process="pid 1897 · Alarm", pid=1897, tid=1901),
+                # a main thread: the process's name alone
+                replace(
+                    base,
+                    process="com.google.android.gms",
+                    process_name="com.google.android.gms",
+                    pid=2001,
+                    tid=2001,
+                ),
+            ],
+            now=T0,
+        )
+        panel.refresh_rows()
+        inspected = panel.inspect_selected()
+        events = _plain(_tab(inspected, "Events"))
+        assert "android.process.acore · ackgroundThread (pid 1234)" in events
+        assert "pid 1897 · Alarm" in events
+        summary = _plain(_tab(inspected, "Summary"))
+        by = next(line for line in summary.splitlines() if "by" in line.split())
+        assert "android.process.acore (1234)" in by
+        assert "PID 1897" in by
+        assert "com.google.android.gms (2001)" in by
+        # The monitor named 1897 only after its event.
+        panel.learn_process_names({1897: "com.google.android.deskclock"})
+        inspected = panel.inspect_selected()
+        events = _plain(_tab(inspected, "Events"))
+        assert "com.google.android.deskclock · Alarm (pid 1897)" in events
+        summary = _plain(_tab(inspected, "Summary"))
+        by = next(line for line in summary.splitlines() if "by" in line.split())
+        assert "com.google.android.deskclock (1897)" in by
+
+
+def test_process_words_in_plain_words() -> None:
+    from sandroid.tui.widgets.monitor_view import process_words
+
+    assert process_words("main · Cache2 I/O", 4665) == "main · Cache2 I/O (pid 4665)"
+    assert process_words("pid 7 · sh", 7) == "pid 7 · sh"
+    assert process_words("pid 7 · sh", 7, {7: "toybox"}) == "toybox · sh (pid 7)"
+    assert process_words("cat", None) == "cat"
+    assert process_words("", 9) == "pid 9"
+
+
+def test_an_unnamed_short_lived_read_is_still_ours() -> None:
+    from sandroid.ai.device_files import is_own_read_process
+
+    assert is_own_read_process("pid 4242 · cat")
+    assert is_own_read_process("cat")
+    assert not is_own_read_process("pid 4242 · Alarm")
 
 
 # --------------------------------------------------------------------------

@@ -206,6 +206,7 @@ from .monitor_view import (
     app_relative,
     auto_group_folders,
     op_color,
+    process_words,
     smart_truncate,
 )
 from .network_panel import (
@@ -1444,6 +1445,9 @@ class FilesPanel(Widget):
             )
         if note or data.get("monitor_status"):
             self._update_caption()  # the caption shows the monitor's scope
+        names = data.get("process_names")
+        if names:
+            self.learn_process_names(names)
         batch = data.get("batch")
         if batch:
             self.ingest(batch)
@@ -1469,6 +1473,15 @@ class FilesPanel(Widget):
         running, task = self._monitor_task()
         watch = getattr(getattr(task, "instance", None), "watch", None)
         return watch if running and hasattr(watch, "caption") else None
+
+    def learn_process_names(self, names: dict[int, str]) -> None:
+        """Process names the monitor learnt after their events: the rows'
+        "pid N" becomes the process's name.
+        """
+        touched = self.activity.learn_names(names)
+        if touched:
+            self._dirty = True
+            self._refresh_inspector(touched)
 
     def ingest(self, batch, now: datetime | None = None) -> None:
         """Fold a monitor batch in; the table redraws on the next tick."""
@@ -1593,7 +1606,9 @@ class FilesPanel(Widget):
         self._resume_config = config
         target = "?"
         if config is not None:
-            if getattr(config, "mode", None) == "pid" and getattr(
+            if getattr(config, "whole_device", False):
+                target = "whole device"
+            elif getattr(config, "mode", None) == "pid" and getattr(
                 config, "app_name", None
             ):
                 target = f"{config.app_name} (pid mode)"
@@ -2513,12 +2528,17 @@ class FilesPanel(Widget):
                 "Monitor off — press ", ("o", "bold"), " to watch file activity"
             )
         config = getattr(getattr(task, "instance", None), "config", None)
-        target = getattr(config, "app_name", None) or getattr(
-            config, "target_path", None
-        )
         hidden = self._hidden_count()
         tail = f" · {hidden} noisy paths hidden (N)" if hidden else ""
-        where = f" in {target}" if target else ""
+        if getattr(config, "whole_device", False):
+            # Its config keeps the app selected in the dialog: never "in
+            # <app>" -- every process on the device is watched.
+            where = " on the whole device"
+        else:
+            target = getattr(config, "app_name", None) or getattr(
+                config, "target_path", None
+            )
+            where = f" in {target}" if target else ""
         return Text(f"Watching for file activity{where} — nothing yet{tail}")
 
     #: Caption parts by priority (lower: kept longer when the caption is
@@ -3620,7 +3640,7 @@ class FilesPanel(Widget):
 
         def flush() -> None:
             if run:
-                self._event_line(out, run[0], len(run))
+                self._event_line(out, run[0], len(run), self.activity.process_names)
                 run.clear()
 
         for ev in reversed(act.events):
@@ -3836,7 +3856,9 @@ class FilesPanel(Widget):
         return out
 
     @staticmethod
-    def _event_line(out: Text, ev, n: int = 1) -> None:
+    def _event_line(
+        out: Text, ev, n: int = 1, names: dict[int, str] | None = None
+    ) -> None:
         """One Events line (``n`` > 1: a run of identical events)."""
         if out:
             out.append("\n")
@@ -3854,8 +3876,8 @@ class FilesPanel(Widget):
             extra.append(f"directory {app_relative(ev.other)} deleted")
         elif ev.other:
             extra.append(f"from {app_relative(ev.other)}")
-        if ev.process:
-            extra.append(ev.process)
+        if ev.process or ev.pid is not None:
+            extra.append(process_words(ev.process, ev.pid, names))
         if extra:
             out.append("  " + " · ".join(extra), style=_c("dim"))
         if n > 1:

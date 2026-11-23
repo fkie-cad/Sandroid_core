@@ -139,7 +139,12 @@ def is_own_read_process(name: Any) -> bool:
     ``cat`` / ``su`` that writes, or reads outside our read window, is real
     activity).
     """
-    head = str(name or "").split(" · ", 1)[0].strip().lower()
+    head, _sep, thread = str(name or "").partition(" · ")
+    head = head.strip().lower()
+    if head.startswith("pid ") and thread:
+        # "pid N · cat": a short-lived read exits before the monitor's
+        # process-name read; its thread name is the command.
+        head = thread.strip().lower()
     return head.rsplit("/", 1)[-1] in OWN_READ_PROCESSES
 
 

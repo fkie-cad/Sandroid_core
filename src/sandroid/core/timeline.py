@@ -1165,9 +1165,14 @@ class TimelineService:
                    new_path: str | None = None, process: str | None = None,
                    pid: int | None = None, tid: int | None = None,
                    dev: str | None = None, app_pkg: str | None = None,
-                   app_pids: Collection[int] = ()) -> int | None:  # fmt: skip
+                   app_pids: Collection[int] = (),
+                   process_name: str | None = None) -> int | None:  # fmt: skip
         """One file-monitor event (reader thread): kind mapping, the attrs
         rule, ``files.modify`` coalescing. Never blocks.
+
+        ``process`` is what the live view shows ("<process> · <thread>");
+        ``process_name`` the process's full name alone (``data.proc``), when
+        the monitor knew it (Review's "written by").
         """
         from sandroid.core import watchlist_store
 
@@ -1182,6 +1187,8 @@ class TimelineService:
             data["new_path"] = new_path
         if process:
             data["process"] = process
+        if process_name:
+            data["proc"] = process_name
         if is_dir:
             data["dir"] = True
         rel = _app_relative(path)

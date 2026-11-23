@@ -1185,11 +1185,55 @@ def group_changes(
     return out
 
 
+def late_process_names(lines: Iterable[dict]) -> dict[tuple, str]:
+    """``{(dev, pid): name}`` from ``monitor/names`` lines: processes the
+    monitor named only after their file lines said "pid N".
+    """
+    out: dict[tuple, str] = {}
+    for line in lines:
+        if line.get("src") != "monitor" or line.get("kind") != "names":
+            continue
+        names = (line.get("data") or {}).get("names") or {}
+        if not isinstance(names, dict):
+            continue
+        for pid, name in names.items():
+            if name and str(pid).isdigit():
+                out[(line.get("dev"), int(pid))] = str(name)
+    return out
+
+
+def writer_name(line: dict, late: dict[tuple, str] | None = None) -> str | None:
+    """The process (never its thread) behind a ``files/*`` line.
+
+    Its full name (``data.proc``) when the monitor knew it then, else a
+    name learnt later for its pid (:func:`late_process_names`), else the
+    process part of what the live view showed (``"main"`` of ``"main ·
+    Cache2 I/O"``; ``"pid N"`` for a process that exited unnamed).
+    """
+    data = line.get("data") or {}
+    name = data.get("proc")
+    if name:
+        return str(name)
+    pid = line.get("pid")
+    if late and isinstance(pid, int):
+        known = late.get((line.get("dev"), pid))
+        if known:
+            return known
+    process = data.get("process")
+    if not process:
+        return None
+    return str(process).split(" · ", 1)[0] or None
+
+
 def monitor_writers(lines: Iterable[dict]) -> dict[str, list[str]]:
     """``{path: [process, ...]}`` the file monitor saw write or touch
     (``files/create|modify|delete|rename`` lines), keyed by
-    :func:`list_path`.
+    :func:`list_path`. Processes by name (:func:`writer_name`): a name the
+    monitor learnt after the line still wins -- its ``monitor/names`` line
+    comes later in the same window (the window is read to its end).
     """
+    lines = list(lines)
+    late = late_process_names(lines)
     out: dict[str, list[str]] = {}
     for line in lines:
         if line.get("src") != "files":
@@ -1197,7 +1241,7 @@ def monitor_writers(lines: Iterable[dict]) -> dict[str, list[str]]:
         data = line.get("data") or {}
         if data.get("dir") or line.get("kind") not in (*_FILE_OPS, "rename"):
             continue
-        process = data.get("process")
+        process = writer_name(line, late)
         if not process:
             continue
         for p in (data.get("path"), data.get("new_path")):

@@ -40,6 +40,7 @@ from rich.markup import escape
 
 from sandroid.core.adb_utils import canonical_device_path, list_path
 from sandroid.core.kprobe_tracer import (
+    COMM_LEN,
     FMODE_CREATED,
     WriteScope,
     chain_names,
@@ -448,6 +449,9 @@ class FileSystemMonitorItem(MonitorItem):
     pid: int | None = field(default=None, compare=False)
     #: The writing thread's id (kprobe; None for fsmon).
     tid: int | None = field(default=None, compare=False)
+    #: kprobe: the writing process's full name (``ps`` NAME, e.g.
+    #: ``android.process.acore``), "" while the session doesn't know it.
+    process_name: str = field(default="", compare=False)
     #: Not a file on the device's storage ("Only files" off): a pipe,
     #: socket, anonymous inode or kernel file (/proc, /sys, /dev). Such a
     #: row can't be pulled or watched.
@@ -576,6 +580,20 @@ _O_TRUNC = 0x200
 _SELF_COMMS = ("sync svc",)
 
 
+def _is_own_thread(name: str, comm: str) -> bool:
+    """True when thread name ``comm`` is just process ``name`` itself: its
+    main thread, which Android names after the process cut to the kernel's
+    :data:`COMM_LEN` characters (``gle.android.gms`` of
+    ``com.google.android.gms``).
+    """
+    if not comm:
+        return True
+    base = name.rsplit("/", 1)[-1]
+    if comm in (name, base):
+        return True
+    return len(comm) >= COMM_LEN and (base.startswith(comm) or base.endswith(comm))
+
+
 # Kernel ERR_PTR range: the top 4 KiB (MAX_ERRNO) of the 64-bit address space.
 # do_filp_open returns an ERR_PTR (e.g. -ENOENT) on a FAILED open, and its
 # r:dfor return probe reports that value as the "file*". Storing it in the
@@ -700,6 +718,9 @@ class KprobeStreamTranslator:
         #: the session's MonitorWatch (None: no app scope).
         self._labels: Callable[[int], str | None] | None = None
         self._owner: Callable[[int], int | None] | None = None
+        #: pid -> the process's full name (the session's MonitorWatch
+        #: cache, every scope; None: no cache, the bare thread name).
+        self._names: Callable[[int], str | None] | None = None
         #: The line being translated: its thread, and its process (TGID;
         #: None when neither the line nor the follow table knows it).
         self._tid: int | None = None
@@ -723,6 +744,16 @@ class KprobeStreamTranslator:
         """
         self._labels = labels
         self._owner = owner
+
+    def set_process_names(self, names: Callable[[int], str | None] | None) -> None:
+        """Name each event's process by its full name (``ps`` NAME).
+
+        ``names`` maps a TGID to the process's name, or None while it is
+        not known. It is called on the reader thread for every event: it
+        must be a look-up, never an adb call (see
+        :meth:`MonitorWatch.process_name`).
+        """
+        self._names = names
 
     def set_write_scope(self, scope: WriteScope | None) -> None:
         """Use the device's view of the targets (mounts + real paths)."""
@@ -776,21 +807,31 @@ class KprobeStreamTranslator:
             return owner
         return self._tgid.get(tid)
 
-    def _process_name(self) -> str:
-        """``"<process> · <thread>"`` in app scope (``"main · Cache2 I/O"``).
+    def _full_name(self) -> str:
+        """The event's process's full name ("" while it isn't known)."""
+        if self._names is None or self._pid is None:
+            return ""
+        return self._names(self._pid) or ""
 
-        The process part is the watch's label for the event's TGID, or
-        ``pid N`` for a process the watch has no name for yet; the same
-        label for every event of the process, whichever probe reported it.
+    def _process_name(self, name: str) -> str:
+        """``"<process> · <thread>"``: who wrote, for the live view.
+
+        * App scope: the watch's label for the event's TGID (``"main ·
+          Cache2 I/O"``), the same for every event of the process.
+        * Otherwise (and for an app-scope process without a label): the
+          process's full name ``name`` (``"android.process.acore ·
+          ackgroundThread"``), just the name for its own main thread.
+        * ``"pid N · <thread>"`` while neither knows the process.
         """
         comm = self._comm
-        if self._labels is None:
-            return comm
         pid, tid = self._pid, self._tid
-        label = self._labels(pid if pid is not None else tid)
-        if label:
-            return f"{label} · {comm}"
-        if pid is not None:
+        if self._labels is not None:
+            label = self._labels(pid if pid is not None else tid)
+            if label:
+                return f"{label} · {comm}"
+        if name:
+            return name if _is_own_thread(name, comm) else f"{name} · {comm}"
+        if pid is not None and (self._labels is not None or self._names is not None):
             return f"pid {pid} · {comm}"
         return comm
 
@@ -828,6 +869,7 @@ class KprobeStreamTranslator:
             new_directory, new_filename = _split_dir_filename(
                 _strip_prefix(new_path, self._prefix)
             )
+        name = self._full_name()
         return FileSystemMonitorItem(
             label=label,
             color=color,
@@ -837,9 +879,10 @@ class KprobeStreamTranslator:
             filename=filename,
             new_directory=new_directory,
             new_filename=new_filename,
-            process=self._process_name(),
+            process=self._process_name(name),
             pid=self._pid if self._pid is not None else self._tid,
             tid=self._tid,
+            process_name=name,
             path=path,
             new_path=new_path,
             pseudo=pseudo,
@@ -1102,6 +1145,16 @@ def _timeline_monitor(
         logger.debug("timeline: monitor line failed", exc_info=True)
 
 
+def _scope_app(config: Any) -> str | None:
+    """The app a session watches: None for Whole device, whose config keeps
+    the app selected in the monitor dialog (``app_name``) but watches
+    every process.
+    """
+    if getattr(config, "whole_device", False):
+        return None
+    return getattr(config, "app_name", "") or None
+
+
 def _timeline_serial() -> str | None:
     """The adb target now (the device a monitor session records)."""
     try:
@@ -1121,7 +1174,7 @@ def _item_path(item: Any) -> str:
 
 def _timeline_file_event(wrapper: Any) -> Callable[..., None]:
     """The reader thread's session-timeline sink for one monitor session:
-    ``(op, path, t, backend, new_path, process, pid, tid)`` ->
+    ``(op, path, t, backend, new_path, process, pid, tid, process_name)`` ->
     :meth:`TimelineService.file_event` with the session's device, app and
     followed pids. Never raises, never blocks.
     """
@@ -1144,7 +1197,9 @@ def _timeline_file_event(wrapper: Any) -> Callable[..., None]:
         target = getattr(config, "target_pid", None)
         pids = frozenset({target}) if isinstance(target, int) else frozenset()
 
-    def file_event(op, path, t, backend, new_path, process, pid, tid) -> None:
+    def file_event(
+        op, path, t, backend, new_path, process, pid, tid, process_name=None
+    ) -> None:
         try:
             service.file_event(
                 op=op,
@@ -1155,6 +1210,7 @@ def _timeline_file_event(wrapper: Any) -> Callable[..., None]:
                 process=process or None,
                 pid=pid,
                 tid=tid,
+                process_name=process_name or None,
                 dev=serial,
                 app_pkg=package or None,
                 app_pids=pids,
@@ -1232,6 +1288,7 @@ def _recent_event_from_item(item: FileSystemMonitorItem) -> dict[str, Any]:
         "pid": item.pid,
         "tid": item.tid,
         "process": item.process or None,
+        "process_name": item.process_name or None,
         "path": path,
         "new_path": new_path,
         "source": item.source,
@@ -1275,6 +1332,11 @@ class _TracerDevice:
 
         return KprobeTracer.read_lost_events()
 
+    def names(self) -> dict[int, str] | None:
+        from sandroid.core.kprobe_tracer import KprobeTracer
+
+        return KprobeTracer.list_process_names()
+
 
 @dataclass
 class FollowedProcess:
@@ -1316,10 +1378,19 @@ class MonitorWatch:
     * **Lost events** (kprobe): the ring buffer's per-CPU overrun counters
       are read every :attr:`LOST_SECONDS` and at stop; "N events lost" is
       shown when > 0.
+    * **Process names** (kprobe, every scope): ``pid -> ps NAME`` for the
+      translator (:meth:`process_name`, a look-up on the reader thread,
+      never adb). Read at the start, learnt from every app-scope poll, and
+      re-read on demand by the ``monitor-names`` thread when an event's
+      TGID is unknown -- at most once per :attr:`NAMES_MIN_GAP`. A name
+      learnt after events were shown as ``pid N`` goes to the timeline
+      (``monitor/names``: Review's "written by") and to ``on_names``
+      (the Files lens).
 
     Timeline notes (a restart with its gap, an exit, a loss) go to
     ``on_note(text, level, when)``; any change of what :meth:`caption`
-    shows to ``on_change()``. Both are called from worker threads.
+    shows to ``on_change()``; late process names to ``on_names({pid:
+    name})``. All are called from worker threads.
     """
 
     POLL_SECONDS = 2.0
@@ -1330,6 +1401,12 @@ class MonitorWatch:
     BURST_SECONDS = 0.3
     BURST_FOR = 1.5
     LOST_SECONDS = 5.0
+    #: On-demand process-name reads: at most one per this many seconds.
+    NAMES_MIN_GAP = 1.0
+    #: The names thread's idle wait (it re-reads for still unknown pids).
+    NAMES_IDLE = 2.0
+    #: Reads a pid stays unknown for before it counts as gone (exited).
+    NAMES_TRIES = 3
 
     def __init__(
         self,
@@ -1339,6 +1416,8 @@ class MonitorWatch:
         on_note: Callable[[str, str, datetime], None] | None = None,
         on_change: Callable[[], None] | None = None,
         now: Callable[[], datetime] = datetime.now,
+        on_names: Callable[[dict[int, str]], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
         self.backend = backend
@@ -1357,7 +1436,23 @@ class MonitorWatch:
         self.device = device or _TracerDevice()
         self.on_note = on_note
         self.on_change = on_change
+        self.on_names = on_names
         self._now = now
+        self._clock = clock
+        #: pid -> process name (``ps`` NAME), every scope. Read without a
+        #: lock by the reader thread (single dict look-ups).
+        self.names: dict[int, str] = {}
+        #: pid -> reads it stayed unknown for: its events were shown as
+        #: "pid N", so a name learnt later is a late name (on_names).
+        self._wanted: dict[int, int] = {}
+        #: pid -> a zygote-ish name (``_UNNAMED``) seen for a wanted pid:
+        #: kept only if it never gets a real one (the zygote itself).
+        self._provisional: dict[int, str] = {}
+        #: pids given up on (exited before a read named them).
+        self._names_gone: set[int] = set()
+        self._names_at = float("-inf")
+        self._names_lock = threading.Lock()
+        self._names_wake = threading.Event()
         self.procs: dict[int, FollowedProcess] = {}
         self._tid_owner: dict[int, int] = {}
         self.app_uid: int | None = None
@@ -1410,6 +1505,7 @@ class MonitorWatch:
         listing = self.device.listing(self.package, [])
         if getattr(listing, "app_uid", None):
             self.app_uid = listing.app_uid
+        self._learn_listing(listing)
         return listing
 
     def seed(self, tasks: dict[int, list[int]], listing: Any = None) -> None:
@@ -1454,6 +1550,10 @@ class MonitorWatch:
             threading.Thread(
                 target=self._rename_loop, daemon=True, name="monitor-watch-rename"
             ).start()
+        if self.kprobe:
+            threading.Thread(
+                target=self._names_loop, daemon=True, name="monitor-names"
+            ).start()
         if self.follow:
             try:
                 from sandroid.services.spotlight_service import SpotlightService
@@ -1469,6 +1569,7 @@ class MonitorWatch:
         self._stopped = True
         self._stop.set()
         self._wake.set()
+        self._names_wake.set()
         try:
             from sandroid.services.spotlight_service import SpotlightService
 
@@ -1522,6 +1623,23 @@ class MonitorWatch:
                     self.check_lost()
             except Exception:
                 logger.debug("monitor watch poll failed", exc_info=True)
+
+    def _names_loop(self) -> None:
+        """Re-read the process names while an event's TGID is unknown."""
+        while not self._stop.is_set() and self._session_alive():
+            self._names_wake.wait(self.NAMES_IDLE)
+            self._names_wake.clear()
+            if self._stop.is_set():
+                break
+            if not self._wanted:
+                continue
+            # Debounce: pids wanted meanwhile are read by the same call.
+            if self._stop.wait(self.names_wait()):
+                break
+            try:
+                self.refresh_names()
+            except Exception:
+                logger.debug("monitor process-name read failed", exc_info=True)
 
     def _rename_loop(self) -> None:
         proc = self._rename_proc
@@ -1589,6 +1707,7 @@ class MonitorWatch:
                 return  # adb hiccup: never read as "every process exited"
             if listing.app_uid:
                 self.app_uid = listing.app_uid
+            self._learn_listing(listing)
             if self.main_pid in listing.processes and self.main_pid not in (
                 self._exit_seen
             ):
@@ -1903,6 +2022,116 @@ class MonitorWatch:
                 self.on_note(text, level, when or self._now())
             except Exception:
                 logger.debug("monitor watch on_note failed", exc_info=True)
+
+    # -- process names (every scope, kprobe) ---------------------------------
+
+    def process_name(self, pid: int) -> str | None:
+        """The full name of process ``pid`` (``ps`` NAME), or None.
+
+        Called on the READER thread for every event: dict look-ups only,
+        never adb. An unknown pid is queued for the ``monitor-names``
+        thread, which reads the process table off this thread (debounced,
+        :meth:`refresh_names`); until then the event says "pid N".
+        """
+        name = self.names.get(pid)
+        if name is not None:
+            return name
+        proc = self.procs.get(pid)
+        if proc is not None and proc.name not in _UNNAMED:
+            return proc.name
+        with self._names_lock:
+            if pid in self._wanted or pid in self._names_gone:
+                return None
+            self._wanted[pid] = 0
+        self._names_wake.set()
+        return None
+
+    def names_wait(self) -> float:
+        """Seconds until the next name read may run (0: now)."""
+        return max(0.0, self._names_at + self.NAMES_MIN_GAP - self._clock())
+
+    def refresh_names(self, force: bool = False) -> bool:
+        """Read the process table (one adb call) into the name cache.
+
+        Off the reader thread: at the start (``force``) and on demand.
+        Debounced: a read sooner than :attr:`NAMES_MIN_GAP` after the last
+        one is skipped (returns False), as is a failed read.
+        """
+        if not force and self.names_wait() > 0:
+            return False
+        self._names_at = self._clock()
+        try:
+            table = self.device.names()
+        except Exception:
+            logger.debug("process-name table read failed", exc_info=True)
+            table = None
+        if table is None:
+            return False
+        self._learn_names(table)
+        return True
+
+    def _learn_listing(self, listing: Any) -> None:
+        """An app-scope poll read the whole table: its names, for free."""
+        names = getattr(listing, "names", None)
+        if getattr(listing, "ok", False) and isinstance(names, dict) and names:
+            self._names_at = self._clock()
+            self._learn_names(names)
+
+    def _learn_names(self, table: dict[int, str]) -> None:
+        """Take a process table's names; report the late ones (on_names and
+        a ``monitor/names`` timeline line).
+
+        A wanted pid missing from :attr:`NAMES_TRIES` reads in a row is
+        given up on: a short-lived process (a ``sh -c``, a ``cat``) that
+        exited before any read saw it keeps "pid N · <thread>" -- the name
+        can no longer be read anywhere. A pid the kernel reuses for another
+        process keeps the old name until the next read (on demand, or an
+        app-scope poll) lists the new one.
+        """
+        late: dict[int, str] = {}
+        with self._names_lock:
+            for pid, name in table.items():
+                if name in _UNNAMED:
+                    # A zygote child before it named itself: not its name
+                    # (nor the name of whatever had its pid before).
+                    self.names.pop(pid, None)
+                    if pid in self._wanted:
+                        self._provisional[pid] = name
+                    continue
+                self.names[pid] = name
+            for pid in list(self._wanted):
+                name = self.names.get(pid)
+                if name is None:
+                    self._wanted[pid] += 1
+                    if self._wanted[pid] < self.NAMES_TRIES:
+                        continue
+                    name = self._provisional.get(pid)
+                    if name is None:
+                        self._names_gone.add(pid)
+                    else:
+                        self.names[pid] = name
+                del self._wanted[pid]
+                self._provisional.pop(pid, None)
+                if name is not None:
+                    late[pid] = name
+        if late:
+            self._names_learnt(late)
+
+    def _names_learnt(self, late: dict[int, str]) -> None:
+        shown = ", ".join(f"{pid} {name}" for pid, name in sorted(late.items())[:5])
+        more = f" +{len(late) - 5}" if len(late) > 5 else ""
+        _timeline_monitor(
+            "names",
+            f"monitor · process names · {shown}{more}",
+            data={"names": {str(pid): name for pid, name in late.items()}},
+            dev=self.serial,
+            pkg=self.package or None,
+        )
+        if self.on_names is not None:
+            try:
+                self.on_names(dict(late))
+            except Exception:
+                logger.debug("monitor watch on_names failed", exc_info=True)
 
     # -- reads (any thread) --------------------------------------------------
 
@@ -2267,7 +2496,9 @@ class MonitorController:
             "target_path": config.target_path,
             "target_paths": list(config.target_paths),
             "target_pid": config.target_pid,
-            "app_name": config.app_name,
+            # Whole device watches no app (the dialog keeps the selected
+            # one in the config all the same).
+            "app_name": _scope_app(config),
             "whole_device": bool(getattr(config, "whole_device", False)),
             "files_only": files_only_in_effect(config),
             "last_refusal": self.last_refusal,
@@ -2697,20 +2928,21 @@ class MonitorController:
         paths = list(getattr(config, "target_paths", None) or []) or (
             [config.target_path] if getattr(config, "target_path", "") else []
         )
+        app = _scope_app(config)
         _timeline_monitor(
             "start",
             f"monitor started · {mode_desc}",
             data={
                 "backend": getattr(config, "backend", None),
                 "mode": getattr(config, "mode", None),
-                "app": getattr(config, "app_name", "") or None,
+                "app": app,
                 "paths": paths,
                 "follow": bool(getattr(config, "follow", False)),
                 "whole_device": bool(getattr(config, "whole_device", False)),
                 "files_only": files_only_in_effect(config),
             },
             dev=serial,
-            pkg=getattr(config, "app_name", "") or None,
+            pkg=app,
         )
 
         # Start output reader thread
@@ -2883,6 +3115,13 @@ class MonitorController:
             if files_only is None:
                 return None
         watch = self._make_watch(config, "kprobe")
+        if not watch.follow:
+            # The process names before the first event (App follow mode
+            # reads them with its first process table below).
+            try:
+                watch.refresh_names(force=True)
+            except Exception:
+                logger.debug("monitor process-name read failed", exc_info=True)
         if getattr(config, "whole_device", False):
             # Path mode over the device's writable storage, WITH the write
             # scope (names writes through files opened before the start);
@@ -2949,6 +3188,7 @@ class MonitorController:
         translator.watch = watch
         if watch.track:
             translator.set_process_labels(watch.label_for_tid, watch.pid_for_tid)
+        translator.set_process_names(watch.process_name)
         return process, translator, mode_desc
 
     #: Whole device needs a vw/diw filter or a kernel that leaves the
@@ -3017,6 +3257,7 @@ class MonitorController:
             device=self._watch_device(),
             on_note=self._watch_note,
             on_change=self._watch_changed,
+            on_names=self._watch_names,
         )
 
     def _watch_device(self) -> Any:
@@ -3043,6 +3284,12 @@ class MonitorController:
             )
 
         self._on_ui(emit)
+
+    def _watch_names(self, names: dict[int, str]) -> None:
+        """Process names learnt after their events: the Files lens re-names
+        the "pid N" it showed.
+        """
+        self._on_ui(_publish_monitor_info, {"process_names": dict(names)})
 
     def _watch_changed(self) -> None:
         """What the Files caption shows about the monitor changed."""
@@ -3181,6 +3428,7 @@ class MonitorController:
                             item.process,
                             item.pid,
                             item.tid,
+                            item.process_name,
                         )
                     item_buffer.append(item)
                     try:

@@ -94,6 +94,8 @@ def _default_kprobe_unsupported(monkeypatch):
     # A kprobe session's teardown reads the ring buffer's overrun counters
     # (an adb call): no device here.
     monkeypatch.setattr(KprobeTracer, "read_lost_events", classmethod(lambda c: None))
+    # ... and its process-name cache reads the process table (adb).
+    monkeypatch.setattr(KprobeTracer, "list_process_names", classmethod(lambda c: {}))
     yield
     KprobeTracer._kprobe_cache.clear()
 
@@ -3723,3 +3725,302 @@ def test_a_lone_burst_tail_reaches_the_ui_without_a_further_line(monkeypatch, kp
     finally:
         proc.release.set()
         assert ended.wait(5.0)
+
+
+# =============================================================================
+# Process names for every scope: TGID -> ``ps`` NAME (not the thread's comm)
+# =============================================================================
+
+import sandroid.tui.controllers.monitor_controller as _mc
+from sandroid.core import rewind as _rewind
+from sandroid.core.kprobe_tracer import parse_process_names
+
+#: A Whole device line: thread "ackgroundThread" (BackgroundThread, cut to
+#: the kernel's 15 characters) of android.process.acore (TGID 1234).
+_ACORE = (
+    " ackgroundThread-1300    (   1234) [003] d.... 16650.1: openat2: "
+    '(do_sys_openat2+0x0/0x10c) fname="/data/data/com.android.providers.'
+    'contacts/databases/contacts2.db" flags=0x0'
+)
+
+
+class _NamesDevice(_FakeDevice):
+    """A fake device with a full process table (``ps -A -o PID,NAME``)."""
+
+    def __init__(self, names=None, table=None):
+        super().__init__(table)
+        self.name_table = dict(names or {})
+        self.name_reads = 0
+
+    def names(self):
+        self.name_reads += 1
+        return dict(self.name_table)
+
+
+def _names_watch(device, *, late=None, clock=None, whole_device=True):
+    clock = clock if clock is not None else {"t": 100.0}
+    config = MonitorConfig(
+        mode="path",
+        target_path="/data",
+        target_paths=["/data", "/sdcard"],
+        app_name="com.x",  # the dialog keeps the selected app
+        whole_device=whole_device,
+    )
+    return MonitorWatch(
+        config,
+        "kprobe",
+        device=device,
+        on_names=(lambda names: late.append(names)) if late is not None else None,
+        now=lambda: _T,
+        clock=lambda: clock["t"],
+    )
+
+
+def _names_translator(watch):
+    translator = KprobeStreamTranslator()
+    translator.reset(watch.config)
+    translator.set_process_names(watch.process_name)
+    return translator
+
+
+def test_ps_name_table_parser():
+    text = "  PID NAME\n    1 init\n 1234 android.process.acore\n 77 /system/bin/vold\n"
+    assert parse_process_names(text) == {
+        1: "init",
+        1234: "android.process.acore",
+        77: "/system/bin/vold",
+    }
+    assert parse_process_names("error: device offline") is None
+    listing = parse_app_listing(
+        "UID 10100\nPID UID NAME\n10 10100 com.x\n11 1000 system_server\n", "com.x"
+    )
+    assert listing.names == {10: "com.x", 11: "system_server"}
+    assert list(listing.processes) == [10]
+
+
+def test_whole_device_names_the_process_not_the_thread():
+    device = _NamesDevice({1234: "android.process.acore"})
+    watch = _names_watch(device)
+    assert watch.refresh_names(force=True)
+    (item,) = _names_translator(watch).feed(_ACORE)
+    assert item.process == "android.process.acore · ackgroundThread"
+    assert item.process_name == "android.process.acore"
+    assert (item.pid, item.tid) == (1234, 1300)
+    assert _recent_event_from_item(item)["process_name"] == "android.process.acore"
+    assert device.name_reads == 1  # a cache hit: no further read
+
+
+def test_a_main_thread_is_named_by_its_process_alone():
+    device = _NamesDevice({2001: "com.google.android.gms"})
+    watch = _names_watch(device)
+    watch.refresh_names(force=True)
+    line = _ACORE.replace(
+        " ackgroundThread-1300    (   1234)", " gle.android.gms-2001 (2001)"
+    )
+    (item,) = _names_translator(watch).feed(line)
+    assert item.process == "com.google.android.gms"
+
+
+def test_an_unknown_tgid_is_pid_n_and_queued_without_an_adb_call():
+    device = _NamesDevice({})
+    watch = _names_watch(device)
+    watch.refresh_names(force=True)
+    reads = device.name_reads
+    (item,) = _names_translator(watch).feed(_ACORE)
+    assert item.process == "pid 1234 · ackgroundThread"
+    assert item.process_name == ""
+    assert device.name_reads == reads  # never on the reader thread
+    assert 1234 in watch._wanted
+    assert watch._names_wake.is_set()  # the names thread reads soon
+
+
+def test_name_reads_are_debounced_to_one_per_second():
+    device = _NamesDevice({})
+    clock = {"t": 100.0}
+    watch = _names_watch(device, clock=clock)
+    assert watch.refresh_names()
+    clock["t"] += 0.4
+    assert not watch.refresh_names()
+    assert watch.names_wait() == pytest.approx(0.6)
+    clock["t"] += 0.6
+    assert watch.refresh_names()
+    assert device.name_reads == 2
+
+
+def test_a_late_name_wins_in_the_live_view_and_in_review(monkeypatch):
+    timeline: list = []
+    monkeypatch.setattr(
+        _mc,
+        "_timeline_monitor",
+        lambda kind, summary, **kw: timeline.append((kind, summary, kw)),
+    )
+    device = _NamesDevice({})
+    clock = {"t": 100.0}
+    late: list = []
+    watch = _names_watch(device, late=late, clock=clock)
+    watch.serial = "emulator-5560"
+    watch.refresh_names(force=True)
+    translator = _names_translator(watch)
+    (first,) = translator.feed(_ACORE)
+    assert first.process == "pid 1234 · ackgroundThread"
+    device.name_table = {1234: "android.process.acore"}
+    clock["t"] += 1.0
+    assert watch.refresh_names()
+    assert late == [{1234: "android.process.acore"}]
+    (later,) = translator.feed(_ACORE)
+    assert later.process == "android.process.acore · ackgroundThread"
+    # The timeline: the file line said "pid 1234"; the names line after it
+    # gives Review the process.
+    ((kind, _summary, kw),) = timeline
+    assert kind == "names"
+    assert kw["data"] == {"names": {"1234": "android.process.acore"}}
+    lines = [
+        {
+            "src": "files",
+            "kind": "modify",
+            "dev": "emulator-5560",
+            "pid": first.pid,
+            "tid": first.tid,
+            "data": {"path": first.path, "process": first.process},
+        },
+        {"src": "monitor", "kind": kind, "dev": kw["dev"], "data": kw["data"]},
+    ]
+    assert _rewind.monitor_writers(lines) == {first.path: ["android.process.acore"]}
+
+
+def test_a_process_gone_before_any_read_stays_pid_n():
+    device = _NamesDevice({})
+    clock = {"t": 100.0}
+    late: list = []
+    watch = _names_watch(device, late=late, clock=clock)
+    translator = _names_translator(watch)
+    translator.feed(_ACORE)
+    for _ in range(watch.NAMES_TRIES):
+        clock["t"] += 1.0
+        watch.refresh_names()
+    assert watch._wanted == {}
+    assert late == []
+    watch._names_wake.clear()
+    (item,) = translator.feed(_ACORE)
+    assert item.process == "pid 1234 · ackgroundThread"
+    assert not watch._names_wake.is_set()  # given up: no more reads for it
+
+
+def test_a_zygote_child_waits_for_its_real_name():
+    device = _NamesDevice({1234: "zygote64"})
+    clock = {"t": 100.0}
+    late: list = []
+    watch = _names_watch(device, late=late, clock=clock)
+    assert watch.process_name(1234) is None
+    clock["t"] += 1.0
+    watch.refresh_names()
+    assert watch.process_name(1234) is None  # not its name yet
+    device.name_table = {1234: "com.example.fit"}
+    clock["t"] += 1.0
+    watch.refresh_names()
+    assert watch.process_name(1234) == "com.example.fit"
+    assert late == [{1234: "com.example.fit"}]
+    # The zygote itself keeps its name once it never gets another.
+    device.name_table = {600: "zygote64"}
+    assert watch.process_name(600) is None
+    for _ in range(watch.NAMES_TRIES):
+        clock["t"] += 1.0
+        watch.refresh_names()
+    assert watch.process_name(600) == "zygote64"
+
+
+def test_app_scope_keeps_its_labels_and_learns_names_from_its_poll():
+    device = _NamesDevice(table=_procs(main=4665))
+    watch = _watch(device)
+    listing = watch.initial_processes()
+    listing.names[7000] = "com.android.webview:sandboxed_process0"
+    watch._learn_listing(listing)
+    watch.seed({4665: [4665]}, listing)
+    translator = _tgid_translator(watch)
+    translator.set_process_names(watch.process_name)
+    (item,) = translator.feed(_TGID_WAL)
+    assert item.process == "main · Classifier Upda"
+    assert item.process_name == _PKG
+    child = _REC_WAL.replace(
+        " PlacesStorageWr-12262   [003]", " GeckoChild-7001    (   7000) [003]"
+    )
+    (other,) = translator.feed(child)
+    assert other.process == "com.android.webview:sandboxed_process0 · GeckoChild"
+    assert device.name_reads == 0  # the poll's table was enough
+
+
+def test_the_names_thread_reads_on_demand(monkeypatch):
+    import time as _time
+
+    monkeypatch.setattr(_mc, "_timeline_monitor", lambda *a, **kw: None)
+    device = _NamesDevice({1234: "android.process.acore"})
+    watch = _names_watch(device)
+    watch._clock = _time.monotonic
+    watch.NAMES_MIN_GAP = 0.05
+    watch.start()
+    try:
+        assert watch.process_name(1234) is None
+        deadline = _time.monotonic() + 5.0
+        while watch.names.get(1234) is None and _time.monotonic() < deadline:
+            threading.Event().wait(0.02)
+        assert watch.process_name(1234) == "android.process.acore"
+    finally:
+        watch.stop()
+
+
+def test_kprobe_setup_names_processes_in_every_scope(monkeypatch):
+    monkeypatch.setattr(
+        KprobeTracer, "run_by_path", classmethod(lambda cls, path: object())
+    )
+    monkeypatch.setattr(
+        KprobeTracer,
+        "list_process_names",
+        classmethod(lambda cls: {1234: "android.process.acore"}),
+    )
+    controller = _make_controller()
+    monkeypatch.setattr(controller, "_write_scope", lambda paths: None)
+    monkeypatch.setattr(controller, "_notrace_supported", lambda: True)
+    config = MonitorConfig(
+        mode="path",
+        target_path="/data",
+        target_paths=["/data", "/sdcard"],
+        app_name="com.x",
+        whole_device=True,
+    )
+    _process, translator, _desc = controller._kprobe_setup(config)
+    (item,) = translator.feed(_ACORE)
+    assert item.process == "android.process.acore · ackgroundThread"
+
+
+# -- Whole device: never "the selected app" ----------------------------------
+
+
+def _whole_device_config():
+    return MonitorConfig(
+        mode="path",
+        target_path="/data",
+        target_paths=["/data", "/sdcard"],
+        app_name="com.selected",
+        whole_device=True,
+        backend="kprobe",
+    )
+
+
+def test_whole_device_start_line_and_status_name_no_app(monkeypatch):
+    lines: list = []
+    monkeypatch.setattr(
+        _mc,
+        "_timeline_monitor",
+        lambda kind, summary, **kw: lines.append((kind, summary, kw)),
+    )
+    controller = _make_controller()
+    monkeypatch.setattr(controller, "_start_output_reader", lambda wrapper: None)
+    config = _whole_device_config()
+    wrapper = SimpleNamespace(config=config, stop=lambda: None, process=None)
+    controller._register_and_start(config, wrapper, "whole device (kprobe)")
+    ((kind, _summary, kw),) = [line for line in lines if line[0] == "start"]
+    assert kw["data"]["app"] is None
+    assert kw["pkg"] is None
+    status = controller.get_status()
+    assert status["whole_device"] is True
+    assert status["app_name"] is None

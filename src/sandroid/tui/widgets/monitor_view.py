@@ -463,6 +463,8 @@ class FileEvent:
     #: the thread's name; fsmon's ``process`` is the process's name).
     pid: int | None = None
     tid: int | None = None
+    #: kprobe: the process's full name when the monitor knew it ("").
+    process_name: str = ""
 
 
 #: Writes to a file closer together than this are one change: the quiet
@@ -913,6 +915,9 @@ class PathActivity:
             head, sep, _thread = event.process.partition(" · ")
             if sep and not head.startswith("pid "):
                 self.pid_labels[event.pid] = head
+            elif event.process_name:
+                # A main thread: "com.x" alone (its thread is its name).
+                self.pid_labels[event.pid] = event.process_name
             elif event.tid is None and event.process:
                 self.pid_labels[event.pid] = event.process  # fsmon
             else:
@@ -958,6 +963,28 @@ _COMPANIONS = ("-wal", "-journal", "-shm")
 #: Companions whose writes say nothing about the database's content
 #: (``-shm`` is the WAL index, rewritten on reads too): no auto-pull.
 _INDEX_COMPANIONS = ("-shm",)
+
+
+def process_words(
+    process: str, pid: int | None, names: dict[int, str] | None = None
+) -> str:
+    """An event's writer in plain words for the Inspector:
+    ``"android.process.acore · ackgroundThread (pid 1234)"``.
+
+    A ``"pid N · <thread>"`` (the name was not known yet when the event
+    came) takes the name ``names`` learnt for N since.
+    """
+    head, sep, thread = (process or "").partition(" · ")
+    if pid is None:
+        return process or ""
+    if head == f"pid {pid}" and names and names.get(pid):
+        head = names[pid]
+        process = f"{head} · {thread}" if sep else head
+    if not process:
+        return f"pid {pid}"
+    if head == f"pid {pid}":
+        return process
+    return f"{process} (pid {pid})"
 
 
 def split_companion(path: str) -> tuple[str, str]:
@@ -1050,6 +1077,9 @@ class FileActivity:
         self.thread_pids: dict[int, int] = {}
         #: Rows holding own-read candidates (``PathActivity.settle``).
         self._pending_keys: set[str] = set()
+        #: pid -> process name the monitor learnt AFTER events of it were
+        #: shown as "pid N" (see :meth:`learn_names`).
+        self.process_names: dict[int, str] = {}
 
     @property
     def dropped(self) -> int:
@@ -1104,6 +1134,7 @@ class FileActivity:
         self._dropped_keys.clear()
         self.thread_pids.clear()
         self._pending_keys.clear()
+        self.process_names.clear()
 
     def settle(self, now: datetime | None = None, force_all: bool = False) -> None:
         """Settle the own-read candidates due (``PathActivity.settle``);
@@ -1116,6 +1147,21 @@ class FileActivity:
             row = self.paths.get(key)
             if row is None or not row.settle(now, force_all):
                 self._pending_keys.discard(key)
+
+    def learn_names(self, names: dict[int, str]) -> set[str]:
+        """Process names learnt late: rows whose events said "pid N" are
+        by that process from now on (Summary "by", Events). Returns the
+        touched row keys.
+        """
+        names = {int(pid): str(name) for pid, name in names.items() if name}
+        self.process_names.update(names)
+        touched: set[str] = set()
+        for key, row in self.paths.items():
+            for pid in row.pids.keys() & names.keys():
+                if not row.pid_labels.get(pid):
+                    row.pid_labels[pid] = names[pid]
+                    touched.add(key)
+        return touched
 
     def _tally(self, category: str | None) -> None:
         """Bump the counters -- for EVERY item, visible or not."""
@@ -1168,6 +1214,7 @@ class FileActivity:
                 category=category,
                 color=getattr(item, "color", None),
                 process=getattr(item, "process", "") or "",
+                process_name=getattr(item, "process_name", "") or "",
                 other=other,
                 via=via,
                 pid=getattr(item, "pid", None),
@@ -1231,6 +1278,7 @@ class FileActivity:
                 category="rename",
                 color=event.color,
                 process=event.process,
+                process_name=event.process_name,
                 other=new,
                 source="renamed",
                 pid=event.pid,
@@ -1260,6 +1308,7 @@ class FileActivity:
                         category="delete",
                         color=event.color,
                         process=event.process,
+                        process_name=event.process_name,
                         other=row.key,
                         source="parent",
                         pid=event.pid,
