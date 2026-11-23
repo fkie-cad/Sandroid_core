@@ -460,12 +460,13 @@ def test_sqlite_digest_names_fts_shadow_columns_and_generated_ones(tmp_path):
     con.commit()
     con.close()
     r = rc.render_content("/data/data/com.x/databases/f.db", db=db)
-    assert "n5_content: id, body, secret" in r.digest
-    assert "n4_content: docid, body, password" in r.digest
-    assert "g: password, up, note" in r.digest
-    assert "password=hunter2; up=HUNTER2; note=plain" in r.digest
+    assert "n5_content (columns): id, body, secret" in r.digest
+    assert "n4_content (columns): docid, body, password" in r.digest
+    up = "up (generated, may hold secret)"
+    assert f"g (columns): password, {up}, note" in r.digest
+    assert f"password=hunter2; {up}=HUNTER2; note=plain" in r.digest
     masked = rc._mask(rc.mask_names(r.digest))
-    for secret in ("fivesecret", "pw4secret", "hunter2"):
+    for secret in ("fivesecret", "pw4secret", "hunter2", "HUNTER2"):
         assert secret not in masked
     assert "body=hello five" in masked
 

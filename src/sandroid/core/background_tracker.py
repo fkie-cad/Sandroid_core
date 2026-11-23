@@ -365,11 +365,16 @@ class BackgroundWorkTracker:
                     else:
                         continue  # Skip unknown processes
 
+                    # The command line (clipped) says WHICH helper leaked
+                    # ("adb -s emulator-5574 shell cat .../trace_pipe").
+                    shown = cmd if len(cmd) <= 160 else cmd[:159] + "…"
                     untracked.append(
                         UntrackedWork(
                             work_type="process",
                             name=proc_type,
-                            details=str(child.pid),
+                            details=f"{child.pid}: {shown}"
+                            if shown
+                            else str(child.pid),
                             identifier=child.pid,
                         )
                     )

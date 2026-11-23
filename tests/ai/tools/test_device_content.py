@@ -308,10 +308,14 @@ def test_max_files_and_total_budget(env):
 
 
 def test_where_keys_and_validation(env):
-    only = device_content.read_device_files(keys=[P_JSON, "/nope"])
+    only = device_content.read_device_files(keys=[P_JSON, "nope", "/a/../b"])
     assert only["candidates"] == 1
     assert only["keys_read"] == [P_JSON]
-    assert only["unknown_keys"] == ["/nope"]
+    assert only["unknown_keys"] == ["nope", "/a/../b"]
+    # An absolute device path without a Files row is read all the same.
+    adhoc = device_content.read_device_files(keys=["/data/local/tmp/no-row.txt"])
+    assert adhoc["candidates"] == 1
+    assert "unknown_keys" not in adhoc
     globbed = device_content.read_device_files(where={"path_glob": ["*.xml"]})
     assert globbed["candidates"] == 2
     assert globbed["skipped"]["review_row"] == 1

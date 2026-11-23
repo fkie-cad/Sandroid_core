@@ -83,6 +83,17 @@ SKIP_REASONS = (
 CONTENT_WHERE = ("content_contains",)
 
 
+def _device_path_ok(path: str) -> bool:
+    """An absolute device path without ``..`` segments or control characters
+    (a key read although the Files lens has no row for it).
+    """
+    if not path.startswith("/") or len(path) > 4096:
+        return False
+    if any(ord(ch) < 32 for ch in path):
+        return False
+    return ".." not in path.split("/")
+
+
 def _audit(summary: str, data: dict) -> None:
     """One ``ai/files_read`` line on the session timeline."""
     try:
@@ -148,7 +159,10 @@ _DESCRIPTION = (
             "keys": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Only these Files row keys (device paths), <=500.",
+                "description": (
+                    "Only these Files row keys (device paths), <=500; an "
+                    "absolute device path without a row is read too."
+                ),
             },
             "where": {
                 "type": "object",
@@ -288,11 +302,18 @@ def read_device_files(
     got = _collect("files")
     rows = _scoped(got.rows, scope)
     unknown: list[str] = []
+    adhoc: list[str] = []
     if key_list:
         by_key = {r["key"]: r for r in rows}
-        unknown = [k for k in key_list if k not in by_key]
+        missing = [k for k in dict.fromkeys(key_list) if k not in by_key]
+        # A plain device path the Files lens has no row for (nothing touched
+        # it while the monitor ran) is read all the same: same approval,
+        # same device, same caps. Anything that is no absolute path stays
+        # unknown.
+        adhoc = [k for k in missing if _device_path_ok(k)]
+        unknown = [k for k in missing if k not in adhoc]
         rows = [by_key[k] for k in dict.fromkeys(key_list) if k in by_key]
-    matched = _filter(rows, preds)
+    matched = _filter(rows, preds) + [{"key": k} for k in adhoc]
 
     skipped = dict.fromkeys(SKIP_REASONS, 0)
     skipped_keys: dict[str, list[str]] = {}

@@ -1145,7 +1145,18 @@ def _sqlite_lines(conn: Any, mode: str) -> Rendered:
             )
             # SELECT * order: generated columns included (cells line up).
             mapped = content_names.get(name, {})
-            columns[name] = [mapped.get(c) or c for c in fi.visible_columns(conn, name)]
+            info = fi.table_columns(conn, name)
+            plain = [mapped.get(c) or c for c, hidden in info if not hidden]
+            # A generated column may compute from a secret-named one
+            # (upper(password)): its label names that, so the masking's name
+            # rule reduces its cells too (as query_database masks it).
+            secret = any(is_masked_name(c) for c in plain)
+            columns[name] = [
+                f"{c} (generated, may hold secret)"
+                if hidden and secret
+                else (mapped.get(c) or c)
+                for c, hidden in info
+            ]
         except sqlite3.Error:
             counts[name] = None
             columns[name] = []
@@ -1164,7 +1175,9 @@ def _sqlite_lines(conn: Any, mode: str) -> Rendered:
         sampled = [n for n in names if counts.get(n)][:SQLITE_SAMPLE_TABLES]
         for name in sampled:
             cols = columns.get(name) or []
-            digest.append(f"{_one_line(name)}: " + _one_line(", ".join(cols)))
+            # "(columns)": never read as a "name: value" line by the masking
+            # (a table named "sessions" would mask its own column list).
+            digest.append(f"{_one_line(name)} (columns): " + _one_line(", ".join(cols)))
             try:
                 cur = conn.execute(f"SELECT * FROM {_quote_ident(name)}")  # nosec B608
             except sqlite3.Error:

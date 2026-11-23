@@ -849,10 +849,13 @@ def test_mask_on_files_lines_and_cells_get_the_name_rule():
     text = (
         "content read from device 10:00 (prefs, 1 kB):\n<content>\n"
         "refresh_token = RTSECRET\nuser = bob\nsession=SESSKV\nauthKey: AKKV\n"
-        "sqlite tables: accounts (1 rows)\naccounts: name, auth_token, session\n"
+        "sqlite tables: sessions (1 rows)\n"
+        "sessions (columns): name, auth_token, session\n"
         "  name=bob; auth_token=DBTOK; session=DBSESS\n</content>"
     )
     out = rc.mask_names(text)
+    # A table named "sessions" keeps its column list readable.
+    assert "sessions (columns): name, auth_token, session" in out
     for secret in ("RTSECRET", "SESSKV", "AKKV", "DBTOK", "DBSESS"):
         assert secret not in out
     assert "user = bob" in out
