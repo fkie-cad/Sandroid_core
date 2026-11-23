@@ -10,9 +10,11 @@ Network and Files lenses show) and without a device resource:
   classifier of :mod:`sandroid.ai.row_classifier`, run through the chat
   session's client (non-reserved gateway slots), rows lighting up per batch.
 * ``highlight_rows`` / ``clear_highlights`` -- manual set edits;
-  ``highlight_rows`` also marks places *inside* Network rows (``marks``:
-  headers, query parameters, JSON / form fields, text; see
-  :mod:`sandroid.services.content_marks`).
+  ``highlight_rows`` also marks places *inside* rows (``marks``; see
+  :mod:`sandroid.services.content_marks`): Network headers, query
+  parameters, JSON / form fields, text; Files database tables, columns,
+  rows and cells, JSON fields, prefs keys, line ranges and text, resolved
+  on the row's local copy.
 * ``get_rows`` (deferred) -- compact digests for spot checks.
 
 ``classify_rows``, ``highlight_rows`` and ``clear_highlights`` (and
@@ -83,10 +85,10 @@ MAX_MARKS_ARG = 500
 MAX_UNRESOLVED = 50
 #: Marks listed per row by ``get_rows``.
 MAX_ROW_MARKS = 30
-#: Why a Files mark is refused in this version.
-FILES_MARKS_LATER = (
-    "file marks arrive in a later version; mark Network rows, or highlight "
-    "the Files rows without marks"
+#: Why a Files place is refused on a Network row (and the reverse).
+FILES_PLACE_ON_NETWORK = (
+    "table / column / row / key / lines are places in a Files row; a Network "
+    "mark names a part (url, query, header, body)"
 )
 #: Sampled reasons in a ``classify_rows`` result.
 MAX_SAMPLES = 12
@@ -187,12 +189,16 @@ _REGEX_PROP = {
 
 _MARK_ITEM = {
     "type": "object",
-    "description": "One place in the row plus why.",
+    "description": (
+        "One place in the row plus why. Network: part (+ side, name / json / "
+        "form / text). Files: table (+ column, row) for a database, json for "
+        "a JSON file, key for prefs/XML, lines, or text."
+    ),
     "properties": {
         "part": {
             "type": "string",
             "enum": ["url", "query", "header", "body"],
-            "description": "Where in the flow.",
+            "description": "Network: where in the flow.",
         },
         "side": {
             "type": "string",
@@ -210,25 +216,43 @@ _MARK_ITEM = {
         "json": {
             "type": "string",
             "description": (
-                'body: JSON path ($.user.email, $.items[0].id, $["a-b"], [*]).'
+                "body / JSON file: JSON path ($.user.email, $.items[0].id, "
+                '$["a-b"], [*]).'
             ),
         },
         "form": {"type": "string", "description": "body: form field name."},
         "text": {
             "type": "string",
-            "description": "body: literal text, 3-200 characters.",
+            "description": "body / text file: literal text, 3-200 characters.",
+        },
+        "table": {
+            "type": "string",
+            "description": "Files database: table (alone: the whole table).",
+        },
+        "column": {"type": "string", "description": "Files database: column."},
+        "row": {
+            "type": "object",
+            "description": (
+                'Files database: {"rowid": n} or {"pk": {column: value}} (the '
+                "table's identity from query_database); with column: one cell."
+            ),
+        },
+        "key": {"type": "string", "description": "Files prefs/XML: key name."},
+        "lines": {
+            "type": "array",
+            "items": {"type": "integer"},
+            "description": "Files text: [first, last] line, 1-based.",
         },
         "reason": {"type": "string", "description": "Why, a few words."},
     },
-    "required": ["part"],
 }
 
 _MARKS_PROP = {
     "type": "object",
     "description": (
-        "Network only: {row key: [place, ...]} (<=500 places a call). Read the "
-        "flow first (get_flow_detail / get_rows) and name the structure "
-        "(header, JSON path) rather than text."
+        "{row key: [place, ...]} (<=500 places a call). Read the row first "
+        "(get_flow_detail / get_rows; databases: query_database) and name the "
+        "structure (header, JSON path, table/column/row, key) rather than text."
     ),
     "additionalProperties": {"type": "array", "items": _MARK_ITEM},
 }
@@ -2508,8 +2532,10 @@ def classify_rows(
         "creates a set (label, short and keys; short = 1-3 words for the lens "
         "column). Keys the lens does not have are returned, not stored. For "
         "many rows use find_rows/classify_rows with apply instead. marks "
-        "colour places inside Network rows (a header, query parameter, JSON "
-        "or form field, text) in the Inspector; a marked row joins the set."
+        "colour places inside rows in the Inspector (Network: header, query "
+        "parameter, JSON or form field, text; Files: database table, column, "
+        "row or cell, JSON field, prefs key, lines, text); a marked row joins "
+        "the set."
     ),
     parameters={
         "type": "object",
@@ -2746,11 +2772,33 @@ def highlight_rows(
     return result
 
 
+@contextlib.contextmanager
+def _file_resolver(file: Any, items: list[tuple[dict, str]], masked: bool) -> Any:
+    """A :class:`~sandroid.services.content_marks.FileResolver` of one local
+    copy; a database is opened through ``query_database``'s browser cache.
+    """
+    from sandroid.services import content_marks as cm
+
+    with contextlib.ExitStack() as stack:
+        browser = None
+        if any("table" in anchor for anchor, _r in items):
+            try:
+                from sandroid.ai.tools.device_content import database_browser
+                from sandroid.core import file_inspect as fi
+
+                if fi.detect_kind(file) == "sqlite":
+                    browser = stack.enter_context(database_browser(file))
+            except Exception:
+                logger.debug("database browser for marks failed", exc_info=True)
+        yield stack.enter_context(cm.FileResolver(file, masked=masked, browser=browser))
+
+
 class _MarkRequest:
     """The ``marks`` of one ``highlight_rows`` call: parsed, then resolved."""
 
-    def __init__(self, mark_action: str) -> None:
+    def __init__(self, mark_action: str, lens: str = "network") -> None:
         self.action = mark_action
+        self.lens = lens
         #: Marks were given (or a replace / remove of marks was asked for).
         self.wanted = False
         #: key -> [(anchor, reason)] (canonical, not yet resolved).
@@ -2784,14 +2832,22 @@ class _MarkRequest:
         }
 
     def resolve(self, by_key: Mapping[str, dict]) -> None:
-        """Resolve every place against its flow (outside the store lock)."""
+        """Resolve every place against its flow or local file copy (outside
+        the store lock).
+        """
         from sandroid.services import content_marks as cm
 
         if self.action == "remove":
             for key, items in self.places.items():
-                self.stored[key] = [anchor for anchor, _r in items]
+                anchors = [anchor for anchor, _r in items]
+                if self.lens == "files":
+                    anchors += self._canonical_files(key, anchors)
+                self.stored[key] = anchors
             return
         if not self.places:
+            return
+        if self.lens == "files":
+            self._resolve_files(by_key)
             return
         details = _Details(masked=self.masked)
         now = time.time()
@@ -2817,6 +2873,72 @@ class _MarkRequest:
                     )
                 )
 
+    def _resolve_files(self, by_key: Mapping[str, dict]) -> None:
+        """Files places against the row's local copy
+        (:func:`~sandroid.services.content_marks.local_copy`); a mark keeps
+        the copy it was made on.
+        """
+        from sandroid.services import content_marks as cm
+
+        now = time.time()
+        for key, items in self.places.items():
+            row = by_key.get(key)
+            if row is None:
+                for anchor, _reason in items:
+                    self.fail(key, cm.mark_words(anchor), "not a row of the lens")
+                continue
+            copy = cm.local_copy(key, scope=row.get("scope"))
+            if copy is None:
+                why = (
+                    "the run kept no copy of this file"
+                    if row.get("scope")
+                    else f"no local copy: read_device_files(keys=[{key!r}]) first"
+                )
+                for anchor, _reason in items:
+                    self.fail(key, cm.mark_words(anchor), why)
+                continue
+            info = copy.info()
+            with _file_resolver(copy.file, items, self.masked) as resolver:
+                for anchor, reason in items:
+                    got = resolver.resolve(anchor)
+                    if not got.ok:
+                        self.fail(key, cm.mark_words(anchor), got.why, got.has)
+                        continue
+                    self.stored.setdefault(key, []).append(
+                        cm.make_mark(
+                            got.anchor or anchor,
+                            reason or "marked by the assistant",
+                            found=got.found,
+                            at=now,
+                            copy=info,
+                        )
+                    )
+
+    def _canonical_files(self, key: str, anchors: list[dict]) -> list[dict]:
+        """For a remove: the stored form of *anchors* too (a row named by
+        its rowid is stored by its key), as far as they still resolve.
+        """
+        from sandroid.services import content_marks as cm
+
+        if not any("row" in a for a in anchors):
+            return []
+        try:
+            row = next((r for r in collect_rows("files")[0] if r["key"] == key), {})
+            copy = cm.local_copy(key, scope=row.get("scope"))
+            if copy is None:
+                return []
+            items = [(a, "") for a in anchors]
+            with _file_resolver(copy.file, items, self.masked) as resolver:
+                out = []
+                for anchor in anchors:
+                    got = resolver.resolve(anchor) if "row" in anchor else None
+                    if got is not None and got.ok and got.anchor != anchor:
+                        out.append(dict(got.anchor))
+                return out
+        except Exception:
+            logger.debug("canonical Files anchors for a remove failed", exc_info=True)
+            return []
+
     def summary(self, out: Mapping[str, int]) -> dict[str, Any]:
         return {
             "applied": int(out.get("applied", 0)),
@@ -2839,13 +2961,11 @@ def _parse_marks(
     from sandroid.ai import row_classifier as rc
     from sandroid.services import content_marks as cm
 
-    req = _MarkRequest(mark_action)
+    req = _MarkRequest(mark_action, lens)
     if marks is not None and not isinstance(marks, dict):
         raise _invalid("marks must be an object {row key: [place, ...]}")
     if marks is None and mark_action == "add":
         return req
-    if lens == "files":
-        raise _invalid(FILES_MARKS_LATER)
     if action == "remove" and marks:
         raise _invalid(
             "action=remove removes rows and takes no marks",
@@ -2873,11 +2993,19 @@ def _parse_marks(
                 )
             try:
                 place, reason = cm.split_place(item)
-                if cm.is_files_place(place):
-                    raise cm.MarkError(FILES_MARKS_LATER)
-                anchor = cm.canonical_network_anchor(place)
+                if lens == "files":
+                    anchor = cm.canonical_files_anchor(place)
+                else:
+                    if cm.is_files_place(place):
+                        raise cm.MarkError(FILES_PLACE_ON_NETWORK)
+                    anchor = cm.canonical_network_anchor(place)
             except cm.MarkError as exc:
-                part = item.get("part") if isinstance(item, Mapping) else None
+                part = None
+                if isinstance(item, Mapping):
+                    part = next(
+                        (item[k] for k in ("part", "table", "key") if item.get(k)),
+                        None,
+                    )
                 req.fail(key, str(part or "place"), str(exc))
                 continue
             req.places.setdefault(key, []).append((anchor, reason))
@@ -2942,16 +3070,28 @@ def clear_highlights(
 
 
 def _row_marks(item: dict[str, Any], lens: str, key: str) -> None:
-    """``marks`` (set, where, reason; at most 30) of one ``get_rows`` row."""
+    """``marks`` (set, where, reason; at most 30) of one ``get_rows`` row.
+
+    A Files mark also says which local copy it was made on (``made_on``:
+    ``v3 10:42:07``, ``quick look 10:42:07``, ``after the run``).
+    """
     from sandroid.services.content_marks import mark_words
 
     placed = _store().marks_for(lens, key)
     if not placed:
         return
-    item["marks"] = [
-        {"highlight_id": m.group, "where": mark_words(m.anchor), "reason": m.reason}
-        for m in placed[:MAX_ROW_MARKS]
-    ]
+    out = []
+    for m in placed[:MAX_ROW_MARKS]:
+        entry = {
+            "highlight_id": m.group,
+            "where": mark_words(m.anchor),
+            "reason": m.reason,
+        }
+        made_on = (m.copy or {}).get("label") if lens == "files" else None
+        if made_on:
+            entry["made_on"] = made_on
+        out.append(entry)
+    item["marks"] = out
     if len(placed) > MAX_ROW_MARKS:
         item["marks_more"] = len(placed) - MAX_ROW_MARKS
 

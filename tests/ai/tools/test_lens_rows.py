@@ -1897,15 +1897,169 @@ def test_highlight_rows_mark_actions(store, flow_dir):
         lens_rows.highlight_rows("network", highlight_id=hid, mark_action="x")
 
 
-def test_highlight_rows_refuses_file_marks(store, flow_dir):
-    with pytest.raises(ToolError, match="file marks arrive in a later version"):
-        lens_rows.highlight_rows(
-            "files", keys=["/sdcard/x"], marks={"/sdcard/x": [{"key": "a"}]}
-        )
+def test_highlight_rows_refuses_file_places_on_network_rows(store, flow_dir):
     out = lens_rows.highlight_rows(
         "network", label="x", marks={"a1": [{"table": "users"}]}
     )
-    assert "later version" in out["marks"]["unresolved"][0]["why"]
+    assert "places in a Files row" in out["marks"]["unresolved"][0]["why"]
+    assert out["marks"]["unresolved"][0]["where"] == "users"
+
+
+# -- Files marks -------------------------------------------------------------------
+
+F_DB = "/data/data/com.x/databases/app.db"
+F_PREFS = "/data/data/com.x/shared_prefs/p.xml"
+F_TXT = "/sdcard/log.txt"
+F_NONE = "/sdcard/never.txt"
+
+
+def _files_row(path, scope=None):
+    return {
+        "key": path,
+        "path": path,
+        "shown": True,
+        "ops": "M",
+        "count": 1,
+        "processes": ["com.x"],
+        "first": 1.0,
+        "last": 1.0,
+        "watched": False,
+        "app": "com.x",
+        "review_kind": "changed" if scope else None,
+        "scope": scope,
+    }
+
+
+@pytest.fixture
+def files_lens(store, tmp_path, monkeypatch):
+    """Files rows with quick-look copies: a database, prefs, a text file."""
+    import sqlite3
+
+    from sandroid.ai.tools import device_content
+    from sandroid.core import watchlist_store
+
+    monkeypatch.setenv(watchlist_store.FILES_DIR_ENV, str(tmp_path / "ev" / "files"))
+
+    def look(path, name, writer):
+        d = watchlist_store.quicklook_dir(path)
+        d.mkdir(parents=True)
+        writer(d / name)
+        (d / "acquisition.json").write_text(
+            json.dumps({"pulled_at": "2026-11-23T10:00:00+00:00"})
+        )
+
+    def db(file):
+        con = sqlite3.connect(file)
+        con.executescript(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, token TEXT);"
+            "INSERT INTO users VALUES (42, 'a@x.org', 't-1'), (7, 'b@x.org', 't-2');"
+            "CREATE TABLE log (line TEXT); INSERT INTO log VALUES ('x');"
+        )
+        con.commit()
+        con.close()
+
+    look(F_DB, "app.db", db)
+    look(
+        F_PREFS,
+        "p.xml",
+        lambda f: f.write_text(
+            '<?xml version="1.0"?>\n<map>\n<string name="uid">u-1</string>\n</map>\n'
+        ),
+    )
+    look(F_TXT, "log.txt", lambda f: f.write_text("one\ntwo\nthree\n"))
+    rows = [_files_row(p) for p in (F_DB, F_PREFS, F_TXT, F_NONE)]
+    store.register_row_source("files", lambda: rows, None)
+    device_content.close_browsers()
+    yield rows
+    device_content.close_browsers()
+
+
+def test_highlight_rows_files_marks_resolve_on_the_local_copy(store, files_lens):
+    out = lens_rows.highlight_rows(
+        "files",
+        label="user data",
+        marks={
+            F_DB: [
+                {"table": "users", "column": "email", "reason": "e-mail"},
+                {"table": "users", "row": {"rowid": 42}, "reason": "user 42"},
+                {"table": "users", "column": "email", "row": {"pk": {"id": "7"}}},
+                {"table": "nope"},
+                {"table": "users", "column": "mail"},
+            ],
+            F_PREFS: [{"key": "uid"}, {"key": "gid"}],
+            F_TXT: [{"lines": [2, 3]}, {"text": "three"}, {"lines": [4, 9]}],
+            F_NONE: [{"lines": [1, 1]}],
+        },
+    )
+    marks = out["marks"]
+    assert marks["applied"] == 6
+    assert out["total"] == 3  # the three rows with a resolved mark
+    hid = out["highlight_id"]
+    unresolved = {(u["key"], u["where"]): u for u in marks["unresolved"]}
+    assert unresolved[(F_DB, "table nope")]["why"] == "no such table"
+    assert "users" in unresolved[(F_DB, "table nope")]["has"]
+    assert "email" in unresolved[(F_DB, "table users column mail")]["has"]
+    assert unresolved[(F_PREFS, "key gid")]["has"] == ["uid"]
+    assert unresolved[(F_TXT, "lines 4 to 9")]["why"] == "the file has 3 lines"
+    assert "read_device_files" in unresolved[(F_NONE, "line 1")]["why"]
+    placed = store.marks_for("files", F_DB)
+    anchors = [dict(m.anchor) for m in placed]
+    # A rowid on a table with a key is stored by the key (the database's value).
+    assert {"table": "users", "row": {"pk": {"id": 42}}} in anchors
+    assert {"table": "users", "column": "email", "row": {"pk": {"id": 7}}} in anchors
+    assert all(m.group == hid for m in placed)
+    assert placed[0].copy["source"] == "quicklook"
+    text_mark = next(m for m in store.marks_for("files", F_TXT) if "text" in m.anchor)
+    assert text_mark.copy["label"].startswith("quick look")
+    # get_rows says where each mark was made.
+    got = lens_rows.get_rows("files", keys=[F_TXT], include_content=False)
+    assert got["rows"][0]["marks"][0]["made_on"].startswith("quick look")
+    # Removing by rowid removes the mark stored by key.
+    removed = lens_rows.highlight_rows(
+        "files",
+        highlight_id=hid,
+        mark_action="remove",
+        marks={F_DB: [{"table": "users", "row": {"rowid": 42}}]},
+    )
+    assert removed["marks"]["removed"] == 1
+    assert {"table": "users", "row": {"pk": {"id": 42}}} not in [
+        dict(m.anchor) for m in store.marks_for("files", F_DB)
+    ]
+
+
+def test_highlight_rows_files_marks_masked(store, files_lens, monkeypatch):
+    monkeypatch.setattr("sandroid.ai.row_classifier.mask_enabled", lambda: True)
+    import sqlite3
+
+    from sandroid.core import watchlist_store
+
+    file = watchlist_store.quicklook_file(F_DB)
+    con = sqlite3.connect(file)
+    con.executescript(
+        "CREATE TABLE creds (token TEXT PRIMARY KEY, user TEXT);"
+        "INSERT INTO creds VALUES ('secret-1', 'u');"
+    )
+    con.commit()
+    con.close()
+    out = lens_rows.highlight_rows(
+        "files",
+        label="creds",
+        marks={
+            F_DB: [
+                {"table": "creds", "row": {"pk": {"token": "secret-1"}}},
+                {"table": "creds", "row": {"rowid": 1}},
+            ]
+        },
+    )
+    assert out["marks"]["applied"] == 1
+    assert "rowid" in out["marks"]["unresolved"][0]["why"]
+    (mark,) = store.marks_for("files", F_DB)
+    assert dict(mark.anchor) == {"table": "creds", "row": {"rowid": 1}}
+
+
+def test_get_rows_is_the_registered_tool():
+    spec = get_tool_registry().get_spec("get_rows")
+    assert spec.func is lens_rows.get_rows
 
 
 def test_highlight_rows_marks_limit_tls_binary_and_mask(store, flow_dir, monkeypatch):

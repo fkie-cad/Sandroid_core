@@ -779,6 +779,9 @@ def test_prompt_rules_read_first_and_plain_words():
     assert "WITHOUT content_contains" in text
     assert "content_unreadable" in text
     assert "Never use emoji or check-mark" in text
+    # Files marks: query the database first, mark rows by their identity.
+    assert "call query_database first" in text
+    assert "{table, row: {rowid: n}}" in text
 
 
 def test_regex_searches_whole_lines_that_fit(env, monkeypatch):
