@@ -2316,6 +2316,88 @@ def test_files_auto_marks_masked_keep_secret_values_unmarked(store, files_lens):
     assert [m["anchor"] for m in by_name.stored[F_PREFS]] == [{"key": "auth_token"}]
 
 
+class WhereClient(PiiClient):
+    """PiiClient whose matches name places (some bad) in ``where``."""
+
+    def stream(self, messages, tools=None, *, cancel_event=None, **kwargs):
+        content = messages[1]["content"]
+        matches = []
+        for block in content.split("<row id=")[1:]:
+            rid = json.loads(block.split(">", 1)[0])
+            if "@" in block:
+                where = [
+                    {"part": "bogus"},
+                    {"part": "query", "name": "nope"},
+                    {"part": "body", "side": "request", "json": "$.email"},
+                    {"part": "header", "side": "request", "name": "Authorization"},
+                    {"part": "header", "side": "request", "name": "content-type"},
+                    {"part": "query", "name": "imei"},
+                    {"part": "url"},
+                    {"part": "header", "side": "response", "name": "content-type"},
+                ]
+                matches.append({"id": rid, "reason": "e-mail", "where": where})
+            elif "pass=" in block:
+                where = {"part": "body", "side": "request", "form": "pass"}
+                matches.append({"id": rid, "reason": "password", "where": where})
+        yield StreamChunk("text", text=json.dumps({"matches": matches}))
+        yield StreamChunk("done", usage=Usage(prompt_tokens=50, completion_tokens=5))
+
+
+def test_classify_rows_stores_the_places_verdicts_name(
+    store, flow_dir, run_ctx, monkeypatch
+):
+    _use_client(monkeypatch, WhereClient())
+    result = lens_rows.classify_rows(
+        "network", "personal data", where={"kind": ["flow"]}
+    )
+    assert result["matched"] == 2
+    assert result["marks_applied"] == 6
+    assert result["marks_unresolved"] == 2
+    assert "marked 6 places" in result["summary"]
+    a1 = _anchors("network", "a1")
+    assert len(a1) == lens_rows.MAX_AUTO_MARKS
+    assert a1[0] == {"part": "body", "side": "request", "json": "$.email"}
+    assert {"part": "url"} in a1
+    assert _anchors("network", "a3") == [
+        {"part": "body", "side": "request", "form": "pass"}
+    ]
+    assert store.marks_for("network", "a3")[0].reason == "password"
+
+
+def test_classify_rows_without_where_reports_no_marks(
+    store, flow_dir, run_ctx, monkeypatch
+):
+    _use_client(monkeypatch, PiiClient())
+    result = lens_rows.classify_rows("network", "personal data")
+    assert "marks_applied" not in result
+    assert _anchors("network", "a1") == []
+
+
+def test_verdict_places_on_files_rows_resolve_on_the_local_copy(store, files_lens):
+    """classify_rows's Files path: places resolved like highlight_rows marks."""
+    rows = {r["key"]: r for r in files_lens}
+    auto = lens_rows._AutoMarks("files", lens_rows._Details(masked=False))
+    places = [
+        {"table": "users", "column": "email"},
+        {"table": "nope"},
+        {"part": "header", "side": "request", "name": "x"},
+        {"table": "users", "row": {"rowid": 42}},
+    ]
+    auto.add(rows[F_DB], [(p, "e-mail") for p in places])
+    auto.add(rows[F_NONE], [({"text": "abc"}, "x")])
+    assert [m["anchor"] for m in auto.stored[F_DB]] == [
+        {"table": "users", "column": "email"},
+        {"table": "users", "row": {"pk": {"id": 42}}},
+    ]
+    assert auto.stored[F_DB][0]["copy"]["source"] == "quicklook"
+    assert F_NONE not in auto.stored
+    assert auto.unresolved == 3  # no table, a Network place, no local copy
+    hid = lens_rows.highlight_rows("files", keys=[F_DB], label="x")["highlight_id"]
+    out = auto.apply(store, hid, store.generation)
+    assert out["applied"] == 2
+    assert len(store.marks_for("files", F_DB)) == 2
+
+
 def test_needle_regex_locates_line_by_line():
     needle = lens_rows._Needle(r"tok-\d+", True, "content_contains")
     text = "a\n" * 10 + "x tok-42 y\n" + "b" * 70_000

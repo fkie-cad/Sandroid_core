@@ -191,6 +191,49 @@ def test_captured_data_cannot_forge_a_row_boundary():
     assert keys_of([{}, {"content": block}]) == ["r1", "r2"]
 
 
+def test_parse_reply_reads_the_optional_where_places():
+    header = {"part": "header", "side": "request", "name": "x-imei"}
+    reply = {
+        "matches": [
+            {"id": "r1", "reason": "imei", "where": [header, {"json": "$.a"}]},
+            {"id": "r2", "reason": "one", "where": {"key": "uid", "reason": "x"}},
+            {"id": "r3", "reason": "bad", "where": "body.email"},
+            {
+                "id": "r4",
+                "reason": "mixed",
+                "where": [None, 3, "x", {}, {"text": "abc"}],
+            },
+            {
+                "id": "r5",
+                "reason": "many",
+                "where": [{"json": f"$[{i}]"} for i in range(20)],
+            },
+        ],
+        "uncertain": [{"id": "r6", "reason": "thin", "where": [{"part": "url"}]}],
+    }
+    keys = [f"k{i}" for i in range(1, 8)]
+    verdicts = {v.key: v for v in rc.parse_reply(json.dumps(reply), keys)}
+    assert verdicts["k1"].where == (header, {"json": "$.a"})
+    # One object is a list of one; a place's own reason is dropped.
+    assert verdicts["k2"].where == ({"key": "uid"},)
+    # A malformed where never costs the verdict.
+    assert verdicts["k3"].match is True
+    assert verdicts["k3"].where == ()
+    assert verdicts["k4"].where == ({"text": "abc"},)
+    assert len(verdicts["k5"].where) == rc.MAX_VERDICT_PLACES
+    assert verdicts["k6"].match == "uncertain"
+    assert verdicts["k6"].where == ({"part": "url"},)
+    # No where at all: an empty tuple (the old reply shape).
+    (plain,) = rc.parse_reply('{"matches": ["r1"]}', ["k1"])
+    assert plain.where == ()
+
+
+def test_prompt_names_where_as_optional():
+    assert '"where"' in ROW_CLASSIFIER_PROMPT
+    assert "optional" in ROW_CLASSIFIER_PROMPT
+    assert "digest shows" in ROW_CLASSIFIER_PROMPT
+
+
 def test_parse_reply_rejects_non_json():
     with pytest.raises(rc.ModelReplyError):
         rc.parse_reply("I think k1 matches", ["k1"])

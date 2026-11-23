@@ -123,6 +123,9 @@ STOP_SCHEDULING_S = 30.0
 ABORT_S = 8.0
 #: Words in a verdict reason.
 REASON_WORDS = 20
+#: Places of one verdict's optional ``where`` kept (the tool stores at most 5
+#: of them that resolve).
+MAX_VERDICT_PLACES = 10
 #: Pause before the one retry of a request that failed in transport.
 TRANSPORT_RETRY_S = 1.0
 #: Consecutive transport failures that stop the whole run.
@@ -1556,11 +1559,17 @@ def files_digest(
 
 @dataclass
 class Verdict:
-    """The model's answer for one row."""
+    """The model's answer for one row.
+
+    ``where``: the places in the row the model named (flat place objects
+    of the ``highlight_rows`` marks vocabulary, unvalidated; the tool
+    resolves them).
+    """
 
     key: str
     match: bool | str  # True or "uncertain"
     reason: str
+    where: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass
@@ -1710,6 +1719,28 @@ def _reply_id(item: Any) -> tuple[str, Any]:
     return str(raw or "").strip().lower(), reason
 
 
+def _reply_where(item: Any) -> tuple[dict[str, Any], ...]:
+    """The optional ``where`` places of one reply entry (shape only).
+
+    A single object counts as a list of one; anything that is not an object
+    is dropped (a bad ``where`` never costs the verdict). At most
+    :data:`MAX_VERDICT_PLACES`; a place's own ``reason`` is dropped (the
+    verdict's reason is the mark's).
+    """
+    raw = item.get("where") if isinstance(item, dict) else None
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return ()
+    out: list[dict[str, Any]] = []
+    for place in raw:
+        if isinstance(place, dict) and place:
+            out.append({str(k): v for k, v in place.items() if k != "reason"})
+            if len(out) >= MAX_VERDICT_PLACES:
+                break
+    return tuple(out)
+
+
 def parse_reply_counted(text: str, keys: Sequence[str]) -> tuple[list[Verdict], int]:
     """``(verdicts, unknown ids)`` of ``{"matches": [...], "uncertain": [...]}``.
 
@@ -1748,7 +1779,7 @@ def parse_reply_counted(text: str, keys: Sequence[str]) -> tuple[list[Verdict], 
             if key in seen:
                 continue
             seen.add(key)
-            out.append(Verdict(key, match, _clip_reason(reason)))
+            out.append(Verdict(key, match, _clip_reason(reason), _reply_where(item)))
     return out, unknown
 
 

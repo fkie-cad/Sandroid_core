@@ -10,7 +10,8 @@ Network and Files lenses show) and without a device resource:
   most 5 a row).
 * ``classify_rows`` -- judgement queries ("personal data"): the batched model
   classifier of :mod:`sandroid.ai.row_classifier`, run through the chat
-  session's client (non-reserved gateway slots), rows lighting up per batch.
+  session's client (non-reserved gateway slots), rows lighting up per batch;
+  the places a verdict names (``where``) are marked too.
 * ``highlight_rows`` / ``clear_highlights`` -- manual set edits;
   ``highlight_rows`` also marks places *inside* rows (``marks``; see
   :mod:`sandroid.services.content_marks`): Network headers, query
@@ -2510,18 +2511,57 @@ def classifier_client() -> Any:
     return manager.gateway_client(client, reserved=False)
 
 
+def _verdict_marks(
+    lens: str,
+    batch: Any,
+    rows_by_key: Mapping[str, dict],
+    details: _Details,
+    store: Any,
+    state: dict[str, Any],
+    generation: int,
+) -> None:
+    """``classify_rows`` apply: store the places the matching verdicts name
+    (``where``), resolved like ``highlight_rows`` marks (at most
+    :data:`MAX_AUTO_MARKS` a row); places that do not resolve are counted
+    in ``state["marks_unresolved"]``, never stored, never an error.
+    """
+    auto: _AutoMarks | None = None
+    for verdict in batch.verdicts:
+        where = getattr(verdict, "where", ())
+        if verdict.match is not True or not where:
+            continue
+        state["marks_given"] = True
+        row = rows_by_key.get(verdict.key)
+        if row is None:
+            state["marks_unresolved"] += len(where)
+            continue
+        if auto is None:
+            auto = _AutoMarks(lens, details)
+        auto.add(row, [(place, verdict.reason) for place in where])
+    if auto is None:
+        return
+    state["marks_unresolved"] += auto.unresolved
+    try:
+        out = auto.apply(store, state["set_id"], generation)
+    except HighlightError:
+        logger.debug("classify_rows marks were not stored", exc_info=True)
+        return
+    state["marks_applied"] += int(out.get("applied", 0))
+
+
 @sandroid_tool(
     name="classify_rows",
     description=(
         "Judge Network/Files lens rows against a criterion that needs "
         "judgement (personal data, tracking, credentials) with batched model "
-        "calls, and highlight (or filter to) the matches live. Put the "
+        "calls, and highlight (or filter to) the matches live, marking the "
+        "places that decided it (header, JSON field, column ...). Put the "
         "structural part into 'where' first. Judges exactly the rows the lens "
         "shows (TLS failures included); scope='all' adds the rows its filters "
-        "hide. Rows are compact digests (bodies capped). "
-        "Returns N of M, partial, hidden_by_lens_filters (with a hint), "
+        "hide. Rows are compact digests. "
+        "Returns N of M, partial, hidden_by_lens_filters, "
         "sampled reasons and bytes_sent. Ctrl+X stops it (partial set). Pass "
-        "label (the ask) and short (1-3 words, e.g. 'personal data')."
+        "label (the ask) and short (1-3 words)."
     ),
     parameters={
         "type": "object",
@@ -2694,7 +2734,15 @@ def classify_rows(
 
     created = False
     total = len(digests)
-    state: dict[str, Any] = {"set_id": None, "note": None, "cap_dropped": 0}
+    state: dict[str, Any] = {
+        "set_id": None,
+        "note": None,
+        "cap_dropped": 0,
+        "marks_given": False,
+        "marks_applied": 0,
+        "marks_unresolved": 0,
+    }
+    candidates_by_key = {r["key"]: r for r in candidates}
     if apply != "none":
         if existing is not None:
             try:
@@ -2744,6 +2792,10 @@ def classify_rows(
                     state["cap_dropped"] += _add_capped(store, sid, found, gen)
                 except HighlightError:
                     lose_set()
+            if found and state["set_id"] is not None:
+                _verdict_marks(
+                    lens, batch, candidates_by_key, details, store, state, gen
+                )
         report_tool_progress(
             outcome.scanned + outcome.errors,
             total,
@@ -2941,6 +2993,12 @@ def classify_rows(
         base["verdicts_truncated"] = len(verdicts) - MAX_VERDICTS
     if state["cap_dropped"]:
         base["truncated_by_cap"] = state["cap_dropped"]
+    if state["marks_given"]:
+        # The places the verdicts named (where): stored, or counted.
+        base["marks_applied"] = state["marks_applied"]
+        base["marks_unresolved"] = state["marks_unresolved"]
+        if state["marks_applied"]:
+            base["summary"] += f"; marked {state['marks_applied']} places"
     if state["note"]:
         base["note"] = state["note"]
     _audit(
