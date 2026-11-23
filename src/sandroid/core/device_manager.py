@@ -28,6 +28,20 @@ logger = logging.getLogger(__name__)
 #: re-probed on every single refresh cycle indefinitely.
 PROBE_RETRY_COOLDOWN_SECONDS = 30.0
 
+#: Seconds each adb call of a background probe may take. A background probe
+#: covers a device that is neither pinned nor (last) active: a booting or busy
+#: emulator of another session must not hold up the device list.
+PROBE_CMD_TIMEOUT_S = 5.0
+#: Seconds :meth:`DeviceManager.refresh_devices` waits for its background
+#: probes in all; one still running then reads ``"not answering"`` and fills
+#: the device in when it answers (a late answer notifies the listeners).
+PROBE_DEADLINE_S = 3.0
+#: At most this many background probes run at once.
+PROBE_MAX_PARALLEL = 6
+
+# The adb timeout a background probe's calls use (unset: the call defaults).
+_PROBE_TLS = threading.local()
+
 #: Name of the connected/active device as recorded in runs and reports (AVD
 #: name for emulators, model for physical devices), or ``None`` while no
 #: device has been activated -- then config ``emulator.device_name`` is used.
@@ -117,6 +131,12 @@ class DeviceManager:
         # Serializes refresh_devices() across background poll threads; must be
         # reentrant (a callback chain may re-enter on the same thread).
         self._lock = threading.RLock()
+        # Background probes in flight (serial -> done event) and the ones the
+        # last refresh stopped waiting for; both under ``_probe_lock``.
+        self._probes: dict[str, threading.Event] = {}
+        self._late_probes: set[str] = set()
+        self._probe_lock = threading.Lock()
+        self._probe_slots = threading.BoundedSemaphore(PROBE_MAX_PARALLEL)
 
     @classmethod
     def get(cls) -> "DeviceManager":
@@ -211,6 +231,9 @@ class DeviceManager:
             # With an explicitly pinned serial (--serial / ANDROID_SERIAL) in a
             # shared multi-emulator lab, never probe other people's devices.
             pinned = self.preferred_serial()
+            # Devices probed in parallel after the listing (neither pinned nor
+            # the session's device): one slow device never holds up the rest.
+            background: list[Device] = []
 
             for entry in parse_adb_devices(output):
                 serial = entry.serial
@@ -261,9 +284,15 @@ class DeviceManager:
                             time.monotonic() - device.last_probe_attempt
                         )
                         if since_last_attempt >= PROBE_RETRY_COOLDOWN_SECONDS:
-                            self._populate_device_info(device)
-                            if device is self._active_device and device.android_version:
-                                active_metadata_device = device
+                            if self._probes_inline(serial, pinned):
+                                self._populate_device_info(device)
+                                if (
+                                    device is self._active_device
+                                    and device.android_version
+                                ):
+                                    active_metadata_device = device
+                            else:
+                                background.append(device)
                 else:
                     device = Device(
                         serial=serial,
@@ -278,13 +307,18 @@ class DeviceManager:
                     # getprop and would just spam warnings; they are probed by
                     # the existing-device branch above once they turn ready.
                     if state == "device" and (not pinned or serial == pinned):
-                        self._populate_device_info(device)
+                        if self._probes_inline(serial, pinned):
+                            self._populate_device_info(device)
+                        else:
+                            background.append(device)
                     else:
                         logger.debug(
                             "Ignoring not-ready device %s (state: %s)", serial, state
                         )
 
                 new_devices[serial] = device
+
+            self._probe_in_background(background)
 
             # Disconnect trigger: the active serial is ABSENT from the new
             # listing. This is intentionally absent-only -- a killed emulator
@@ -400,6 +434,102 @@ class DeviceManager:
             self._prep_absent_since = now
         return now - self._prep_absent_since < device_prep.LOSS_GRACE_S
 
+    def _probes_inline(self, serial: str, pinned: str | None) -> bool:
+        """Lock held: probe ``serial`` in this call, as before (long timeouts).
+
+        The pinned serial and the session's device (active, or the one it
+        had) are probed inline so callers find them filled in; any other
+        ready device is probed in the background (see
+        :meth:`_probe_in_background`).
+        """
+        if serial == pinned or serial == self._last_active_serial:
+            return True
+        active = self._active_device
+        return active is not None and active.serial == serial
+
+    def _probe_in_background(self, devices: list[Device]) -> None:
+        """Lock held: probe ``devices`` in parallel within a deadline.
+
+        Each probe runs on a daemon thread (exit never waits on one), at most
+        :data:`PROBE_MAX_PARALLEL` at once, and its adb calls time out after
+        :data:`PROBE_CMD_TIMEOUT_S`. A serial with a probe in flight is never
+        probed twice; this refresh waits for that probe instead. All waits
+        together end after :data:`PROBE_DEADLINE_S`: a probe still running
+        then marks its device ``"not answering"`` (never ready to use) and
+        notifies the listeners when it answers.
+        """
+        if not devices:
+            return
+        waits: list[tuple[Device, threading.Event]] = []
+        for device in devices:
+            with self._probe_lock:
+                done = self._probes.get(device.serial)
+                if done is None:
+                    done = threading.Event()
+                    self._probes[device.serial] = done
+                    self._late_probes.discard(device.serial)
+                    device.last_probe_attempt = time.monotonic()
+                    device.probe_state = "probing"
+                    threading.Thread(
+                        target=self._run_background_probe,
+                        args=(device, done),
+                        name=f"device-probe-{device.serial}",
+                        daemon=True,
+                    ).start()
+            waits.append((device, done))
+        deadline = time.monotonic() + PROBE_DEADLINE_S
+        for device, done in waits:
+            done.wait(max(0.0, deadline - time.monotonic()))
+            with self._probe_lock:
+                if not done.is_set():
+                    device.probe_state = "not answering"
+                    self._late_probes.add(device.serial)
+                    logger.info(
+                        f"Device {device.serial} did not answer within "
+                        f"{PROBE_DEADLINE_S:g} s; it is filled in once it does"
+                    )
+
+    def _run_background_probe(self, device: Device, done: threading.Event) -> None:
+        """Daemon thread: probe ``device`` with short adb timeouts."""
+        try:
+            with self._probe_slots:
+                _PROBE_TLS.timeout = PROBE_CMD_TIMEOUT_S
+                try:
+                    self._populate_device_info(device)
+                finally:
+                    _PROBE_TLS.timeout = None
+        except Exception as e:
+            logger.debug(f"Background probe of {device.serial} failed: {e}")
+        with self._probe_lock:
+            device.probe_state = "" if device.android_version else "not answering"
+            self._probes.pop(device.serial, None)
+            late = device.serial in self._late_probes
+            self._late_probes.discard(device.serial)
+            done.set()
+        if late:
+            self._notify_late_probe(device)
+
+    def _notify_late_probe(self, device: Device) -> None:
+        """A background probe answered after its refresh stopped waiting.
+
+        Not under the lock (listeners may call into the UI thread): the list
+        listeners get the current devices, and the change listeners the
+        device when it is the active one.
+        """
+        if self._devices.get(device.serial) is not device:
+            return  # gone or replaced meanwhile
+        for callback in list(self._on_devices_updated_callbacks):
+            try:
+                callback(list(self._devices.values()))
+            except Exception as e:
+                logger.warning(f"Device update callback failed: {e}")
+        if device is self._active_device and device.android_version:
+            for callback in list(self._on_device_change_callbacks):
+                try:
+                    callback(device)
+                except Exception as e:
+                    logger.warning(f"Device change callback failed: {e}")
+
     def _populate_device_info(self, device: Device) -> None:
         """Populate additional device information via ADB.
 
@@ -423,9 +553,17 @@ class DeviceManager:
         # failed probe is never retried before PROBE_RETRY_COOLDOWN_SECONDS.
         device.last_probe_attempt = time.monotonic()
 
+        timeout = getattr(_PROBE_TLS, "timeout", None)
         try:
             # Get Android version (fast ~95ms)
-            version_info = Adb.get_android_version_and_api_level(serial=device.serial)
+            if timeout is not None:
+                version_info = Adb.get_android_version_and_api_level(
+                    serial=device.serial, timeout=timeout
+                )
+            else:
+                version_info = Adb.get_android_version_and_api_level(
+                    serial=device.serial
+                )
             if version_info:
                 device.android_version = version_info.get("android_version", "")
                 api_str = version_info.get("api_level", "0")
@@ -490,13 +628,17 @@ class DeviceManager:
             self._check_root_capability(device)
             return
         kind = "none"
+        timeout = getattr(_PROBE_TLS, "timeout", None)
+        extra = {"timeout": timeout} if timeout is not None else {}
         try:
-            uid, _err = Adb.send_adb_command("shell id -u", serial=device.serial)
+            uid, _err = Adb.send_adb_command(
+                "shell id -u", serial=device.serial, **extra
+            )
             if (uid or "").strip() == "0":
                 kind = "adbd root"
             else:
                 build, _err = Adb.send_adb_command(
-                    "shell getprop ro.build.type", serial=device.serial
+                    "shell getprop ro.build.type", serial=device.serial, **extra
                 )
                 if (build or "").strip() in ("userdebug", "eng"):
                     kind = "adb root"

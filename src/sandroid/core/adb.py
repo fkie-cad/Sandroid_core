@@ -499,7 +499,7 @@ class Adb:
 
     @classmethod
     def get_android_version_and_api_level(
-        cls, serial: str | None = None
+        cls, serial: str | None = None, timeout: float | None = None
     ) -> dict[str, str | None] | None:
         """Retrieve the Android version and API level of the connected device.
 
@@ -510,6 +510,8 @@ class Adb:
             serial: Device serial to target for this call only, without
                 mutating the shared ``_target_device`` global. Omit to use
                 the current global target (default behavior, unchanged).
+            timeout: Seconds each getprop may take (default: the
+                ``send_adb_command`` default of 30 s).
 
         Returns:
             A dictionary containing:
@@ -517,9 +519,14 @@ class Adb:
                 - 'api_level': The API level as a string (e.g., '34', '33')
             Returns None if an error occurs while querying the properties.
         """
+        kwargs: dict[str, Any] = {}
+        if serial is not None:
+            kwargs["serial"] = serial
+        if timeout is not None:
+            kwargs["timeout"] = timeout
         send_command = (
-            functools.partial(cls.send_adb_command, serial=serial)
-            if serial is not None
+            functools.partial(cls.send_adb_command, **kwargs)
+            if kwargs
             else cls.send_adb_command
         )
         return _qry.get_android_version_and_api_level(send_command)

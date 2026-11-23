@@ -124,6 +124,10 @@ class Device:
         transport_id: adb's ``transport_id`` from ``adb devices -l`` (``""``
             when adb does not report it); a new one means a new adb
             transport (adbd restart, reconnect).
+        probe_state: ``""`` (probed, or never probed), ``"probing"`` (a
+            background probe still runs) or ``"not answering"`` (the last
+            probe timed out or got no answer). Set by the device manager's
+            parallel probe of devices that are neither pinned nor active.
     """
 
     serial: str
@@ -137,6 +141,7 @@ class Device:
     last_probe_attempt: float = 0.0
     root_kind: str = ""
     transport_id: str = ""
+    probe_state: str = ""
 
     def __post_init__(self):
         """Detect device type and capabilities based on serial pattern."""
