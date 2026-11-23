@@ -82,7 +82,9 @@ RESERVED: set[str] = {
     "asterisk",
     "left",  # Inspector tabs (priority while it is open), type / agents bars
     "right",
-    "shift+left",  # previous / next lens (lens host, main screen, Files)
+    # Previous / next lens (lens host, main screen, Files); in the AI chat
+    # (priority on ChatDock): wide / narrow chat.
+    "shift+left",
     "shift+right",
     "shift+up",  # AI chat size while it is open
     "shift+down",
@@ -122,6 +124,7 @@ _PANEL_SECTIONS: list[tuple[str, str, str]] = [
     ("Snapshot picker (S)", "sandroid.tui.widgets.snapshots_panel", "SnapshotsPanel"),
     ("Timeline lens › t type bar", "sandroid.tui.widgets.timeline_lens", "TypeBar"),
     ("AI chat", "sandroid.tui.widgets.chat_panel", "ChatPanel"),
+    ("AI chat", "sandroid.tui.screens.main_screen", "ChatDock"),
     ("AI chat › agents bar", "sandroid.tui.widgets.chat_panel", "AgentsBar"),
     ("Devices screen (D)", "sandroid.tui.screens.devices_screen", "DevicesScreen"),
     ("Proxy settings (y)", "sandroid.tui.modals.proxy_modal", "ProxyModal"),
@@ -382,6 +385,15 @@ _SECTION_NOTES: dict[str, str] = {
         "received). Narrow views drop Size, TLS, Time, then App. The lens "
         "bar counts TLS failures you have not seen yet (e.g. "
         "'27 TLS failed')."
+    ),
+    "Files lens": (
+        "Columns: ★ (watched), Path, Type (sqlite, xml, abx, json, image, "
+        "zip and more: the newest pulled copy; shown once any pulled file "
+        "has a type), Ops, Count, Last, plus Identity and Highlight when "
+        "there is room. A type in amber means the content does not fit the "
+        "name (a .db that is no SQLite database); the full label and its "
+        "source (libmagic or Sandroid's list) are in the Inspector Summary. "
+        "Narrow views drop Type, then Count, then Last."
     ),
     "Proxy settings (y)": (
         "Device tab: the Kill switch (on with Whole device) blocks every app "

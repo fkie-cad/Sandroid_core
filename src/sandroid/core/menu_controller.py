@@ -535,7 +535,8 @@ class MenuController:
             ActionCategory.NAVIGATION,
             ["forensic", "malware", "security"],
             description="Open the AI chat under the lens (focus it; again: "
-            "close). Shift+Up/Down sizes it, Esc goes back to the lens",
+            "close). Shift+Up/Down sizes it, Shift+Right/Left in the chat "
+            "spans the Inspector too / not, Esc goes back to the lens",
             inline_text="[^Y] AI chat",
         )
         self._register(

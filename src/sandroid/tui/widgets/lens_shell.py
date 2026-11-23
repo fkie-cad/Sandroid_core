@@ -10,8 +10,11 @@ Layout (top to bottom, see ``MainScreen.compose``)::
     #workspace    Horizontal
       #left-col   Vertical
         #lens-host  framed ContentSwitcher #lens-body holding the six lenses
-        #chat-dock  the AI chat under the lens (Ctrl+Y; hidden while closed)
-      #side-slot  right-hand slot: Inspector #inspector
+        #chat-dock  the AI chat under the lens (Ctrl+Y; hidden while closed;
+                    wide = ``split: bottom``, under the Inspector too)
+        #side-slot  ``split: right`` slot: Inspector #inspector (full height
+                    beside the lens and a narrow chat)
+      #device-col live device screen (Ctrl+G; hidden while closed)
     LogTicker     #log-ticker     newest log line + "Ctrl+Y AI · ` log" hint
     LogDrawer     #log-drawer     hidden; ` toggles it; holds ActivityLog #activity-log
     SandroidFooter

@@ -143,6 +143,8 @@ EXPECTED: dict[str, tuple[str, ...]] = {
         "[Esc]",
         "[Shift+Up]",
         "[Shift+Down]",
+        "[Shift+Right]",
+        "[Shift+Left]",
         "[PgUp]",
         "[PgDn]",
     ),
@@ -335,6 +337,17 @@ def test_section_notes_are_plain_words_without_markup() -> None:
         assert "]" not in note, heading
         assert not set("←→↑↓⏎⇧⚑✓✗◇▸○") & set(note), heading
     assert "TLS failed" in hs._SECTION_NOTES["Network lens"]
+    files = hs._SECTION_NOTES["Files lens"]
+    # Checked against FilesPanel._ensure_columns: Type needs the most room.
+    assert "Narrow views drop Type, then Count, then Last." in files
+    assert "★ (watched)" in files
+    assert "Inspector Summary" in files
+
+
+def test_chat_dock_wide_keys_are_listed_with_the_chat() -> None:
+    """Shift+Right / Shift+Left in the chat come from ChatDock's BINDINGS."""
+    keys = _section_raw_keys("AI chat")
+    assert {"shift+right", "shift+left"} <= keys
 
 
 async def test_help_has_no_duplicates_and_lists_the_dialogs() -> None:

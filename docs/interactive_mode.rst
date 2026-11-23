@@ -130,6 +130,8 @@ Backtick (grave accent)     Toggle the log drawer
 ``Ctrl+Shift+P``            Command palette (fuzzy-search any action)
 ``Ctrl+Y``                  AI Chat under the lens (focus it; again: close)
 ``Shift+Up``/``Down``       AI Chat size: 30% / 50% / 70% / max
+``Shift+Right``/``Left``    In the AI Chat: wide (also under the Inspector) /
+                            narrow (beside it); remembered
 ``Ctrl+G``                  Device screen beside the Inspector (focus it --
                             keys then go to the phone; again: close)
 ``Ctrl+B``                  Focus the active lens (e.g. after the chat)
@@ -926,7 +928,14 @@ AI Chat (EXPERIMENTAL)
 then closes it; ``Esc`` goes back to the lens), backed by any OpenAI-compatible
 chat-completions endpoint. ``Shift+Up`` / ``Shift+Down`` step its size through
 30%, 50%, 70% and max; dragging its top border resizes it and a double-click
-there toggles max. The size is remembered in ``tui.chat_dock``. The assistant can query the device and drive ~80 Sandroid tools
+there toggles max. While the focus is in the chat, ``Shift+Right`` makes it
+wide: with an Inspector open the chat spans the Inspector's column too (the
+Inspector keeps the right-hand side above it); ``Shift+Left`` puts it back
+beside the Inspector. Wide is remembered and shows whenever the chat and an
+Inspector are both open; wide and max together cover the lens and the
+Inspector. Outside the chat ``Shift+Left`` / ``Shift+Right`` keep switching
+lenses. The size and the wide choice are remembered (``tui.chat_dock`` is the
+first-run default). The assistant can query the device and drive ~80 Sandroid tools
 (app lifecycle, flows, certificates, file transfer, monitor, record/replay),
 start ``researcher`` / ``operator`` subagents (cards in the chat, the agents
 bar opens their transcripts), and use tools from configured MCP servers. Each

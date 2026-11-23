@@ -591,8 +591,24 @@ renders live in the session scratchpad (``ui-dock/mockups.txt``, ``ui-look/mock_
 
 - The chat docks in the **bottom half of the left column**, under the lens. The
   Inspector stays on the right, and the two can be open at the same time.
-- Compose: ``#workspace > [Vertical#left-col > (#lens-host, ChatDock#chat-dock > ChatPanel), #side-slot > Inspector]``.
-  ChatPanel is composed once and never unmounts.
+- Compose: ``#workspace > [Vertical#left-col > (#lens-host, ChatDock#chat-dock > ChatPanel, #side-slot > Inspector), #device-col]``.
+  ChatPanel and the Inspector are composed once and never unmount; only classes
+  change. ``#side-slot`` is ``split: right`` (``width: 40vw; min-width: 56``;
+  below 120 columns ``45vw; min-width: 0``): it takes the right-hand side of
+  ``#left-col`` at full height, and the lens and the chat share the rest. ``vw``
+  (of the window) keeps ``inspector_cols()`` and the device-column fit valid.
+- **Wide.** ``Shift+Right`` / ``Shift+Left`` in the dock (priority ``ChatDock``
+  bindings, so they beat the input's text selection; only in the binding chain
+  while the focus is in the dock, so elsewhere they keep switching lenses) set
+  the sticky ``_chat_wide``. ``chat_is_wide`` = open and wide and an Inspector
+  open: ``#left-col.-chat-wide`` makes the dock ``split: bottom``; split before
+  the Inspector, it spans both columns. Max + wide (``-chat-wide-max``, also the
+  effective max of a short window) hides ``#side-slot``: the chat covers the lens
+  and the Inspector (``inspector_is_shown`` is False, the Inspector keys are off,
+  Esc skips it, a focus inside it moves to the chat input, the device column
+  re-fits). ``open_inspector`` then leaves a chosen max; ``update_inspector``
+  does not. With no Inspector open the keys change nothing visible and say
+  nothing.
 - State:
 
   - ``_chat_mode`` is one of ``closed``, ``split`` or ``max``.
@@ -614,7 +630,7 @@ renders live in the session scratchpad (``ui-dock/mockups.txt``, ``ui-look/mock_
 
 - **Mouse.** Dragging the top border resizes and snaps to the presets. A double-click
   toggles max.
-- **Persistence.** The split (ratio, maximized) is remembered in the UI-state file
+- **Persistence.** The split (ratio, maximized, wide) is remembered in the UI-state file
   ``$XDG_CONFIG_HOME/sandroid/tui_state.json`` (``sandroid.config.ui_state``; 0600,
   written atomically), never in a config file: going through
   ``ConfigLoader.load_and_update_section`` once rewrote the first config file found with
@@ -623,7 +639,7 @@ renders live in the session scratchpad (``ui-dock/mockups.txt``, ``ui-look/mock_
   given and refuses ``ai.api_key`` and ``credentials.*``.) The chat always starts
   closed.
 - **Narrow terminals.** Below 120 columns, add the screen class ``-narrow`` with
-  ``#side-slot{width:45%;min-width:0}``. While the chat is open, the log drawer gets
+  ``#side-slot{width:45vw;min-width:0}``. While the chat is open, the log drawer gets
   ``max-height:30%``.
 - On first open, scroll to the top so the egress banner is visible.
 
@@ -646,7 +662,8 @@ renders live in the session scratchpad (``ui-dock/mockups.txt``, ``ui-look/mock_
   - Border ``round $lens-rule``; under ``:focus-within`` it becomes ``$lens-rule-focus``.
   - Title ``Sandroid AI`` in ``$lens-accent`` (no mascot glyph: the mascot shows once,
     inside the dock).
-  - Subtitle ``50% · Shift+Up/Down size · Ctrl+Y close``.
+  - No subtitle (no key hint line); only ``NN% · release to snap`` while the
+    top border is dragged.
 
 - **Transcript.** Replace the RichLog with ``ChatTranscript(VerticalScroll)``, holding one
   widget per block keyed by turn, call or agent id:
