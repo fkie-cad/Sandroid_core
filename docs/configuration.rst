@@ -589,6 +589,22 @@ folder Sandroid cannot write to, they are read as they are.
    # values stay pending)
    restart = "ask"
 
+   # Privacy scan: auto (default) scans flows and files as they come; manual
+   # scans nothing live -- C (Scan now) in the Identity lens scans the
+   # session's flows, kept versions and the app's data folders, and A turns
+   # auto scan on or off (saved here). Your own quick looks (v, the AI's)
+   # are scanned in both modes.
+   scan = "auto"
+
+   # Scan the files the file monitor sees being written: each file the Files
+   # lens shows (the noise rules apply; OS paths never) is copied like a
+   # quick look, at most once every 10 s and only when its content (with its
+   # -wal / -journal) changed. A copy without profile values is deleted; one
+   # with values becomes the file's quick-look copy, so the Content tab shows
+   # where they are. It is never a version: star a file to keep its history.
+   # Files over 32 MiB are not copied. Needs the file monitor.
+   scan_files = true
+
 TUI (``[tui]``)
 ~~~~~~~~~~~~~~~
 

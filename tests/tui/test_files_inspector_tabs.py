@@ -1056,9 +1056,9 @@ async def test_files_lens_tags_and_tints_files_with_profile_values(
 
 
 async def test_auto_pulled_unstarred_files_show_their_versions(tmp_path, monkeypatch):
-    """The identity profile's auto-watch pulls app files that are not
-    starred: their Inspector shows the pulled versions and the profile
-    values, and J from the Identity lens lands on them.
+    """A file unstarred after its pulls keeps its versions: its Inspector
+    shows them and the profile values, and J from the Identity lens lands
+    on it.
     """
     from sandroid.tui.app import SandroidTUI
 

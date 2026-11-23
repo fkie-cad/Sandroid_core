@@ -106,7 +106,8 @@ for this session only (Enter, listed in ``R`` as "this session") or always
 **Auto-groups** (``tui.files_auto_group_min``, default 20, 0 = off): many
 sibling files touched in one folder fold into one group row like a cache
 folder (``…/x.files/ · 445 files``); machine-made names (digits, hex,
-UUIDs) fold from 8. Watched and AI-highlighted files keep their own rows.
+UUIDs) fold from 8. Watched, AI-highlighted and identity-hit files keep
+their own rows.
 With the Inspector open, the cursor on a group row shows its op counts
 and time span.
 
@@ -124,8 +125,8 @@ after a ``/``, never mid-word.
 
 **Row cap** (``tui.monitor_max_lines``, default 500 rows, a group row is
 one): rows hidden by a rule go first, then open-only rows, then the oldest
-shown rows; watched and AI-highlighted rows never. The caption says how
-many were dropped, and the first drop says so once.
+shown rows; watched, AI-highlighted and identity-hit rows never. The
+caption says how many were dropped, and the first drop says so once.
 
 **Auto-pull** (``tui.auto_pull_on_change``, default on): a write the monitor
 reports for a ★ file pulls it once the writes are quiet (~1.5 s), see
@@ -149,6 +150,20 @@ count; by file only) · ``t`` changes / by file · ``M`` hide rows like this
 one · ``W`` watched only / all ·
 ``Home``/``End`` first/last row · ``Ctrl+L`` clear. Only ``w``/``u`` are
 shown in the footer (the rest are in ``?``).
+
+**Identity profile** (:mod:`sandroid.services.privacy_scan`): with a profile
+active and ``identity.scan = "auto"`` + ``identity.scan_files``, every write
+the monitor reports for a row this lens shows (not hidden by a rule, unless
+the AI filter lifts it; never ``/proc``, ``/sys``, ``/dev`` and the other OS
+folders; not ★ files, whose versions are scanned) goes to
+``privacy_scan.queue_file``. Its worker pulls a probe copy (never a version)
+and keeps it as the file's quick-look copy only on a hit. A file holding
+profile values gets a faint warn tint, is never hidden by a rule, folded
+into a group or dropped by the row cap, and -- from
+``PRIVACY_COLUMN_MIN_WIDTH`` and once any file has hits -- names the values
+in an Identity column. Before that the caption says so in dim words:
+``identity: none found yet``, ``identity: 3 queued``, ``identity: paused``
+(manual scan) or ``identity: files need the monitor``.
 
 Jump target: ``reveal(path, version=None)`` puts the cursor on a file's row
 and opens its Inspector on the Versions tab (the Timeline lens's ``J`` on a
@@ -188,6 +203,7 @@ from textual.containers import Horizontal
 from textual.widget import Widget
 from textual.widgets import Button, DataTable, Input, Static
 
+from sandroid.config.schema import FILES_OS_HIDE
 from sandroid.core import watchlist_store
 from sandroid.core.adb_utils import (
     canonical_device_path,
@@ -246,7 +262,9 @@ from .monitor_view import (
 from .network_panel import (
     PRIVACY_COLUMN_MIN_WIDTH,
     privacy_annotations,
-    privacy_has_hits,
+    privacy_call,
+    privacy_caption_word,
+    privacy_has_file_hits,
     privacy_service,
     tag_words,
 )
@@ -1661,9 +1679,11 @@ class FilesPanel(Widget):
             self._new_keys.update(touched)
         self._touched_since |= touched
         writes = self.activity.writes
+        if writes:
+            self._queue_privacy(writes)
         if writes or touched:
             wl = self._watchlist_or_none()
-            if wl is not None and (wl.has_watches or wl.privacy_watching):
+            if wl is not None and wl.has_watches:
                 for key, when, _category in writes:
                     act = self.activity.paths.get(key)
                     if act is not None and (act.deleted or act.moved_to or act.is_dir):
@@ -1679,12 +1699,84 @@ class FilesPanel(Widget):
             self._dirty = True
             self._refresh_inspector(touched)
 
+    def _queue_privacy(self, writes) -> None:
+        """Hand the batch's writes the lens would show to the privacy scan
+        (``privacy_scan.queue_file``; it debounces, dedupes and rate-limits
+        on its own worker). UI thread, no I/O.
+
+        Only with an identity profile and the automatic file scan on
+        (``wants_file_scan``), only real paths (no ``pipe:``/socket keys),
+        never the OS folders (``FILES_OS_HIDE``, also while ``N`` shows
+        them), never ★ files (their kept versions are scanned) and only
+        rows the lens shows: not hidden by a path rule, open-only or own
+        reads -- unless the AI filter lifts the rules for the row. Rows
+        that ended the batch deleted, moved away or as a directory are
+        skipped like for the ★ auto-pull.
+        """
+        if not privacy_call("wants_file_scan", False):
+            return
+        wl = self._watchlist_or_none()
+        serial: str | None = None
+        looked = False
+        queued: set[str] = set()
+        for key, when, _category in writes:
+            if key in queued or not key.startswith("/"):
+                continue
+            if key.startswith(FILES_OS_HIDE):
+                continue
+            act = self.activity.paths.get(key)
+            if act is None or act.deleted or act.moved_to or act.is_dir:
+                continue
+            if wl is not None and wl.watched_by(key) is not None:
+                continue  # ★: the auto-pull keeps a version, which is scanned
+            if self.activity.hide_reason(
+                act, None
+            ) is not None and not self._hl.bypass_noise(canonical_key(key)):
+                continue
+            if not looked:  # the monitored device, once per batch
+                looked = True
+                _running, task = self._monitor_task()
+                serial = getattr(
+                    getattr(task, "instance", None), "timeline_serial", None
+                )
+            queued.add(key)
+            privacy_call("queue_file", None, key, when, serial=serial or None)
+
+    def _has_file_hits(self) -> bool:
+        """Any file carries identity-profile values (cheap: the service's
+        flag, no per-file lookup).
+        """
+        return privacy_has_file_hits(privacy_service())
+
+    def _privacy_keeper(self):
+        """``keep(key)``: file ``key`` holds identity-profile values and
+        stands alone (never hidden by a rule, grouped or folded), or None
+        while no file has any (one flag check, no per-row lookup).
+        """
+        return self._key_has_privacy if self._has_file_hits() else None
+
+    def _key_has_privacy(self, key: str) -> bool:
+        """File ``key`` carries identity-profile values (cached provider
+        lookup, keyed by canonical path).
+        """
+        provider = privacy_annotations()
+        if provider is None:
+            return False
+        try:
+            return bool(provider.file_tags(canonical_key(key)))
+        except Exception:
+            return False
+
     def _protected_key(self, key: str) -> bool:
-        """A row the cap never drops: watched (★) or AI-highlighted."""
+        """A row the cap never drops: watched (★), AI-highlighted or
+        holding identity-profile values.
+        """
         wl = self._watchlist_or_none()
         if wl is not None and wl.watched_by(key) is not None:
             return True
-        return bool(self._hl.lookup(canonical_key(key)))
+        if self._hl.lookup(canonical_key(key)):
+            return True
+        return self._has_file_hits() and self._key_has_privacy(key)
 
     def _notice_cap(self) -> None:
         """The first rows dropped at ``tui.monitor_max_lines``: say so once."""
@@ -1836,6 +1928,10 @@ class FilesPanel(Widget):
         hidden: dict[str, int] = {}
         grouping = not (self.activity.show_all or self._hl.filter_id())
         plain: list[_Row] = []
+        # A file holding profile values stands alone: never hidden by a rule
+        # nor folded into a group (one flag check when nothing was found).
+        ident = self._privacy_keeper() or (lambda _key: False)
+
         if wl is not None:
             for path in wl.rows:
                 pinned[path] = _Row(key=path, watched=path, dim=segment is not None)
@@ -1871,7 +1967,11 @@ class FilesPanel(Widget):
             if not self._matches(row):
                 continue
             reason = self.activity.hide_reason(act, segment)
-            if reason is not None and not self._hl.bypass_noise(canonical_key(key)):
+            if (
+                reason is not None
+                and not self._hl.bypass_noise(canonical_key(key))
+                and not ident(key)
+            ):
                 hidden[reason] = hidden.get(reason, 0) + 1
                 continue
             plain.append(row)
@@ -1889,8 +1989,12 @@ class FilesPanel(Widget):
         rest: list[_Row] = []
         auto_min = self.activity.auto_group_min if grouping else 0
         candidates: list[_Row] = []
+        ident = self._privacy_keeper() or (lambda _key: False)
         for row in plain:
             key = row.key
+            if grouping and ident(key):
+                rest.append(row)  # profile values: never in a group
+                continue
             folder = self.activity.rules.group_of(key) if grouping else None
             if folder is not None:
                 groups.setdefault(folder, []).append(row)
@@ -1927,7 +2031,7 @@ class FilesPanel(Widget):
             return self._change_rows()
         pinned, plain, grouping = self._shown_files()
         if grouping:
-            plain = self._fold_atomic_renames(plain, pinned)
+            plain = self._fold_atomic_renames(plain, pinned, self._privacy_keeper())
         groups, rest, auto = self._grouped(plain, grouping)
         for folder, members in groups.items():
             rest.append(self._group_row(folder, members, auto=folder in auto))
@@ -2310,13 +2414,14 @@ class FilesPanel(Widget):
         return all(self.activity.category_mode(c) == "verbose" for c in stats.ops)
 
     def _fold_atomic_renames(
-        self, plain: list[_Row], pinned: dict[str, _Row]
+        self, plain: list[_Row], pinned: dict[str, _Row], keep=None
     ) -> list[_Row]:
         """Fold each atomic write's temp file into its final file's row
         (``atomic_rename_target``): one row per write instead of two.
 
         Only shown rows fold (both sides passed the filters and rules); an
-        AI-highlighted temp file keeps its row. The final file's row shows
+        AI-highlighted temp file keeps its row, as does one ``keep(key)``
+        names (a file holding identity-profile values). The final file's row shows
         the summed ops and counts; its Inspector names the temp file and its
         Events keep the rename. Display only: the activity is untouched.
         """
@@ -2332,6 +2437,7 @@ class FilesPanel(Widget):
                 or dest is row
                 or row.stats is None
                 or self._hl.lookup(canonical_key(row.key))
+                or (keep is not None and keep(row.key))
             ):
                 out.append(row)
                 continue
@@ -2525,15 +2631,19 @@ class FilesPanel(Widget):
         return Text(file_type.word or file_type.kind, style=style, no_wrap=True)
 
     def _privacy_column(self, width: int, path_width: int) -> bool:
+        """The Identity column: only once a file carries profile values
+        (before that the caption says ``identity: none found yet`` etc.).
+        """
         if width < PRIVACY_COLUMN_MIN_WIDTH or path_width - (_W_IDENT + 2) < 24:
             return False
-        service = privacy_service()
-        try:
-            return bool(
-                service is not None and (service.is_active or privacy_has_hits(service))
-            )
-        except Exception:
-            return False
+        return self._has_file_hits()
+
+    def _privacy_caption(self, running: bool) -> str | None:
+        """The caption's dim words about the privacy scan, or None."""
+        word = privacy_caption_word(
+            privacy_service(), files=True, monitor_running=running
+        )
+        return f"[{_c('dim')}]{word}[/]" if word else None
 
     def _privacy_tags(self, row: _Row) -> list:
         if row.group is not None or row.pattern:
@@ -3513,6 +3623,9 @@ class FilesPanel(Widget):
                 and not (watching and not running)
             ):
                 parts = []
+            ident = self._privacy_caption(running)
+            if ident:
+                parts.append((self._COUNT, ident))
             # What the monitor records: scope, following, lost events, how to
             # stop -- and "blind" instead of LIVE once it records nothing.
             watch = self._monitor_watch() if running else None
@@ -3764,7 +3877,10 @@ class FilesPanel(Widget):
             self.table.move_cursor(row=self.table.get_row_index(row.rid), animate=False)
         except Exception:
             pass
-        if version:
+        # A privacy hit in a quick-look copy (``quicklook:<sha12>``) names
+        # no version: its Content tab shows that copy.
+        look = bool(version and version.startswith("quicklook:"))
+        if version and not look:
             file_inspect.state_for(path).selected = version
         ms = self._main_screen()
         if ms is None:
@@ -3775,8 +3891,9 @@ class FilesPanel(Widget):
 
             inspector = ms.query_one("#inspector", Inspector)
             names = [name for name, _sections in inspector.content.tabs]
-            if "Versions" in names:
-                inspector.select_tab(names.index("Versions"))
+            tab = "Content" if look and "Content" in names else "Versions"
+            if tab in names:
+                inspector.select_tab(names.index(tab))
         except Exception:
             pass
         return True
@@ -4010,8 +4127,9 @@ class FilesPanel(Widget):
         act = self.activity.paths.get(path)
         watched = wl.watched_by(path) if wl is not None else None
         if act is None and watched is None:
-            # An unstarred file the identity profile's auto-watch pulled, or
-            # one with a quick-look copy (V on a path the list never showed).
+            # An unstarred file with kept versions (unstarred since), or one
+            # with a quick-look copy (V on a path the list never showed, or
+            # the privacy scan's copy of a file with profile values).
             if self._has_versions(path) or watchlist_store.quicklook_file(path):
                 return _Row(key=path)
             return None
@@ -4194,8 +4312,9 @@ class FilesPanel(Widget):
     def _unpulled_text(self, row: _Row) -> Text | None:
         """Why a row has no versions (not watched / a pattern), else None.
 
-        A file with kept versions shows them whether or not it is starred:
-        the identity profile's auto-watch pulls unstarred app files.
+        A file with kept versions shows them whether or not it is starred
+        (unstarred after its pulls). The privacy scan keeps no versions:
+        its hit copy is the file's quick look (Content tab).
         """
         wl = self._watchlist_or_none()
         if wl is not None and row.key in wl.rows:

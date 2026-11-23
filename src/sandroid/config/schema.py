@@ -1667,6 +1667,22 @@ class IdentityConfig(BaseModel):
         default="ask",
         description="Framework restart for SSAID/locale/model: ask, always, never",
     )
+    scan: Literal["auto", "manual"] = Field(
+        default="auto",
+        description=(
+            "Privacy scan: auto (scan flows and files as they come) or manual "
+            "(nothing is scanned live; Scan now in the Identity lens scans "
+            "what was missed; your own quick looks are still scanned)"
+        ),
+    )
+    scan_files: bool = Field(
+        default=True,
+        description=(
+            "Privacy scan of the files the file monitor sees being written "
+            "(a quick-look-style copy, never a version; only files the Files "
+            "lens shows)"
+        ),
+    )
 
 
 class WorldConfig(BaseModel):

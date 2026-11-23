@@ -2,8 +2,9 @@
 
 Every pull of a device file into the session's evidence goes through here:
 the Files lens watch pulls (``u``/``U``, auto-pull on change, first version,
-session start, privacy auto-watch), Rewind's role pulls, the quick look
-(``v``) and the AI tools (``get_file_diff``; later ``read_device_files``).
+session start), Rewind's role pulls, the quick look (``v``), the AI tools
+(``get_file_diff``, ``read_device_files``) and the privacy scan's probes of
+files the monitor saw being written (:func:`pull_privacy_probe`).
 
 :func:`pull_version` keeps a new version of a watched file
 (``files/<package>/<path>/vNNN_HH-MM-SS/`` with ``acquisition.json``,
@@ -13,7 +14,15 @@ equal the newest version's. :func:`pull_quicklook` replaces the file's one
 quick-look copy. Both write a ``files/pull`` (or ``files/check``)
 session-timeline line, identify the file type (``file_inspect.identify``)
 and fire the pull signal (:func:`watchlist_store.notify_pull`) so the Files
-lens updates its row, whoever pulled.
+lens updates its row, whoever pulled. Every successful quick look is also
+handed to the privacy scan (``privacy_scan.submit_quicklook``), which scans
+its own hard-linked copy, never the shared one the next look replaces.
+
+:func:`pull_privacy_probe` is the privacy scan's lightweight pull: device
+facts first (unchanged content and oversized files are not pulled), then a
+copy into a private folder the caller owns; no version, no quick-look copy,
+no timeline line, no pull signal (the scan promotes a copy with profile
+values to the quick-look copy itself).
 
 The device is reached through a :class:`PullAccess` (pull one file, stat +
 sha256sum, folder test, clock sample, serial): the Files lens builds one
@@ -32,13 +41,13 @@ import shlex
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from sandroid.core import file_inspect, watchlist_store
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -56,8 +65,13 @@ KIND_ABSENT = "absent"
 KIND_QUICKLOOK = "quicklook"  #: the quick-look copy was replaced
 KIND_ERROR = "error"  #: the pull failed (nothing kept)
 
-#: Pulls Sandroid starts on its own (auto-pull on change, privacy
-#: auto-watch, session-start baseline). A file such a pull no longer finds
+#: Outcome kinds of :func:`pull_privacy_probe` (besides ``absent`` / ``error``).
+PROBE_PULLED = "pulled"  #: copied into the caller's folder
+PROBE_UNCHANGED = "unchanged"  #: the device content was already scanned
+PROBE_TOO_BIG = "too-big"  #: the file (+ -wal/-journal) is over the cap
+
+#: Pulls Sandroid starts on its own (auto-pull on change, the privacy
+#: scan, session-start baseline). A file such a pull no longer finds
 #: (an atomic write's ``.bak`` / ``.tmp``, a file deleted or renamed away
 #: within the quiet period) is a fact, not a failure: a ``KIND_ABSENT``
 #: outcome and no timeline line. A pull someone asked for (``manual``,
@@ -1138,6 +1152,11 @@ def _pull_quicklook_locked(
         _resolve_mark(active_mark, now), clock, serial, actor=actor,
     )  # fmt: skip
     kept = watchlist_store.keep_quicklook(path, staging, record)
+    # Under the quick-look lock: the scan links the copy before the next
+    # look can replace it (never raises, never blocks on the scan).
+    from sandroid.services.privacy_scan import submit_quicklook
+
+    submit_quicklook(path, kept, record)
     seq = timeline_pull(
         path, trigger, ok=True, version=kept, file_set=record["set"], actor=actor,
         dev=serial,
@@ -1158,6 +1177,171 @@ def _pull_quicklook_locked(
     )
 
 
+# ---------------------------------------------------------------------------
+# privacy probe (the privacy scan's pull of a file the monitor saw written)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ProbeResult:
+    """What one :func:`pull_privacy_probe` did.
+
+    Attributes:
+        path: The device path.
+        kind: ``pulled`` / ``unchanged`` / ``too-big`` (see the ``PROBE_*``
+            constants), ``absent`` (gone from the device) or ``error``.
+        digest: Combined sha256 of the file set (``watchlist_store.set_sha256``
+            over the file and its ``-wal`` / ``-journal``): of the local copy
+            when pulled, else of the device's members (``None``: unknown).
+        size: Bytes of the set (the device's sizes before a pull, the copy's
+            after).
+        members: The pulled local files, main file first (``pulled``).
+        record: The ``acquisition.json`` record of the copy (``pulled``;
+            ``trigger: "privacy"``, ``actor: "sandroid"``), not written.
+        serial: The device pulled from.
+        detail: Plain words for a skip or a failure.
+    """
+
+    path: str
+    kind: str
+    digest: str | None = None
+    size: int | None = None
+    members: list[Path] = field(default_factory=list)
+    record: dict | None = field(default=None, repr=False)
+    serial: str | None = None
+    detail: str | None = None
+
+
+def pull_privacy_probe(
+    path: str,
+    dest: Path,
+    access: PullAccess | None = None,
+    *,
+    seen: Callable[[str], bool] | None = None,
+    cap: int | None = None,
+    event_time: datetime | None = None,
+) -> ProbeResult:
+    """Copy ``path`` (+ ``-wal``/``-journal``) into ``dest`` for the privacy
+    scan, unless its content was already scanned or it is too big.
+
+    Device facts (stat + sha256sum of the file and its companions, one adb
+    call) come first: when the device's set digest is one ``seen`` knows,
+    nothing is pulled (``unchanged``; a ``-wal``-only write changes the
+    digest, so it is pulled); when the set is bigger than ``cap`` bytes,
+    neither (``too-big``). A file gone from the device (an atomic write's
+    ``.tmp``) is ``absent`` and quiet: no warning, no timeline line. The
+    reads count as Sandroid's own (``_note_own_reads``), so the monitor
+    does not report them as app activity.
+
+    Nothing here keeps anything: no version, no quick-look copy, no
+    timeline line, no pull signal. ``dest`` belongs to the caller (created;
+    on any outcome but ``pulled`` it is left empty). Never raises.
+
+    Args:
+        path: Device path (canonical).
+        dest: The private folder to copy into.
+        access: How to reach the device (default: :func:`default_access`;
+            run inside ``Adb.targeting(serial)`` to pin the device).
+        seen: ``set digest -> bool``: that content was already scanned.
+        cap: Most bytes of the set to pull (``None``: no cap).
+        event_time: When the write was seen (the record's
+            ``trigger_event_at``).
+    """
+    access = access or default_access()
+    t0 = time.time()
+    serial = _serial(access)
+    try:
+        return _probe(path, Path(dest), access, serial, seen, cap, event_time)
+    except Exception as exc:
+        logger.debug(f"Privacy probe of {path} failed", exc_info=True)
+        return ProbeResult(path, KIND_ERROR, serial=serial, detail=str(exc))
+    finally:
+        _note_own_reads(path, serial, t0)
+
+
+def _probe(
+    path: str,
+    dest: Path,
+    access: PullAccess,
+    serial: str | None,
+    seen: Callable[[str], bool] | None,
+    cap: int | None,
+    event_time: datetime | None,
+) -> ProbeResult:
+    from sandroid.core.adb_utils import quiet_adb_warnings
+
+    basename = os.path.basename(path.rstrip("/")) or "pulled_file"
+    companions = [f"{path}{s}" for s in SQLITE_COMPANIONS]
+    device = access.facts([path, *companions])
+    if device and path not in device:
+        return ProbeResult(path, KIND_ABSENT, serial=serial, detail=NOT_ON_DEVICE)
+    device_set = device_set_of(path, basename, device)
+    digest = watchlist_store.set_sha256(device_set) if device_set else None
+    sizes = [
+        entry.get("size")
+        for p in (path, *companions)
+        if isinstance(entry := device.get(p), dict)
+    ]
+    size = sum(s for s in sizes if isinstance(s, int)) if sizes else None
+    if digest is not None and seen is not None and seen(digest):
+        return ProbeResult(path, PROBE_UNCHANGED, digest, size, serial=serial)
+    if cap is not None and size is not None and size > cap:
+        return ProbeResult(
+            path, PROBE_TOO_BIG, digest, size, serial=serial,
+            detail=f"{size} bytes, over the {cap} byte cap; not pulled",
+        )  # fmt: skip
+    stop = _stopped(access)
+    if stop:
+        return ProbeResult(path, KIND_ERROR, serial=serial, detail=stop)
+    dest.mkdir(parents=True, exist_ok=True)
+    main = dest / basename
+    clock = access.clock()
+    with quiet_adb_warnings():  # a file gone again is expected here
+        result = access.pull_file(path, str(main))
+    if not result.success:
+        error = result.error or "Pull failed"
+        _clear_dir(dest)
+        if _not_on_device(error, path, device):
+            return ProbeResult(path, KIND_ABSENT, serial=serial, detail=NOT_ON_DEVICE)
+        logger.debug(f"Privacy probe: pulling {path} failed: {error}")
+        return ProbeResult(path, KIND_ERROR, serial=serial, detail=error)
+    if not main.is_file():  # a folder (adb pull copies the tree): not a file
+        _clear_dir(dest)
+        return ProbeResult(
+            path, KIND_ERROR, serial=serial, detail="a folder, not a file"
+        )
+    pulled = _pull_companions(access, path, main, device)
+    now = datetime.now()
+    record = acquisition_record(
+        path, dest, basename, device, pulled, now, "privacy", event_time,
+        _resolve_mark(None, event_time or now), clock, serial, actor="sandroid",
+    )  # fmt: skip
+    file_set = record["set"]
+    members = [main, *(Path(f"{main}{c[len(path) :]}") for c in pulled)]
+    return ProbeResult(
+        path,
+        PROBE_PULLED,
+        file_set.get("local_sha256") or digest,
+        file_set.get("size"),
+        members=[m for m in members if m.is_file()],
+        record=record,
+        serial=serial,
+    )
+
+
+def _clear_dir(directory: Path) -> None:
+    """Empty ``directory`` (a failed probe leaves nothing behind)."""
+    import shutil
+
+    if directory.is_dir():
+        for child in directory.iterdir():
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    child.unlink()
+
+
 __all__ = [
     "AUTOMATIC_TRIGGERS",
     "BYTES_ONLY_DETAIL",
@@ -1167,7 +1351,11 @@ __all__ = [
     "KIND_QUICKLOOK",
     "KIND_VERSION",
     "NOT_ON_DEVICE",
+    "PROBE_PULLED",
+    "PROBE_TOO_BIG",
+    "PROBE_UNCHANGED",
     "SQLITE_COMPANIONS",
+    "ProbeResult",
     "PullAccess",
     "PullOutcome",
     "acquisition_record",
@@ -1180,6 +1368,7 @@ __all__ = [
     "device_stat",
     "mark_of",
     "parse_device_facts",
+    "pull_privacy_probe",
     "pull_quicklook",
     "pull_version",
     "session_mark_at",

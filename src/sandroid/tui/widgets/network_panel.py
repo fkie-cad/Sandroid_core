@@ -51,8 +51,10 @@ every filter that hides its flow and says which (for the view only).
 Identity profile values (:mod:`sandroid.services.privacy_scan`): a flow that
 carries a seeded value gets a faint warn-tinted row and, from 100 columns, an
 Identity column naming the values in words (``Ad ID, GPS``; third party in
-the warn colour, first party in the accent colour; shown whenever identity
-mode is on, the scan has markers or hits are loaded); ``!`` only filters the
+the warn colour, first party in the accent colour; shown once flows with
+hits are loaded -- before that, with a profile active, the caption says
+``identity: none found yet``, or ``identity: paused`` while the scan is
+manual); ``!`` only filters the
 rows to those flows, ``/`` matches the value names too, and the Inspector gains an Identity
 tab (where, how encoded, to whom, how sure, the matched text highlighted).
 Hits the scanner finds later re-mark rows already drawn (at most once a
@@ -1389,14 +1391,81 @@ def privacy_has_hits(service: Any) -> bool:
     return bool(service.hits())
 
 
-def identity_mode_on() -> bool:
-    """The ``[identity]`` mode is ``profile`` (in-memory config, no I/O)."""
+def _service_flag(service: Any, name: str) -> bool:
+    """``service.<name>()`` as a bool (False when missing or failing); an
+    older service without the per-kind hit flag falls back to ``has_hits``.
+    """
+    if service is None:
+        return False
     try:
-        from sandroid.config import get_config
-
-        return get_config().identity.mode == "profile"
+        flag = getattr(service, name, None)
+        if flag is None:
+            return privacy_has_hits(service)
+        return bool(flag())
     except Exception:
         return False
+
+
+def privacy_has_flow_hits(service: Any) -> bool:
+    """Hit records from flows are loaded (the Network Identity column)."""
+    return _service_flag(service, "has_flow_hits")
+
+
+def privacy_has_file_hits(service: Any) -> bool:
+    """Hit records from files are loaded (the Files Identity column)."""
+    return _service_flag(service, "has_file_hits")
+
+
+def privacy_call(name: str, default: Any, *args: Any, **kwargs: Any) -> Any:
+    """A module-level ``privacy_scan`` function (``wants_file_scan``,
+    ``scan_mode``, ``queue_file`` ...), ``default`` when it is missing or
+    fails. Never raises.
+    """
+    try:
+        from sandroid.services import privacy_scan
+
+        fn = getattr(privacy_scan, name, None)
+        return default if fn is None else fn(*args, **kwargs)
+    except Exception:
+        logger.debug(f"privacy_scan.{name} failed", exc_info=True)
+        return default
+
+
+def privacy_scan_paused() -> bool:
+    """The live scan is off (``identity.scan = "manual"``)."""
+    return privacy_call("scan_mode", "auto") == "manual"
+
+
+def privacy_caption_word(
+    service: Any, *, files: bool = False, monitor_running: bool = True
+) -> str | None:
+    """The lens caption's words about the scan when there is no Identity
+    column to say it, or ``None`` (no profile active, or nothing to say).
+
+    ``identity: paused`` (manual scan), Files only ``identity: 3 queued``
+    and ``identity: files need the monitor``, else ``identity: none found
+    yet`` while the lens's kind of hit (flows / files) is missing.
+    """
+    if service is None:
+        return None
+    try:
+        if not service.is_active:
+            return None
+    except Exception:
+        return None
+    if privacy_scan_paused():
+        return "identity: paused"
+    hits = privacy_has_file_hits(service) if files else privacy_has_flow_hits(service)
+    if files:
+        try:
+            queued = int(getattr(service, "pending_files", lambda: 0)() or 0)
+        except Exception:
+            queued = 0
+        if queued > 0:
+            return f"identity: {queued} queued"
+        if not hits and not monitor_running and privacy_call("wants_file_scan", False):
+            return "identity: files need the monitor"
+    return None if hits else "identity: none found yet"
 
 
 def privacy_annotations() -> Any | None:
@@ -3152,9 +3221,10 @@ class NetworkPanel(Widget):
     #
     # Flows carrying values of the active identity profile get a faint warn
     # tint (FlowTable, through the shared row annotations), an Identity
-    # column (from PRIVACY_COLUMN_MIN_WIDTH, while identity mode is on, the
-    # scan has markers or hits are loaded; the poll tick adds it when that
-    # changes later) and an Identity Inspector tab. ``!`` only filters rows.
+    # column (from PRIVACY_COLUMN_MIN_WIDTH, once flow hits are loaded; the
+    # poll tick and the AnnotationFeed add it when the first one arrives;
+    # until then the caption says "identity: none found yet" / "paused")
+    # and an Identity Inspector tab. ``!`` only filters rows.
     # Hits found later (the scan worker) redraw rows already drawn through
     # an AnnotationFeed (UI redraw at most once a second).
 
@@ -3237,18 +3307,11 @@ class NetworkPanel(Widget):
         self.app.push_screen(NetworkMethodModal())
 
     def _privacy_wanted(self) -> bool:
-        """Identity mode is on, the scan has markers or hits are loaded (the
-        Identity column has a use). Independent of the ``!`` row filter.
+        """Flow hits are loaded (the Identity column has something to say;
+        before that the caption says ``identity: none found yet``).
+        Independent of the ``!`` row filter.
         """
-        service = privacy_service()
-        if service is None:
-            return False
-        try:
-            if service.is_active or privacy_has_hits(service):
-                return True
-        except Exception:
-            return False
-        return identity_mode_on()
+        return privacy_has_flow_hits(privacy_service())
 
     def _sync_privacy_column(self) -> None:
         """Add or drop the Identity column when its use changed (markers
@@ -3321,6 +3384,9 @@ class NetworkPanel(Widget):
             parts.append("!: profile values only")
         elif n := self._profile_rows():
             parts.append(f"{n} carry profile values")
+        word = privacy_caption_word(privacy_service())
+        if word:
+            parts.append(f"[{lens_palette().dim}]{word}[/]")
         return parts
 
     def _identity_tabs(self, row: FlowRow) -> list:

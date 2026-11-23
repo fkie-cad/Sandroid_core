@@ -442,6 +442,25 @@ by changes first. The exact event counts are in the Inspector.
   yet gets its first version (as with ``u``). Shift+``V`` asks for a
   device path (one file, no ``*``) and looks at it the same way, also when
   the file is not in the list. Each look is a ``files/pull`` timeline line.
+  Every quick look is scanned for identity-profile values too.
+- **Identity profile** (see :ref:`identity-lens`): with a profile active,
+  the privacy scan follows the file monitor. Each write the monitor reports
+  for a file this table shows is scanned about 1.5 s after the writes go
+  quiet: files hidden by a path rule (unless the AI filter shows them),
+  open-only rows and the OS folders (``/proc``, ``/sys``, ``/dev``,
+  ``/system`` ..., also with ``N`` on) are not, and ★ files are scanned
+  through their kept versions instead. Sandroid pulls its own copy, which
+  is never a version: without a hit it is deleted, with a hit it becomes
+  the file's quick-look copy, so the Content tab shows the values
+  highlighted. Unstarred files get no versions or diffs from the scan;
+  star them for a history. A file holding profile values gets a faint warn
+  tint, is never hidden by a rule, folded into a group or dropped at the row
+  limit, and the **Identity** column (from 100 columns wide) names the
+  values -- the column appears once any file has a hit. Until then the
+  caption says it in dim words: ``identity: none found yet``,
+  ``identity: 3 queued`` (waiting to be scanned), ``identity: paused`` (the
+  scan is manual, ``A`` in the Identity lens) or ``identity: files need the
+  monitor`` (``o`` starts it). Without a profile the caption says nothing.
 - ``u`` pulls the row and diffs it against the previous pull, Shift+``U``
   pulls every watched file. With ``tui.auto_pull_on_change`` (default on)
   a write the monitor reports for a ★ file pulls it ~1.5 s after the last
@@ -901,6 +920,8 @@ interval, both mask switches and the Tracking capture settings (helper
 mode, screenshots before/after taps and on screen changes, marked copies of
 those screenshots, text capture, gesture thresholds).
 
+.. _identity-lens:
+
 Identity (6)
 ~~~~~~~~~~~~
 
@@ -916,8 +937,21 @@ now and how it is applied. A value that was found gets a tinted row.
 (time, where, how it was encoded, confidence, the snippet; ``{`` / ``}``
 pick a hit, ``J`` jumps to it in the Network, Files or Timeline lens) and
 *Value* the profile value, the apply mechanism and the value before the
-apply. In the Network lens ``!`` shows only the flows that carry a profile
+apply. A hit in the privacy scan's own copy of a file reads ``quick look``
+(it is the file's quick-look copy, not a version; ``J`` opens its Content
+tab). In the Network lens ``!`` shows only the flows that carry a profile
 value.
+
+The scan runs automatically by default (``identity.scan = "auto"``): every
+flow and every file the monitor sees written (see the Files lens above;
+``identity.scan_files`` turns the file part off) is scanned. ``A`` turns
+the automatic scan off: the header then says ``PRIVACY paused``, nothing
+is scanned live, and the Network and Files captions say ``identity:
+paused``; explicit quick looks (``v``) are still scanned. ``N`` scans now:
+the session's flows and kept files again, plus the spotlight app's data
+(in the background). The Network and Files lenses show their **Identity**
+column only once flows / files with hits exist; before that, with a profile
+active, the caption says ``identity: none found yet``.
 
 =================  ==========================================================
 Key (Identity)     Action
@@ -928,6 +962,8 @@ Key (Identity)     Action
 ``R``              Regenerate values
 ``I`` / ``X``      Import / export a profile
 ``M``              Identity mode on/off (``identity.mode``)
+``A``              Auto scan on/off (``identity.scan``: auto / manual)
+``N``              Scan now (the session's flows and files, the app's data)
 ``J`` / ``/``      Jump to the selected hit's source / filter rows
 =================  ==========================================================
 

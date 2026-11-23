@@ -428,7 +428,10 @@ def discard_current(path: str) -> None:
 # ``<session results>/quicklook/<owner>/<relative path>/`` holds the file,
 # its pulled ``-wal``/``-journal`` and ``acquisition.json`` (the same record
 # a watch version gets, ``trigger: "quicklook"``). Kept beside ``files/`` and
-# never inside it, so a quick look is never mistaken for a version.
+# never inside it, so a quick look is never mistaken for a version. The
+# privacy scan's probe of a monitor write that found profile values becomes
+# the copy too (``trigger: "privacy"``, through :func:`quicklook_staging` +
+# :func:`keep_quicklook` under the same ``pull_lock("quicklook:<path>")``).
 
 _QUICKLOOK_INCOMING = ".~incoming"
 

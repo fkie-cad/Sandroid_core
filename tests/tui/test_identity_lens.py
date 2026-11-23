@@ -257,6 +257,7 @@ class FakePrivacy:
         self.active = True
         self.found = 0
         self.total = 12
+        self.rescans: list = []
 
     def summary(self):
         return PrivacySummary(
@@ -279,6 +280,14 @@ class FakePrivacy:
             self.listeners.remove(cb)
 
     def attach_identity(self):
+        return True
+
+    @property
+    def is_active(self) -> bool:
+        return self.active
+
+    def rescan(self, serial=None, package=None) -> bool:
+        self.rescans.append((serial, package))
         return True
 
 
@@ -1557,3 +1566,71 @@ async def test_apply_notice_and_header_say_what_is_pending(fakes) -> None:
         fakes.privacy.found = 2
         header.refresh_privacy_state()
         assert header.privacy_text == "PRIVACY 2/12 found, 3 pending until restarts"
+
+
+# --------------------------------------------------------------------------
+# the privacy scan: A auto scan on / off, N scan now, PRIVACY paused
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def scan_mode(monkeypatch):
+    """``privacy_scan.scan_mode`` / ``set_scan_mode`` over one variable."""
+    state = SimpleNamespace(mode="auto", writes=[])
+
+    def set_mode(mode: str) -> None:
+        state.writes.append(mode)
+        state.mode = mode
+
+    monkeypatch.setattr(privacy_mod, "scan_mode", lambda: state.mode, raising=False)
+    monkeypatch.setattr(privacy_mod, "set_scan_mode", set_mode, raising=False)
+    return state
+
+
+def test_header_says_paused_while_the_scan_is_manual(fakes, scan_mode) -> None:
+    fakes.privacy.found = 3
+    assert il.privacy_indicator() == ("PRIVACY 3/12 found", "found")
+    scan_mode.mode = "manual"
+    assert il.privacy_indicator() == ("PRIVACY paused", "")
+    fakes.privacy.active = False  # no profile: no piece at all
+    assert il.privacy_indicator() == (None, "")
+
+
+async def test_A_toggles_the_auto_scan_and_N_scans_now(fakes, scan_mode) -> None:
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        lens = await _open_lens(app, pilot)
+        header = app.screen.query_one("#shell-header")
+        lens.focus()
+        await pilot.press("A")
+        await settle(pilot)
+        assert scan_mode.writes == ["manual"]
+        assert any("Auto scan off" in m for m in _messages(app))
+        await until(pilot, lambda: header.privacy_text == "PRIVACY paused")
+        await pilot.press("A")
+        await settle(pilot)
+        assert scan_mode.writes == ["manual", "auto"]
+        assert any("Auto scan on" in m for m in _messages(app))
+        await until(pilot, lambda: header.privacy_text != "PRIVACY paused")
+        await pilot.press("N")
+        await settle(pilot)
+        assert fakes.privacy.rescans == [(SERIAL, PKG)]
+        assert any("Scanning" in m for m in _messages(app))
+        fakes.privacy.active = False
+        await pilot.press("N")
+        await settle(pilot)
+        assert len(fakes.privacy.rescans) == 1
+        assert any("No identity profile is active" in m for m in _messages(app))
+
+
+def test_a_quick_look_hit_reads_quick_look_not_a_version() -> None:
+    look = _hit("android_id", "stored", source={
+        "type": "file", "device_path": "/data/data/x/files/a.txt",
+        "member": "a.txt", "version": "quicklook:0123456789ab",
+    })  # fmt: skip
+    assert il.where_words(look) == "a.txt, quick look"
+    kept = _hit("android_id", "stored", source={
+        "type": "file", "device_path": "/data/data/x/files/a.txt",
+        "member": "a.txt", "version": "v002_10-41-02",
+    })  # fmt: skip
+    assert il.where_words(kept) == "a.txt, version v002_10-41-02"

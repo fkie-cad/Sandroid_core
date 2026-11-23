@@ -10,13 +10,33 @@ service looks for them wherever captured data lands:
   app-level gzip/zlib/zstd is unpacked up to 1 MiB).
 * **Files**: every pulled version of a watched file (main file plus its
   ``-wal``/``-journal``), and an end-of-run sweep of the app's data folders.
-  While a profile is active the app's ``shared_prefs``, ``databases`` and
-  ``no_backup`` folders are auto-watched for this session only.
+* **Monitor writes**: a file the file monitor sees being written, and the
+  Files lens shows, is handed to :func:`queue_file`. One serial daemon
+  worker (``privacy-pull``) probes the queue: after a quiet period, at most
+  once every :data:`FILE_SCAN_MIN_INTERVAL_S` per file and at most
+  :data:`FILE_SCAN_RATE` probes a second, it reads the device facts (stat +
+  sha256 of the file and its ``-wal``/``-journal``), skips content already
+  scanned (coverage key ``look:<path>@<set digest>``) and sets over
+  :data:`FILE_CAP`, and copies the rest into a private folder below
+  ``privacy/look/`` (:func:`sandroid.core.watch_pull.pull_privacy_probe`).
+  Without a hit the copy is deleted (a ledger line only); with a hit the
+  records are kept (``version: "quicklook:<sha12>"``) and the copy becomes
+  the file's quick-look copy, so the Content tab shows where the values
+  are. Never a version.
+* **Quick looks**: every quick look (``v``, the AI's) is scanned too, from
+  its own hard-linked copy below ``privacy/look/`` (never the shared one the
+  next look replaces), also in manual mode.
 * **Retro**: when the markers change, the session's existing flows and kept
   versions not yet scanned for that profile are scanned once. Under the same
   profile fingerprint a grown marker set (e.g. the per-app Android IDs an
   apply records) rescans the items already scanned, with the new or changed
   markers only (a delta pass); removed markers just stop being scanned.
+
+``identity.scan`` (:func:`scan_mode`) picks ``auto`` (the above, live) or
+``manual``: then no flow or monitor write is scanned live and markers or a
+session switch queue no retro pass; :meth:`PrivacyScanService.rescan` (the
+Identity lens's Scan now) runs the retro pass and an app-data sweep.
+``identity.scan_files`` turns the monitor-write scan off on its own.
 
 One daemon worker (``privacy-scan``) does every scan; callers only enqueue
 (``put_nowait``) and never wait. Results go to ``<timeline folder>/privacy/``:
@@ -55,6 +75,7 @@ import weakref
 import zlib
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
@@ -101,10 +122,16 @@ MAX_OFFSETS = 8
 #: Snippet context per side and the longest match shown (chars).
 SNIPPET_WIDTH = 28
 SNIPPET_MATCH_MAX = 64
-#: App folders auto-watched while a profile is active (session only).
-AUTO_WATCH_DIRS = ("shared_prefs/", "databases/", "no_backup/")
-#: Minimum seconds between two auto-watch pulls of one file.
-AUTO_WATCH_MIN_INTERVAL_S = 10.0
+#: Minimum seconds between two privacy probes of one file.
+FILE_SCAN_MIN_INTERVAL_S = 10.0
+#: Quiet seconds after a file's last write before it is probed.
+FILE_SCAN_QUIET_S = 1.5
+#: Privacy probes per second at most (all files together).
+FILE_SCAN_RATE = 2.0
+#: Folder below ``privacy/`` of the scan's own file copies.
+LOOK_DIR = "look"
+#: The ``version`` of a hit found in a quick-look-style copy.
+QUICKLOOK_PREFIX = "quicklook:"
 #: How long a Play waits for its end-of-run sweep before it seals the run
 #: report (the sweep goes on after a timeout).
 SWEEP_WAIT_S = 30.0
@@ -117,7 +144,7 @@ PRIO_FILE = 1
 PRIO_SWEEP = 2
 PRIO_RETRO = 3
 
-#: The auto-watch interval clock (tests replace it).
+#: The per-file probe interval clock (tests replace it).
 _clock: Callable[[], float] = time.monotonic
 
 _COMPANIONS = ("-wal", "-journal")
@@ -435,6 +462,48 @@ class _SweepDone(_Item):
 
     def key(self) -> str:
         return f"sweep-done:{self.root.name}"
+
+
+@dataclass
+class _LookItem(_Item):
+    """A quick-look-style copy of a device file: a privacy probe of a
+    monitor write (``promote``: a hit makes it the file's quick-look copy)
+    or a user / AI quick look (its own hard-linked copy).
+    """
+
+    device_path: str = ""
+    #: The private folder holding the copy (below ``privacy/look/``).
+    local_dir: Path = Path()
+    #: The copy's files, main file first.
+    members: list[Path] = field(default_factory=list)
+    #: Combined sha256 of the copied set (``watchlist_store.set_sha256``).
+    digest: str = ""
+    #: When the item happened (first write seen / the look's pull time).
+    t: float | None = None
+    #: The copy's ``acquisition.json`` record.
+    record: dict = field(default_factory=dict)
+    promote: bool = False
+    serial: str | None = None
+    package: str | None = None
+    #: The probe epoch it was queued in (a session switch drops older ones).
+    epoch: int = 0
+    #: Only a ledger line (``too-big``): nothing was copied.
+    skip: str | None = None
+    size: int | None = None
+
+    def key(self) -> str:
+        return f"look:{self.device_path}@{self.digest}"
+
+
+@dataclass
+class _Probe:
+    """A file waiting for its privacy probe."""
+
+    first: datetime
+    last: float
+    serial: str | None
+    epoch: int
+    not_before: float = 0.0
 
 
 @dataclass
@@ -767,6 +836,7 @@ class PrivacyScanService:
         folder_fn: Callable[[], Path | None] | None = None,
         flow_dir_fn: Callable[[], Path | None] | None = None,
         queue_max: int = QUEUE_MAX,
+        probe_access: Callable[[str], Any] | None = None,
     ) -> None:
         """Create the service (the worker starts with the first markers).
 
@@ -776,9 +846,13 @@ class PrivacyScanService:
             flow_dir_fn: The mitmproxy flow folder a retro scan reads
                 (default: the last one a flow came from, else the session's).
             queue_max: Queued items at most.
+            probe_access: ``serial -> PullAccess`` of a privacy probe
+                (default: :func:`sandroid.core.watch_pull.default_access`
+                inside ``Adb.targeting(serial)``).
         """
         self._folder_fn = folder_fn
         self._flow_dir_fn = flow_dir_fn
+        self._probe_access = probe_access
         self._lock = threading.RLock()
         self._queue: queue.PriorityQueue = queue.PriorityQueue(maxsize=queue_max)
         self._counter = itertools.count()
@@ -840,7 +914,19 @@ class PrivacyScanService:
         self.dropped = 0
         self._listeners: list[Callable[[HitRecord], None]] = []
         self._flow_dir: Path | None = None
+        # privacy probes (guarded by _probe_cond, never taken under _lock)
+        self._probe_cond = threading.Condition()
+        self._probes: dict[str, _Probe] = {}
+        self._probe_thread: threading.Thread | None = None
+        #: Bumped by a session switch: older probes and look items are dropped.
+        self._probe_epoch = 0
+        #: Probes taken from ``_probes`` whose scan has not finished, plus
+        #: queued quick-look scans.
+        self._looks_open = 0
+        self._probe_next_at = 0.0
         self._auto_pulls: dict[str, float] = {}
+        self._too_big: set[tuple[str, str | None]] = set()
+        self._look_ids = itertools.count(1)
         # summary counters (read without the lock)
         self._values_total = 0
         self._found_values: set[str] = set()
@@ -857,7 +943,8 @@ class PrivacyScanService:
         a retro scan of the session's flows and kept versions: items not yet
         scanned for ``fp`` get every marker, items scanned for it get only
         the markers they were not scanned for (a delta pass). The same
-        markers again queue nothing.
+        markers again queue nothing, and neither does manual scan mode
+        (:func:`scan_mode`; :meth:`rescan` does it then).
         """
         markers = list(markers or ())
         needles = build_needles(markers) if fp and markers else None
@@ -865,6 +952,7 @@ class PrivacyScanService:
             needles = None
         digests = frozenset(_marker_digest(m) for m in markers) if needles else None
         mset = _set_digest(digests) if digests is not None else None
+        auto = _auto_scan()
         with self._lock:
             changed = fp != self._fp or mset != self._mset
             self._fp = fp if needles is not None else None
@@ -885,7 +973,7 @@ class PrivacyScanService:
                 # markers: their novelty keys may resolve differently now.
                 self._rebuild_novelty()
             self._recount()
-            if needles is not None and fp and mset and changed:
+            if needles is not None and fp and mset and changed and auto:
                 self._retro_request = _RetroRequest(
                     needles, fp, self._marker_list, mset
                 )
@@ -1008,12 +1096,15 @@ class PrivacyScanService:
         return needles, fp, mset
 
     def submit_flow(self, rec: dict, flow_dir: Path, seq: int | None) -> None:
-        """Queue a logged flow (the ``NetFlowSource`` sink)."""
+        """Queue a logged flow (the ``NetFlowSource`` sink; not in manual
+        scan mode, where only the flow folder is remembered).
+        """
         if not isinstance(rec, dict) or rec.get("kind") == "tls" or not rec.get("id"):
             return
+        # Kept in manual mode too: a later retro pass (rescan) reads it.
         self._flow_dir = Path(flow_dir)
         snap = self._snapshot()
-        if snap is None:
+        if snap is None or not _auto_scan():
             return
         self._ensure_worker()
         self._put(
@@ -1141,35 +1232,336 @@ class PrivacyScanService:
             )
         self._put(PRIO_SWEEP, _SweepDone(snap[0], snap[1], now, root=out))
 
-    # -- auto-watch (session only, never persisted) ---------------------------
+    # -- monitor writes and quick looks (quick-look-style copies) -------------
 
-    def auto_watch_patterns(self, package: str | None) -> list[str]:
-        """The session-only watch patterns for ``package`` (empty: off)."""
-        if not package or not self.is_active:
-            return []
-        return [f"/data/data/{package}/{d}*" for d in AUTO_WATCH_DIRS]
+    def queue_file(
+        self,
+        path: str,
+        first_write: datetime | None = None,
+        *,
+        serial: str | None = None,
+    ) -> None:
+        """Queue a privacy probe of device file ``path`` (any thread, never
+        blocks; the module's :func:`queue_file` checks the settings first).
 
-    def auto_watch_covers(self, path: str, package: str | None) -> bool:
-        """``path`` is in an auto-watched folder of the monitored app."""
-        if not package or not self.is_active or path.endswith("-shm"):
-            return False
-        try:
-            from sandroid.core.watchlist_store import owner_and_relative
+        Pending paths are deduplicated: a further write re-arms the quiet
+        period (:data:`FILE_SCAN_QUIET_S`) and keeps the earliest
+        ``first_write`` (the hit records' ``t``). A ``-wal`` / ``-journal``
+        write counts for its database; ``-shm`` never counts. ``serial``: the
+        device to pull from (default: the adb target now).
+        """
+        if self._closed or not self.is_active or not path:
+            return
+        path = _main_path(_canonical(str(path)))
+        if path is None:
+            return
+        if serial is None:
+            try:
+                from sandroid.core.adb import Adb
 
-            owner, rel = owner_and_relative(path)
-        except Exception:
-            return False
-        return owner == package and rel.startswith(AUTO_WATCH_DIRS)
+                serial = Adb.get_target_device()
+            except Exception:
+                serial = None
+        if not serial:
+            return  # no device: nothing to pull from
+        when = first_write or datetime.now()
+        now = time.monotonic()
+        with self._probe_cond:
+            probe = self._probes.get(path)
+            if probe is None or probe.epoch != self._probe_epoch:
+                self._probes[path] = _Probe(when, now, serial, self._probe_epoch)
+            else:
+                probe.last = now
+                probe.serial = serial
+                if _naive(when) < _naive(probe.first):
+                    probe.first = when
+            self._probe_cond.notify_all()
+        self._ensure_probe_worker()
 
-    def auto_watch_delay(self, path: str) -> float:
-        """Seconds until ``path`` may be auto-pulled again; 0 claims the pull."""
+    def file_scan_delay(self, path: str) -> float:
+        """Seconds until ``path`` may be probed again; 0 claims the probe
+        (at most one every :data:`FILE_SCAN_MIN_INTERVAL_S`).
+        """
         now = _clock()
-        with self._lock:
+        with self._probe_cond:
             last = self._auto_pulls.get(path)
-            if last is not None and now - last < AUTO_WATCH_MIN_INTERVAL_S:
-                return AUTO_WATCH_MIN_INTERVAL_S - (now - last)
+            if last is not None and now - last < FILE_SCAN_MIN_INTERVAL_S:
+                return FILE_SCAN_MIN_INTERVAL_S - (now - last)
             self._auto_pulls[path] = now
         return 0.0
+
+    def pending_files(self) -> int:
+        """Files queued for a privacy probe or whose copy is being scanned
+        (cheap: no I/O).
+        """
+        with self._probe_cond:
+            return len(self._probes) + self._looks_open
+
+    def submit_look(self, path: str, copy_dir: Path, record: dict | None) -> None:
+        """Scan a just-taken quick look (``v``, the AI's) from its own copy.
+
+        The copy's files are hard-linked (else copied) into a private folder
+        below ``privacy/look/`` on the calling thread, so the scan never
+        reads the shared copy the next look replaces. Scanned in manual mode
+        too (the file is on the host already); content already scanned for
+        the active markers is not scanned again. Never raises.
+        """
+        try:
+            self._submit_look(path, Path(copy_dir), dict(record or {}))
+        except Exception:
+            logger.debug("privacy scan: quick look not queued", exc_info=True)
+
+    def _submit_look(self, path: str, copy_dir: Path, record: dict) -> None:
+        from sandroid.core import watchlist_store as store
+
+        snap = self._snapshot()
+        if snap is None:
+            return
+        path = _canonical(path)
+        main = store.version_file(copy_dir, path)
+        files = [main, *(Path(f"{main}{c}") for c in _COMPANIONS)]
+        files = [f for f in files if f.is_file()]
+        if not files:
+            return
+        digest = (record.get("set") or {}).get("local_sha256") or _set_digest_of(files)
+        if not digest or self._look_done(path, digest, snap[1], snap[2]):
+            return
+        dest = self._look_folder(path)
+        if dest is None:
+            return
+        members = []
+        for file in files:
+            target = dest / file.name
+            try:
+                os.link(file, target)
+            except OSError:
+                import shutil
+
+                shutil.copy2(file, target)
+            members.append(target)
+        stamp = record.get("pulled_at")
+        self._queue_look(
+            _LookItem(
+                snap[0],
+                snap[1],
+                time.monotonic(),
+                mset=snap[2],
+                device_path=path,
+                local_dir=dest,
+                members=members,
+                digest=str(digest),
+                t=_epoch(stamp) or time.time(),
+                record=record,
+                promote=False,
+                serial=record.get("serial"),
+                package=_package_of(path),
+                epoch=self._probe_epoch,
+            )
+        )
+
+    def rescan(self, serial: str | None = None, package: str | None = None) -> bool:
+        """Scan now (the Identity lens's ``C``, for manual mode): the retro
+        pass over the session's flows and kept versions not yet scanned for
+        the active markers, plus an app-data sweep of ``package`` (default:
+        the Spotlight app) on ``serial`` (default: the adb target).
+
+        Any thread, never blocks (the sweep pulls on its own thread), never
+        raises. Returns whether anything was started (False: no profile).
+        """
+        try:
+            started = self._request_retro()
+            if not started:
+                return False
+            if package is None:
+                try:
+                    from sandroid.services import get_spotlight_service
+
+                    package = get_spotlight_service().get_package_name()
+                except Exception:
+                    package = None
+            if package:
+                if serial is None:
+                    from sandroid.core.adb import Adb
+
+                    serial = Adb.get_target_device()
+                self.sweep_app_data(serial, package)
+            return True
+        except Exception:
+            logger.debug("privacy scan: rescan failed", exc_info=True)
+            return False
+
+    def _request_retro(self) -> bool:
+        """A retro pass for the active markers (idempotent per item)."""
+        with self._lock:
+            needles, fp, mset = self._needles, self._fp, self._mset
+            if needles is None or fp is None or mset is None or self._closed:
+                return False
+            self._retro_request = _RetroRequest(needles, fp, self._marker_list, mset)
+            self._retro_iter = None
+        self._ensure_worker()
+        self._kick()
+        return True
+
+    def _look_done(self, path: str, digest: str, fp: str, mset: str) -> bool:
+        """The content ``digest`` of ``path`` was scanned for every marker
+        of ``mset`` (coverage key ``look:<path>@<digest>``).
+        """
+        with self._lock:
+            want = self._marker_sets.get(mset, frozenset())
+        missing = self._missing(f"look:{path}@{digest}", fp, want)
+        return missing is not None and not missing
+
+    def _look_folder(self, path: str) -> Path | None:
+        """A new, empty private folder below ``privacy/look/``."""
+        privacy = self._privacy_dir()
+        if privacy is None:
+            return None
+        name = os.path.basename(path.rstrip("/")) or "file"
+        stamp = f"{time.strftime('%H%M%S')}-{next(self._look_ids)}"
+        dest = privacy / LOOK_DIR / f"{stamp}_{name}"[:120]
+        dest.mkdir(parents=True, exist_ok=True)
+        return dest
+
+    def _queue_look(self, item: _LookItem) -> None:
+        with self._probe_cond:
+            self._looks_open += 1
+        self._ensure_worker()
+        if not self._put(PRIO_FILE, item):
+            _remove_tree(item.local_dir)
+            self._look_finished()
+
+    def _look_finished(self) -> None:
+        with self._probe_cond:
+            self._looks_open = max(0, self._looks_open - 1)
+            self._probe_cond.notify_all()
+
+    def _drop_probes(self) -> None:
+        """A session switch: pending probes (and copies in flight) of the
+        old session are dropped. Never call with ``_lock`` held.
+        """
+        with self._probe_cond:
+            self._probe_epoch += 1
+            self._probes = {}
+            self._auto_pulls = {}
+            self._too_big = set()
+            self._probe_cond.notify_all()
+
+    # -- the probe worker (``privacy-pull``) ----------------------------------
+
+    def _ensure_probe_worker(self) -> None:
+        with self._probe_cond:
+            if self._closed:
+                return
+            thread = self._probe_thread
+            if thread is not None and thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._probe_run, name="privacy-pull", daemon=True
+            )
+            thread.start()
+            self._probe_thread = thread
+
+    def _probe_run(self) -> None:
+        while True:
+            with self._probe_cond:
+                if self._closed:
+                    return
+                job, wait = self._next_probe()
+                if job is None:
+                    self._probe_cond.wait(min(wait, 1.0))
+                    continue
+                self._looks_open += 1
+            try:
+                handed_on = self._run_probe(*job)
+            except Exception:
+                logger.debug("privacy scan: probe failed", exc_info=True)
+                handed_on = False
+            if not handed_on:
+                self._look_finished()
+
+    def _next_probe(self) -> tuple[tuple[str, _Probe] | None, float]:
+        """``_probe_cond`` held: the next due probe (oldest write first), or
+        ``(None, seconds to wait)``.
+        """
+        now = time.monotonic()
+        if not self._probes:
+            return None, 1.0
+        if now < self._probe_next_at:
+            return None, self._probe_next_at - now
+        wait = 1.0
+        for path, probe in sorted(self._probes.items(), key=lambda kv: kv[1].last):
+            due = max(probe.last + FILE_SCAN_QUIET_S, probe.not_before)
+            if due > now:
+                wait = min(wait, due - now)
+                continue
+            delay = self.file_scan_delay(path)
+            if delay > 0:
+                probe.not_before = now + delay
+                wait = min(wait, delay)
+                continue
+            del self._probes[path]
+            self._probe_next_at = now + 1.0 / max(FILE_SCAN_RATE, 0.01)
+            return (path, probe), 0.0
+        return None, max(wait, 0.01)
+
+    def _run_probe(self, path: str, probe: _Probe) -> bool:
+        """Probe one file (worker). True: a look item took over the count."""
+        if probe.epoch != self._probe_epoch:
+            return False
+        snap = self._snapshot()
+        if snap is None:
+            return False
+        dest = self._look_folder(path)
+        if dest is None:
+            return False
+        from sandroid.core import watch_pull
+        from sandroid.core.adb import Adb
+
+        def seen(digest: str) -> bool:
+            return self._look_done(path, digest, snap[1], snap[2])
+
+        with Adb.targeting(probe.serial):
+            access = (
+                self._probe_access(probe.serial)
+                if self._probe_access is not None
+                else watch_pull.default_access()
+            )
+            result = watch_pull.pull_privacy_probe(
+                path, dest, access, seen=seen, cap=FILE_CAP, event_time=probe.first
+            )
+        item = _LookItem(
+            snap[0],
+            snap[1],
+            time.monotonic(),
+            mset=snap[2],
+            device_path=path,
+            local_dir=dest,
+            members=list(result.members),
+            digest=result.digest or "",
+            t=probe.first.timestamp(),
+            record=result.record or {},
+            promote=True,
+            serial=probe.serial,
+            package=_package_of(path),
+            epoch=probe.epoch,
+            size=result.size,
+        )
+        if result.kind == watch_pull.PROBE_TOO_BIG:
+            _remove_tree(dest)
+            item.members, item.local_dir, item.skip = [], Path(), "too-big"
+            with self._probe_cond:
+                if (path, result.digest) in self._too_big:
+                    return False  # said once for this content
+                self._too_big.add((path, result.digest))
+        elif result.kind != watch_pull.PROBE_PULLED or not result.digest:
+            # Unchanged, gone (quiet) or failed: nothing to scan.
+            _remove_tree(dest)
+            return False
+        self._ensure_worker()
+        if not self._put(PRIO_FILE, item):
+            _remove_tree(dest)
+            return False
+        return True
 
     # -- queries (any thread; snapshots) -------------------------------------
 
@@ -1216,6 +1608,14 @@ class PrivacyScanService:
     def has_hits(self) -> bool:
         """The loaded session has any hit record (cheap: no copy, no lock)."""
         return bool(self._hits)
+
+    def has_flow_hits(self) -> bool:
+        """The loaded session has a hit in a flow (cheap: no copy, no lock)."""
+        return bool(self._by_flow)
+
+    def has_file_hits(self) -> bool:
+        """The loaded session has a hit in a file (cheap: no copy, no lock)."""
+        return bool(self._by_file)
 
     @property
     def folder(self) -> Path | None:
@@ -1278,9 +1678,11 @@ class PrivacyScanService:
         with self._lock:
             if target is not None and target == self._folder and not self._stale:
                 return
-            if target is not None and self._folder is not None:
+            switched = target is not None and self._folder is not None
+            if switched:
                 self._clear_views()
-        if target is not None and self._folder is not None:
+        if switched:
+            self._drop_probes()  # the old session's files (not under _lock)
             self._notify_reset()
         self._put(PRIO_LOAD, _LoadItem(None, "", time.monotonic(), folder=target))  # type: ignore[arg-type]
 
@@ -1299,7 +1701,6 @@ class PrivacyScanService:
         self._version_sets = {}
         self._file_last = {}
         self._flow_dir = None
-        self._auto_pulls = {}
         self._retro_iter = None
         self._recount()
         self.revision += 1
@@ -1341,14 +1742,19 @@ class PrivacyScanService:
                 self._pending -= 1
 
     def close(self, timeout: float = 2.0) -> None:
-        """Stop the worker (tests, quit)."""
+        """Stop the scan worker and the probe worker (tests, quit)."""
         with self._lock:  # no worker starts after this; see _ensure_worker
             self._closed = True
             thread = self._thread
+        with self._probe_cond:
+            probe_thread = self._probe_thread
+            self._probes = {}
+            self._probe_cond.notify_all()
         with contextlib.suppress(queue.Full):
             self._queue.put_nowait((PRIO_STOP, next(self._counter), None))
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout)
+        for worker in (thread, probe_thread):
+            if worker is not None and worker is not threading.current_thread():
+                worker.join(timeout)
 
     def flush(self, timeout: float = 5.0) -> bool:
         """Wait until every queued item (and a retro scan) is done."""
@@ -1445,6 +1851,16 @@ class PrivacyScanService:
         if isinstance(item, _LoadItem):
             self._switch(item)
             return
+        if isinstance(item, _LookItem):
+            try:
+                self._ensure_folder()  # a switch here drops the item too
+                if item.epoch == self._probe_epoch:
+                    self._flush_dropped(item)
+                    self._scan_look(item)
+            finally:
+                _remove_tree(item.local_dir)
+                self._look_finished()
+            return
         if item.retro and item.gen != self._gen:
             return  # listed for a session that is no longer loaded
         self._ensure_folder()
@@ -1484,15 +1900,17 @@ class PrivacyScanService:
             self._switch_to(folder)
 
     def _switch_to(self, folder: Path) -> None:
-        """Worker: load ``folder``; after a real switch with a profile active,
-        retro-scan the new session; tell the listeners.
+        """Worker: load ``folder``; after a real switch with a profile active
+        (and auto scan mode), retro-scan the new session; tell the listeners.
         """
         previous = self._folder
         self._load(folder)
+        auto = _auto_scan()
         with self._lock:
             needles, fp, mset = self._needles, self._fp, self._mset
             if (
-                needles is not None
+                auto
+                and needles is not None
                 and fp is not None
                 and mset is not None
                 and previous is not None
@@ -1534,9 +1952,9 @@ class PrivacyScanService:
                 mset = None if key.startswith("sweep:") else line.get("set")
                 _note_cover(covered, covered_markers, entry, mset)
         with self._lock:
-            if self._folder is not None and folder != self._folder:
+            switched = self._folder is not None and folder != self._folder
+            if switched:
                 self._flow_dir = None  # the old session's mitmproxy folder
-                self._auto_pulls = {}
                 self._retro_iter = None
             self._folder = folder
             self._stale = False
@@ -1558,6 +1976,8 @@ class PrivacyScanService:
                 self._index(rec)
             self._rebuild_novelty()
             self._recount()
+        if switched:
+            self._drop_probes()
 
     def _index(self, rec: HitRecord) -> None:
         """Lock held: add ``rec`` to the in-memory views."""
@@ -2090,6 +2510,136 @@ class PrivacyScanService:
             started=started,
             n_hits=len(records),
         )
+
+    def _scan_look(self, item: _LookItem) -> None:
+        """Worker: scan a quick-look-style copy (see :class:`_LookItem`).
+
+        Hits already recorded for the file and profile (any version, any
+        earlier copy) are not recorded again: a preference file rewritten
+        every few seconds with the same values adds nothing. With new
+        records, a probe's copy becomes the file's quick-look copy first (so
+        the marks resolve against it) and the pull signal is fired after.
+        The private copy is always deleted (``_process``).
+        """
+        if item.skip:
+            self._ledger(
+                item,
+                size=item.size,
+                skip=item.skip,
+                extra={"device_path": item.device_path, "digest": item.digest},
+            )
+            return
+        if self._is_done(item):
+            return
+        started = time.monotonic()
+        scanned, size, any_truncated, main_sha = self._scan_members(
+            item.needles, item.members
+        )
+        version = QUICKLOOK_PREFIX + item.digest[:12]
+        extra = {"device_path": item.device_path, "version": version}
+        if not scanned:
+            self._ledger(item, started=started, skip="unscannable", extra=extra)
+            return
+        path = item.device_path
+        scan_id = item.key()
+        current = frozenset(k for _m, aggs, _s, _t in scanned for k in aggs)
+        before = self._last_file_set(path, scan_id)
+        if not item.delta:
+            self._note_file_set(path, scan_id, current)
+        vkeys = _vkeys(item.needles)
+        with self._lock:
+            known = {
+                (h.part, vkey, h.transform)
+                for h in self._by_file.get(path, ())
+                if h.fp == item.fp
+                for vkey in self._known_keys(h)
+            }
+        found = []
+        for member, aggs, sha, truncated in scanned:
+            part = f"file:{member}"
+            for key, agg in aggs.items():
+                mid, transform = key
+                mine = {
+                    (part, vkeys.get(mid), transform),
+                    (part, f"id:{mid}", transform),
+                }
+                if not mine & known:
+                    found.append((member, sha, truncated, key, agg))
+        kept: Path | None = None
+        record = item.record
+        if found and item.promote:
+            kept = self._promote(item)
+        pulled_at = record.get("pulled_at")
+        records = []
+        for member, sha, truncated, key, agg in found:
+            source = {
+                "type": "file",
+                "device_path": path,
+                "version": version,
+                "member": member,
+                "sha256": sha,
+                "pull_seq": None,
+                "package": item.package,
+                "pulled_at": pulled_at,
+            }
+            records.append(
+                self._record(
+                    item,
+                    agg,
+                    part=f"file:{member}",
+                    direction="stored",
+                    t=item.t,
+                    source=source,
+                    recipient=None,
+                    novelty=("stored", path),
+                    new=key not in before,
+                    truncated=truncated,
+                )
+            )
+        records = self._emit_lines(
+            item, records, lens="files", of=None, ref_id=None, pkg=item.package
+        )
+        self._commit(records)
+        self._ledger(
+            item,
+            sha256=main_sha,
+            size=size,
+            truncated=any_truncated,
+            started=started,
+            n_hits=len(records),
+            extra={**extra, "promoted": kept is not None} if item.promote else extra,
+        )
+        if kept is not None:
+            _notify_look(path, kept, record, item.serial)
+
+    def _promote(self, item: _LookItem) -> Path | None:
+        """Make a probe's copy ``item.device_path``'s quick-look copy (under
+        ``pull_lock("quicklook:<path>")``, like a quick look). Not when the
+        current quick-look copy is newer (an analyst's look after the
+        probe's pull). Returns the copy's folder (None: not promoted).
+        """
+        import shutil
+
+        from sandroid.core import watchlist_store as store
+
+        path = item.device_path
+        try:
+            with store.pull_lock(f"quicklook:{path}"):
+                ours = _epoch(item.record.get("pulled_at"))
+                theirs = _epoch((store.quicklook_record(path) or {}).get("pulled_at"))
+                if ours is not None and theirs is not None and theirs > ours:
+                    return None
+                incoming = store.quicklook_staging(path)
+                try:
+                    for member in item.members:
+                        shutil.move(str(member), str(incoming / member.name))
+                    return store.keep_quicklook(path, incoming, item.record)
+                except Exception:
+                    store.discard_quicklook_staging(path)
+                    raise
+        except Exception:
+            logger.debug(f"privacy scan: {path} not promoted", exc_info=True)
+            return None
 
     # -- records / timeline --------------------------------------------------
 
@@ -2849,6 +3399,83 @@ def _prune_empty_dirs(root: Path) -> None:
         root.rmdir()
 
 
+def _remove_tree(folder: Path | None) -> None:
+    """Delete one of the scan's private copy folders (``privacy/look/x``)."""
+    if folder is None or folder == Path() or not folder.name:
+        return
+    import shutil
+
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def _main_path(path: str) -> str | None:
+    """The file a write to ``path`` counts for: a ``-wal`` / ``-journal``
+    for its database; None for ``-shm`` (it changes on every read) and for
+    anything that is not an absolute path.
+    """
+    if not path.startswith("/") or path.endswith("-shm"):
+        return None
+    for suffix in _COMPANIONS:
+        if path.endswith(suffix) and len(path) > len(suffix):
+            return path[: -len(suffix)]
+    return path
+
+
+def _naive(when: datetime) -> datetime:
+    """``when`` as naive host-local time (compares with any other)."""
+    return when.astimezone().replace(tzinfo=None) if when.tzinfo else when
+
+
+def _epoch(stamp: Any) -> float | None:
+    """An ISO time (``acquisition.json`` ``pulled_at``) as epoch seconds."""
+    if not isinstance(stamp, str) or not stamp:
+        return None
+    try:
+        when = datetime.fromisoformat(stamp)
+    except ValueError:
+        return None
+    return (when if when.tzinfo else when.astimezone()).timestamp()
+
+
+def _set_digest_of(files: list[Path]) -> str | None:
+    """``watchlist_store.set_sha256`` of local files (by file name)."""
+    from sandroid.core import watchlist_store as store
+
+    members = {f.name: sha for f in files if (sha := store.sha256_file(f))}
+    return store.set_sha256(members) if members else None
+
+
+def _notify_look(path: str, kept: Path, record: dict, serial: str | None) -> None:
+    """The pull signal for a promoted copy: the Files lens refreshes the
+    row as for any quick look (``trigger: "quicklook"``, actor
+    ``sandroid``; no timeline line: the ``privacy/stored`` line says it).
+    """
+    try:
+        from sandroid.core import file_inspect, watch_pull, watchlist_store
+
+        file_set = record.get("set") or {}
+        outcome = watch_pull.PullOutcome(
+            path,
+            watch_pull.KIND_QUICKLOOK,
+            "quicklook",
+            "sandroid",
+            version_dir=kept,
+            facts=(file_set.get("size"), file_set.get("local_sha256")),
+            clock=record.get("device_clock"),
+            file_type=file_inspect.FileType.from_dict(record.get("type")),
+            record=record,
+            serial=serial,
+        )
+        watchlist_store.notify_pull(path, outcome)
+    except Exception:
+        logger.debug("privacy scan: pull signal failed", exc_info=True)
+
+
+def _auto_scan() -> bool:
+    """``identity.scan`` is ``auto`` (the default)."""
+    return scan_mode() == "auto"
+
+
 # ---------------------------------------------------------------------------
 # row annotations (the lens tables, through the shared registry)
 # ---------------------------------------------------------------------------
@@ -2953,7 +3580,9 @@ class _Memo:
 
 
 #: ``(files root, device path, version) -> _FileText``: a kept version's
-#: main file read and scanned once for all its hits (versions never change).
+#: main file read and scanned once for all its hits (versions never change;
+#: a quick-look copy's ``version`` names its content's sha256, so it is keyed
+#: by content too).
 _FILE_TEXTS = _Memo(8)
 #: ``(flow folder, flow id) -> (_FlowText, expires)``: a flow's details read
 #: once for all its hits (``expires``: monotonic time a miss is forgotten,
@@ -3234,7 +3863,11 @@ def _distinct(places: list[dict]) -> tuple[dict, ...]:
 
 
 def version_label(name: str) -> str:
-    """``v003_10-42-07`` -> ``v3 10:42:07`` (the name itself otherwise)."""
+    """``v003_10-42-07`` -> ``v3 10:42:07``; ``quicklook:<sha12>`` -> ``quick
+    look`` (the name itself otherwise).
+    """
+    if (name or "").startswith(QUICKLOOK_PREFIX):
+        return "quick look"
     m = _VERSION_LABEL_RE.match(name or "")
     if m is None:
         return name or ""
@@ -3242,9 +3875,22 @@ def version_label(name: str) -> str:
 
 
 def _version_copy_file(device_path: str, version: str) -> Path | None:
-    """The main file of kept version *version* of *device_path*."""
+    """The main file of kept version *version* of *device_path*; for a
+    ``quicklook:<sha12>`` one, the quick-look copy while it holds that
+    content (its set's sha256 starts with ``sha12``).
+    """
     from sandroid.core import watchlist_store as store
 
+    if version.startswith(QUICKLOOK_PREFIX):
+        sha = version[len(QUICKLOOK_PREFIX) :]
+        try:
+            record = store.quicklook_record(device_path) or {}
+            local = str((record.get("set") or {}).get("local_sha256") or "")
+            if not sha or not local.startswith(sha):
+                return None
+            return store.quicklook_file(device_path)
+        except Exception:
+            return None
     try:
         dirs = store.version_dirs(device_path)
     except Exception:
@@ -3253,6 +3899,20 @@ def _version_copy_file(device_path: str, version: str) -> Path | None:
         if d.name == version:
             return store.version_file(d, device_path)
     return None
+
+
+def _look_label(stamp: Any) -> str:
+    """``quick look 10:42:07`` (as ``content_marks`` labels the copy)."""
+    when = _epoch(stamp)
+    if when is None:
+        return "quick look"
+    dt = datetime.fromtimestamp(when)
+    clock = (
+        dt.strftime("%H:%M:%S")
+        if dt.date() == datetime.now().date()
+        else dt.strftime("%m-%d %H:%M")
+    )
+    return f"quick look {clock}"
 
 
 class _FileText:
@@ -3465,7 +4125,7 @@ def _cap_marks(marks: list) -> list:
     seen: set[tuple] = set()
     per_copy: dict[Any, int] = {}
     for m in marks:
-        copy = (m.copy or {}).get("version")
+        copy = (m.copy or {}).get("version") or (m.copy or {}).get("pulled_at")
         key = (anchor_id(m.anchor), m.group, copy)
         if key in seen or per_copy.get(copy, 0) >= MARKS_MAX:
             continue
@@ -3750,8 +4410,16 @@ class PrivacyAnnotations:
                 ("file", src.get("device_path"), version, rec),
                 lambda rec=rec: file_places(rec),
             )
-            copy = {"source": "version", "version": version}
-            copy["label"] = version_label(version)
+            if version.startswith(QUICKLOOK_PREFIX):
+                # The quick-look copy it was found in: content_marks.on_copy
+                # tells a later copy ("copy since replaced") by its pull time.
+                copy = {"source": "quicklook"}
+                if src.get("pulled_at"):
+                    copy["pulled_at"] = str(src["pulled_at"])
+                copy["label"] = _look_label(src.get("pulled_at"))
+            else:
+                copy = {"source": "version", "version": version}
+                copy["label"] = version_label(version)
             out += _placed(rec, places, copy)
         return _cap_marks(out)
 
@@ -3975,6 +4643,96 @@ def submit_pulled_version(
         logger.debug("privacy scan: submit_version failed", exc_info=True)
 
 
+def scan_mode() -> str:
+    """``identity.scan`` from the live config: ``auto`` or ``manual``
+    (``auto`` when it cannot be read). Cheap, any thread.
+    """
+    try:
+        from sandroid.config import get_config
+
+        mode = get_config().identity.scan
+    except Exception:
+        return "auto"
+    return "manual" if mode == "manual" else "auto"
+
+
+def set_scan_mode(mode: str) -> None:
+    """Switch the privacy scan to ``auto`` or ``manual`` and save it as
+    ``identity.scan`` (the config writer the Files lens saves its rules
+    with). Back to ``auto``, a retro pass scans what was missed while
+    manual. Any thread (writes the config file), never raises; when the
+    file cannot be written, the live setting still changes.
+    """
+    if mode not in ("auto", "manual"):
+        logger.debug(f"privacy scan: unknown scan mode {mode!r}")
+        return
+    before = scan_mode()
+    try:
+        from sandroid.config import update_config
+
+        try:
+            update_config({"identity.scan": mode})
+        except Exception as exc:
+            logger.warning(f"Could not save the privacy scan mode: {exc}")
+            update_config({"identity.scan": mode}, persist=False)
+    except Exception:
+        logger.debug("privacy scan: scan mode not changed", exc_info=True)
+        return
+    if mode == "auto" and before != "auto":
+        service = _existing_service()
+        if service is not None:
+            service._request_retro()
+
+
+def wants_file_scan() -> bool:
+    """Monitor writes are scanned now: a profile is active, ``identity.scan``
+    is ``auto`` and ``identity.scan_files`` is on. Cheap (no I/O), any
+    thread; never creates the service.
+    """
+    try:
+        service = _existing_service()
+        if service is None or not service.is_active or not _auto_scan():
+            return False
+        from sandroid.config import get_config
+
+        return bool(get_config().identity.scan_files)
+    except Exception:
+        return False
+
+
+def queue_file(
+    path: str, first_write: datetime | None = None, *, serial: str | None = None
+) -> None:
+    """The file monitor saw ``path`` written and the Files lens shows it:
+    queue its privacy probe (:meth:`PrivacyScanService.queue_file`).
+
+    No-op unless :func:`wants_file_scan`. Any thread, never blocks, never
+    raises. ``first_write``: when the write was seen (default now; the
+    earliest one is kept and becomes the hit records' ``t``). ``serial``:
+    the device to pull from (default: the adb target now).
+    """
+    try:
+        if not wants_file_scan():
+            return
+        service = _existing_service()
+        if service is not None:
+            service.queue_file(path, first_write, serial=serial)
+    except Exception:
+        logger.debug("privacy scan: queue_file failed", exc_info=True)
+
+
+def submit_quicklook(path: str, copy_dir: Path, record: dict | None) -> None:
+    """Pull paths: scan a just-taken quick look from its own copy (also in
+    manual mode; never raises, never blocks on the scan).
+    """
+    try:
+        service = get_privacy_scan_service()
+        if service.is_active:
+            service.submit_look(path, copy_dir, record)
+    except Exception:
+        logger.debug("privacy scan: submit_quicklook failed", exc_info=True)
+
+
 def sweep_after_run(
     package: str | None = None,
     serial: str | None = None,
@@ -4021,9 +4779,11 @@ def sweep_after_run(
 
 
 __all__ = [
-    "AUTO_WATCH_DIRS",
-    "AUTO_WATCH_MIN_INTERVAL_S",
     "ENGINE_VERSION",
+    "FILE_SCAN_MIN_INTERVAL_S",
+    "FILE_SCAN_QUIET_S",
+    "FILE_SCAN_RATE",
+    "QUICKLOOK_PREFIX",
     "SWEEP_WAIT_S",
     "HitRecord",
     "PrivacyAnnotations",
@@ -4046,19 +4806,24 @@ __all__ = [
     "legacy_value_key",
     "party_role",
     "party_words",
+    "queue_file",
     "read_hits",
     "register_annotations",
     "registrable_domain",
     "run_hits",
     "scan_bytes",
+    "scan_mode",
     "scan_stream",
+    "set_scan_mode",
     "start_privacy_scan",
     "stop_privacy_scan",
     "submit_pulled_version",
+    "submit_quicklook",
     "sweep_after_run",
     "unregister_annotations",
     "unwrap_compressed",
     "url_place",
     "value_keys",
     "version_label",
+    "wants_file_scan",
 ]

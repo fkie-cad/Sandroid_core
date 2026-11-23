@@ -30,7 +30,13 @@ Keys (lens-local): ``space`` apply, ``e`` edit value, ``v`` verify,
 on/off, ``J`` jump, ``/`` filter, ``W`` build the persona (a device without
 phone contents) or refresh it (only what changed against the host ledger;
 :mod:`sandroid.world.persona`), in the background with its progress in the
-caption.
+caption. ``A`` turns the automatic privacy scan on / off (``identity.scan``;
+off: the header says ``PRIVACY paused`` and nothing is scanned live) and
+``N`` scans now (the session's flows and kept files, plus the spotlight
+app's data). Not ``C`` (the global "Pick an app") nor ``S`` (Snapshots).
+
+A hit in the privacy scan's own copy of a file (the version name
+``quicklook:<sha>``, never a kept version) reads ``quick look``.
 
 Threading: every device call (plan / apply / verify) and the profile read
 on activation run in a thread worker; results come back through a
@@ -259,6 +265,8 @@ def privacy_indicator() -> tuple[str | None, str]:
         return None, ""
     if not getattr(summary, "active", False):
         return None, ""
+    if _scan_paused():
+        return "PRIVACY paused", ""
     found = int(getattr(summary, "values_found", 0) or 0)
     total = int(getattr(summary, "values_total", 0) or 0)
     ident = identity_service()
@@ -267,6 +275,16 @@ def privacy_indicator() -> tuple[str | None, str]:
     if found > 0:
         return f"PRIVACY {found}/{total} found{waiting}", "found"
     return (f"PRIVACY {profile_id}" if profile_id else "PRIVACY on") + waiting, ""
+
+
+def _scan_paused() -> bool:
+    """``identity.scan = "manual"``: nothing is scanned live (no I/O)."""
+    try:
+        from sandroid.services import privacy_scan as mod
+
+        return mod.scan_mode() == "manual"
+    except Exception:
+        return False
 
 
 def _pending_note(ident: Any, profile_id: str) -> str:
@@ -613,8 +631,11 @@ def where_words(hit: Any) -> str:
         path = str(src.get("device_path") or "")
         member = str(src.get("member") or "")
         bits = [member or path.rsplit("/", 1)[-1]]
-        if src.get("version"):
-            bits.append(f"version {src['version']}")
+        version = str(src.get("version") or "")
+        if version.startswith("quicklook:"):
+            bits.append("quick look")  # the privacy scan's copy, no version
+        elif version:
+            bits.append(f"version {version}")
         return ", ".join(b for b in bits if b)
     target = f"{src.get('host') or ''}{src.get('path') or ''}"
     method = str(src.get("method") or "").upper()
@@ -1188,6 +1209,10 @@ class IdentityLens(Vertical):
         Binding("M", "toggle_mode", "Identity mode on/off", show=False),
         Binding("J", "jump", "Jump to the selected hit's source", show=False),
         Binding("slash", "filter", "Filter rows", show=False),
+        # The privacy scan: automatic or by hand. Not C (the global "Pick an
+        # app") nor S (Snapshots): a focused lens's key would shadow them.
+        Binding("A", "toggle_scan", "Auto scan on/off", show=False),
+        Binding("N", "scan_now", "Scan now", show=False),
         # Build on a device without a persona, else refresh (the caption
         # names which one W does now).
         Binding("W", "persona", "Build / refresh persona"),
@@ -2849,6 +2874,52 @@ class IdentityLens(Vertical):
         )
         self.reload()
         self._refresh_header()
+
+    def action_toggle_scan(self) -> None:
+        """``A``: the privacy scan automatic (live flows and files) or by
+        hand only (``N``); persists ``identity.scan``.
+        """
+        try:
+            from sandroid.services import privacy_scan as mod
+
+            manual = mod.scan_mode() == "manual"
+            mod.set_scan_mode("auto" if manual else "manual")
+        except Exception as exc:
+            self._failed("Changing the scan mode failed", exc)
+            return
+        self.app.notify(
+            "Auto scan on: flows and the files the monitor sees are scanned."
+            if manual
+            else "Auto scan off: nothing is scanned until N scans now.",
+            timeout=4,
+        )
+        self._refresh_header()
+
+    def action_scan_now(self) -> None:
+        """``N``: scan the session's flows and kept files again, plus the
+        spotlight app's data (``rescan``; in the background).
+        """
+        service = privacy_service()
+        if service is None or not getattr(service, "is_active", False):
+            self.app.notify(
+                "No identity profile is active: nothing to scan.", timeout=4
+            )
+            return
+        try:
+            started = bool(
+                service.rescan(
+                    serial=_target_serial(), package=_spotlight_package() or None
+                )
+            )
+        except Exception as exc:
+            self._failed("Scanning failed", exc)
+            return
+        self.app.notify(
+            "Scanning the session's flows and files in the background…"
+            if started
+            else "Nothing to scan yet.",
+            timeout=4,
+        )
 
     def action_profiles(self) -> None:
         """``P``: switch / create / duplicate / rename / delete profiles."""

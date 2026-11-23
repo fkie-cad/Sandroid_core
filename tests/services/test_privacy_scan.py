@@ -1344,68 +1344,450 @@ def test_summary_counts_values(svc, flow_dir):
     assert summary.last_hit_at is not None
 
 
-# ---------------------------------------------------------------- auto-watch
+# ------------------------------------------- monitor writes and quick looks
+
+SERIAL = "emulator-test"
 
 
-def test_auto_watch_covers_and_min_interval(svc, monkeypatch):
-    pkg = "com.fittrack.app"
-    assert not svc.auto_watch_covers(PREFS, pkg)  # no profile yet
-    svc.set_markers(FP, MARKERS)
-    assert svc.auto_watch_covers(PREFS, pkg)
-    assert svc.auto_watch_covers(DB, pkg)
-    assert not svc.auto_watch_covers(DB + "-shm", pkg)
-    assert not svc.auto_watch_covers("/data/data/com.fittrack.app/cache/x", pkg)
-    assert not svc.auto_watch_covers(PREFS, "com.other")
-    assert svc.auto_watch_patterns(pkg)[0].endswith("/shared_prefs/*")
+class FakeDevice:
+    """Device files for privacy probes: facts and pulls from a dict."""
+
+    def __init__(self, files: dict[str, bytes] | None = None) -> None:
+        self.files = dict(files or {})
+        self.facts_calls: list[list[str]] = []
+        self.pulls: list[str] = []
+        self.hashes = True
+
+    def facts(self, paths: list[str]) -> dict[str, dict]:
+        self.facts_calls.append(list(paths))
+        out = {}
+        for p in paths:
+            if p in self.files:
+                data = self.files[p]
+                entry = {"mtime": 1_700_000_000, "size": len(data)}
+                if self.hashes:
+                    entry["sha256"] = hashlib.sha256(data).hexdigest()
+                out[p] = entry
+        return out
+
+    def pull_file(self, remote: str, local: str):
+        from sandroid.services.file_extraction_service import ExtractionResult
+
+        self.pulls.append(remote)
+        if remote not in self.files:
+            return ExtractionResult(remote, local, False, "No such file or directory")
+        Path(local).parent.mkdir(parents=True, exist_ok=True)
+        Path(local).write_bytes(self.files[remote])
+        return ExtractionResult(remote, local, True)
+
+    def access(self, serial=None):
+        from sandroid.core.watch_pull import PullAccess
+
+        return PullAccess(
+            pull_file=self.pull_file,
+            facts=self.facts,
+            is_dir=lambda p: False,
+            clock=lambda: None,
+            serial=lambda: SERIAL,
+        )
+
+
+@pytest.fixture
+def device() -> FakeDevice:
+    return FakeDevice()
+
+
+@pytest.fixture
+def look_svc(folder, flow_dir, device, monkeypatch):
+    """A service whose probes reach ``device``; no quiet period, no rate or
+    per-file limit; the module functions find it.
+    """
+    monkeypatch.setattr(ps, "FILE_SCAN_QUIET_S", 0.0)
+    monkeypatch.setattr(ps, "FILE_SCAN_RATE", 1000.0)
+    monkeypatch.setattr(ps, "FILE_SCAN_MIN_INTERVAL_S", 0.0)
+    service = ps.PrivacyScanService(
+        folder_fn=lambda: folder,
+        flow_dir_fn=lambda: flow_dir,
+        probe_access=device.access,
+    )
+    monkeypatch.setattr(ps, "_existing_service", lambda: service)
+    monkeypatch.setattr(ps, "get_privacy_scan_service", lambda: service)
+    yield service
+    service.close()
+
+
+def _settle(svc) -> None:
+    assert wait_for(lambda: svc.pending_files() == 0)
+    assert svc.flush()
+
+
+def _look_dirs(folder: Path) -> list[Path]:
+    root = folder / "privacy" / ps.LOOK_DIR
+    return list(root.iterdir()) if root.is_dir() else []
+
+
+def _scan_mode(monkeypatch, mode: str, files: bool = True) -> None:
+    from sandroid.config import get_config
+
+    monkeypatch.setattr(get_config().identity, "scan", mode)
+    monkeypatch.setattr(get_config().identity, "scan_files", files)
+
+
+def test_wants_file_scan_gating(look_svc, monkeypatch):
+    assert not ps.wants_file_scan()  # no profile yet
+    look_svc.set_markers(FP, MARKERS)
+    assert ps.wants_file_scan()
+    _scan_mode(monkeypatch, "auto", files=False)
+    assert not ps.wants_file_scan()
+    _scan_mode(monkeypatch, "manual")
+    assert not ps.wants_file_scan()
+    assert ps.scan_mode() == "manual"
+    monkeypatch.setattr(ps, "_existing_service", lambda: None)
+    _scan_mode(monkeypatch, "auto")
+    assert not ps.wants_file_scan()  # never creates the service
+
+
+def test_queue_file_dedupes_and_keeps_the_first_write(look_svc, monkeypatch):
+    from datetime import datetime, timedelta
+
+    look_svc.set_markers(FP, MARKERS)
+    look_svc._ensure_probe_worker = lambda: None  # nothing takes the probes
+    t0 = datetime(2026, 1, 1, 10, 0, 0)
+    ps.queue_file(PREFS, t0 + timedelta(seconds=2), serial=SERIAL)
+    ps.queue_file(PREFS, t0, serial=SERIAL)
+    ps.queue_file(PREFS + "-shm", t0, serial=SERIAL)  # never counts
+    ps.queue_file(DB + "-wal", t0, serial=SERIAL)  # counts for the database
+    ps.queue_file("socket:[123]", t0, serial=SERIAL)  # not a path
+    assert look_svc.pending_files() == 2
+    assert set(look_svc._probes) == {PREFS, DB}
+    assert look_svc._probes[PREFS].first == t0
+    # No device targeted: nothing to pull from.
+    ps.queue_file("/data/data/com.fittrack.app/files/x", t0)
+    assert look_svc.pending_files() == 2
+    _scan_mode(monkeypatch, "manual")
+    ps.queue_file("/data/data/com.fittrack.app/files/y", t0, serial=SERIAL)
+    assert look_svc.pending_files() == 2
+
+
+def test_file_scan_delay_min_interval(svc, monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(ps, "_clock", lambda: clock[0])
-    assert svc.auto_watch_delay(PREFS) == 0.0
+    assert svc.file_scan_delay(PREFS) == 0.0
     clock[0] += 4.0
-    assert svc.auto_watch_delay(PREFS) == pytest.approx(6.0)
+    assert svc.file_scan_delay(PREFS) == pytest.approx(6.0)
     clock[0] += 6.0
-    assert svc.auto_watch_delay(PREFS) == 0.0
+    assert svc.file_scan_delay(PREFS) == 0.0
 
 
-def test_watchlist_privacy_auto_pull_is_not_persisted(svc, monkeypatch):
-    """A write to an auto-watched file pulls it (no row, no membership file)
-    and the kept version reaches the scan.
-    """
-    from sandroid.services.file_extraction_service import (
-        ExtractionResult,
-        FileExtractionService,
+def test_probe_without_hits_leaves_nothing(look_svc, device, folder):
+    device.files[PREFS] = b"<map><string name='a'>nothing</string></map>"
+    look_svc.set_markers(FP, MARKERS)
+    with timeline.capture() as lines:
+        ps.queue_file(PREFS, serial=SERIAL)
+        _settle(look_svc)
+    assert device.pulls[0] == PREFS
+    assert look_svc.hits() == []
+    assert _look_dirs(folder) == []  # the private copy is gone
+    assert watchlist_store.quicklook_file(PREFS) is None
+    assert watchlist_store.version_dirs(PREFS) == []
+    assert [x for x in lines if x["src"] == "files"] == []  # no pull line
+    (line,) = [c for c in _item_lines(folder) if c["key"].startswith("look:")]
+    assert line["n_hits"] == 0
+    assert line["device_path"] == PREFS
+
+
+def test_probe_hit_promotes_the_quick_look_copy(look_svc, device, folder):
+    from datetime import datetime
+
+    from sandroid.core import watch_pull
+
+    xml = f'<map>\n    <string name="aid">{AD_ID}</string>\n</map>\n'
+    device.files[PREFS] = xml.encode()
+    look_svc.set_markers(FP, MARKERS)
+    signals: list = []
+    watchlist_store.subscribe_pulls(lambda path, outcome: signals.append(outcome))
+    first = datetime(2026, 1, 1, 10, 0, 0)
+    try:
+        with timeline.capture() as lines:
+            ps.queue_file(PREFS, first, serial=SERIAL)
+            _settle(look_svc)
+    finally:
+        watchlist_store.reset_pull_listeners()
+    (hit,) = look_svc.hits_for_file(PREFS)
+    assert hit.marker_id == "ad_id"
+    assert hit.source["version"].startswith(ps.QUICKLOOK_PREFIX)
+    assert hit.t == first.timestamp()
+    assert hit.new
+    # The copy is the file's quick-look copy now, never a version.
+    copy = watchlist_store.quicklook_file(PREFS)
+    assert copy is not None
+    assert copy.read_text() == xml
+    record = watchlist_store.quicklook_record(PREFS)
+    assert record["trigger"] == "privacy"
+    assert hit.source["pulled_at"] == record["pulled_at"]
+    assert watchlist_store.version_dirs(PREFS) == []
+    assert _look_dirs(folder) == []
+    (outcome,) = signals
+    assert outcome.quicklook
+    assert outcome.actor == "sandroid"
+    assert outcome.kind == watch_pull.KIND_QUICKLOOK
+    (stored,) = _privacy_lines(lines)
+    assert stored["kind"] == "stored"
+    assert [x for x in lines if x["src"] == "files"] == []
+    assert look_svc.has_file_hits()
+    assert not look_svc.has_flow_hits()
+    assert look_svc.has_hits()
+
+
+def test_probe_marks_resolve_against_the_promoted_copy(
+    look_svc, device, places_cleared
+):
+    from sandroid.services import content_marks as cm
+    from sandroid.tui.row_annotations import LENS_FILES
+
+    xml = (
+        "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n"
+        f'    <string name="mail">{EMAIL}</string>\n</map>\n'
     )
-    from sandroid.tui.widgets.watchlist_view import WatchlistView
+    device.files[PREFS] = xml.encode()
+    look_svc.set_markers(FP, MARKERS)
+    ps.queue_file(PREFS, serial=SERIAL)
+    _settle(look_svc)
+    (mark,) = _marks(look_svc, LENS_FILES, PREFS)
+    assert mark.anchor == {"key": "mail"}
+    look = cm.quicklook_copy(PREFS).info()
+    assert mark.copy["source"] == "quicklook"
+    assert mark.copy["pulled_at"] == look["pulled_at"]
+    assert mark.copy["label"].startswith("quick look")
+    assert cm.on_copy({"anchor": {"text": EMAIL}, "copy": mark.copy}, look)
+    # A later quick look of other content: the text marks no longer apply.
+    later = dict(look, pulled_at="2099-01-01T00:00:00+00:00")
+    assert not cm.on_copy({"anchor": {"text": EMAIL}, "copy": mark.copy}, later)
+    assert ps.version_label(mark_version(look_svc)) == "quick look"
 
-    def pull(self, remote_path, local_path, compute_hash=False):
-        if remote_path != PREFS:
-            return ExtractionResult(remote_path, local_path, False, "missing")
-        Path(local_path).parent.mkdir(parents=True, exist_ok=True)
-        Path(local_path).write_text(f"<s>{AD_ID}</s>")
-        return ExtractionResult(remote_path, local_path, True)
 
-    monkeypatch.setattr(FileExtractionService, "pull_file", pull)
-    monkeypatch.setattr(WatchlistView, "_device_facts", staticmethod(lambda p: {}))
-    monkeypatch.setattr(WatchlistView, "_device_clock", staticmethod(lambda: None))
-    monkeypatch.setattr(WatchlistView, "_start_timer", lambda *a, **k: None)
-    monkeypatch.setattr(ps, "get_privacy_scan_service", lambda: svc)
-    svc.set_markers(FP, MARKERS)
-    view = WatchlistView()
-    assert not view.privacy_watching  # the monitored app is not known yet
-    view._monitored_package = "com.fittrack.app"
-    assert view.privacy_watching
-    assert view.note_write(PREFS)
-    assert view.pending_auto == [PREFS]
-    view.fire_auto_pull(PREFS)  # inline: no app, so no worker thread
-    assert svc.flush()
-    assert view.rows == {}
-    assert list(watchlist_store.watchlist_dir().glob("*.json")) == []
-    (hit,) = svc.hits_for_file(PREFS)
-    assert hit.source["version"].startswith("v001_")
-    # A second write within the minimum interval waits instead of pulling.
-    assert view.note_write(PREFS)
-    view.fire_auto_pull(PREFS)
-    assert view.pending_auto == [PREFS]
-    assert len(watchlist_store.version_dirs(PREFS)) == 1
+def mark_version(svc) -> str:
+    return svc.hits_for_file(PREFS)[0].source["version"]
+
+
+def test_unchanged_digest_is_not_pulled_again_but_a_wal_change_is(
+    look_svc, device, folder
+):
+    device.files[DB] = b"SQLite format 3\0" + EMAIL.encode()
+    look_svc.set_markers(FP, MARKERS)
+    ps.queue_file(DB, serial=SERIAL)
+    _settle(look_svc)
+    assert len(look_svc.hits_for_file(DB)) == 1
+    pulls = len(device.pulls)
+    ps.queue_file(DB, serial=SERIAL)  # the same content again
+    _settle(look_svc)
+    assert len(device.pulls) == pulls  # facts only, nothing pulled
+    assert len(device.facts_calls) == 2
+    device.files[DB + "-wal"] = b"\0" + AD_ID.encode()  # a -wal-only write
+    ps.queue_file(DB + "-wal", serial=SERIAL)
+    _settle(look_svc)
+    assert DB in device.pulls[pulls:]
+    assert DB + "-wal" in device.pulls[pulls:]
+    hits = look_svc.hits_for_file(DB)
+    # The e-mail of the database is not recorded again; the -wal's Ad ID is.
+    assert sorted((h.part, h.marker_id) for h in hits) == [
+        ("file:app.db", "email"),
+        ("file:app.db-wal", "ad_id"),
+    ]
+    assert _look_dirs(folder) == []
+
+
+def test_same_hits_in_new_content_add_no_records(look_svc, device):
+    look_svc.set_markers(FP, MARKERS)
+    for n in range(3):  # rewritten with the same value, other bytes
+        device.files[PREFS] = f"<map><s n='{n}'>{AD_ID}</s></map>".encode()
+        ps.queue_file(PREFS, serial=SERIAL)
+        _settle(look_svc)
+    assert len(look_svc.hits_for_file(PREFS)) == 1
+    # A rescan of everything adds nothing either.
+    assert look_svc.rescan(package="")
+    _settle(look_svc)
+    assert len(look_svc.hits_for_file(PREFS)) == 1
+
+
+def test_oversized_file_is_not_pulled(look_svc, device, folder, monkeypatch):
+    monkeypatch.setattr(ps, "FILE_CAP", 64)
+    device.files[DB] = b"x" * 65
+    look_svc.set_markers(FP, MARKERS)
+    for _ in range(2):
+        ps.queue_file(DB, serial=SERIAL)
+        _settle(look_svc)
+    assert device.pulls == []
+    skips = [c for c in _coverage(folder) if c.get("skip") == "too-big"]
+    assert len(skips) == 1  # said once for this content
+    assert skips[0]["bytes"] == 65
+
+
+def test_probe_of_a_vanished_file_is_quiet(look_svc, device, folder):
+    device.files[PREFS + "-wal"] = b"x"  # a companion, but not the file
+    look_svc.set_markers(FP, MARKERS)
+    with timeline.capture() as lines:
+        ps.queue_file(PREFS, serial=SERIAL)
+        ps.queue_file(DB, serial=SERIAL)  # facts empty, the pull says missing
+        _settle(look_svc)
+    assert lines == []
+    assert _look_dirs(folder) == []
+    assert look_svc.hits() == []
+
+
+def test_session_switch_drops_pending_probes(look_svc, tmp_path):
+    look_svc.set_markers(FP, MARKERS)
+    look_svc._ensure_probe_worker = lambda: None
+    ps.queue_file(PREFS, serial=SERIAL)
+    assert look_svc.pending_files() == 1
+    assert look_svc.flush()
+    look_svc.switch_folder(tmp_path / "other")
+    assert look_svc.pending_files() == 0
+
+
+def test_user_quick_look_is_scanned_from_its_own_copy(look_svc, device, folder):
+    from sandroid.core import watch_pull
+
+    notes = "/data/data/com.fittrack.app/files/notes.txt"
+    device.files[notes] = f"Hallo {EMAIL}".encode()
+    look_svc.set_markers(FP, MARKERS)
+    reads: list = []
+    real = look_svc._scan_members
+
+    def spy(needles, files):
+        reads.extend(files)
+        return real(needles, files)
+
+    look_svc._scan_members = spy
+    outcome = watch_pull.pull_quicklook(notes, access=device.access())
+    assert outcome.kind == watch_pull.KIND_QUICKLOOK
+    _settle(look_svc)
+    (hit,) = look_svc.hits_for_file(notes)
+    assert hit.source["version"].startswith(ps.QUICKLOOK_PREFIX)
+    shared = watchlist_store.quicklook_dir(notes)
+    assert reads
+    assert all(shared not in f.parents for f in reads)
+    assert all((folder / "privacy" / ps.LOOK_DIR) in f.parents for f in reads)
+    assert _look_dirs(folder) == []
+    # The shared copy is the analyst's, untouched.
+    assert watchlist_store.quicklook_file(notes).read_bytes() == device.files[notes]
+    # The same content looked at again is not scanned again.
+    reads.clear()
+    watch_pull.pull_quicklook(notes, access=device.access())
+    _settle(look_svc)
+    assert reads == []
+    assert len(look_svc.hits_for_file(notes)) == 1
+
+
+def test_user_quick_look_is_scanned_in_manual_mode(look_svc, device, monkeypatch):
+    from sandroid.core import watch_pull
+
+    _scan_mode(monkeypatch, "manual")
+    device.files[PREFS] = AD_ID.encode()
+    look_svc.set_markers(FP, MARKERS)
+    watch_pull.pull_quicklook(PREFS, access=device.access())
+    _settle(look_svc)
+    assert len(look_svc.hits_for_file(PREFS)) == 1
+
+
+def test_manual_mode_scans_nothing_live_and_rescan_covers_it(
+    look_svc, device, flow_dir, monkeypatch
+):
+    _scan_mode(monkeypatch, "manual")
+    rec = _standard_flow(flow_dir)
+    look_svc.set_markers(FP, MARKERS)  # no retro pass in manual mode
+    assert look_svc.flush()
+    look_svc.submit_flow(rec, flow_dir, 1)  # the live sink
+    ps.queue_file(PREFS, serial=SERIAL)
+    assert look_svc.flush()
+    assert look_svc.hits() == []
+    assert look_svc.pending_files() == 0
+    assert look_svc._flow_dir == flow_dir  # kept for the retro pass
+    sweeps: list = []
+    monkeypatch.setattr(
+        look_svc, "sweep_app_data", lambda serial, pkg, **kw: sweeps.append(pkg)
+    )
+    assert look_svc.rescan(serial=SERIAL, package="com.fittrack.app")
+    assert look_svc.flush()
+    assert {h.flow_id for h in look_svc.hits()} == {rec["id"]}
+    assert sweeps == ["com.fittrack.app"]
+    assert look_svc.has_flow_hits()
+    assert not look_svc.has_file_hits()
+
+
+def test_manual_mode_skips_the_retro_pass_of_a_session_switch(
+    tmp_path, flow_dir, monkeypatch
+):
+    _session_with_hits(tmp_path / "s1", flow_dir)
+    _scan_mode(monkeypatch, "manual")
+    current = [tmp_path / "s0"]
+    service = ps.PrivacyScanService(
+        folder_fn=lambda: current[0], flow_dir_fn=lambda: flow_dir
+    )
+    try:
+        service.set_markers(FP, MARKERS)
+        assert service.flush()
+        current[0] = tmp_path / "s2"
+        service.switch_folder(current[0])
+        assert service.flush()
+        assert service.hits() == []
+    finally:
+        service.close()
+
+
+def test_rescan_without_a_profile_starts_nothing(svc):
+    assert svc.rescan(serial=SERIAL, package="com.a") is False
+
+
+def test_set_scan_mode_saves_the_setting(tmp_path, monkeypatch, look_svc):
+    from sandroid.config import get_config, set_config
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    set_config(None)
+    try:
+        look_svc.set_markers(FP, MARKERS)
+        assert look_svc.flush()
+        ps.set_scan_mode("manual")
+        assert get_config().identity.scan == "manual"
+        assert ps.scan_mode() == "manual"
+        saved = list((tmp_path / "xdg").rglob("sandroid.*"))
+        assert saved
+        assert 'scan = "manual"' in saved[0].read_text()
+        requested: list = []
+        monkeypatch.setattr(look_svc, "_request_retro", lambda: requested.append(1))
+        ps.set_scan_mode("auto")  # back on: what was missed is scanned
+        assert ps.scan_mode() == "auto"
+        assert requested == [1]
+        ps.set_scan_mode("sometimes")  # ignored
+        assert ps.scan_mode() == "auto"
+    finally:
+        set_config(None)
+
+
+def test_probe_pull_registers_its_reads_as_sandroids(look_svc, device, monkeypatch):
+    from sandroid.ai import device_files
+
+    seen: list = []
+    monkeypatch.setattr(
+        device_files, "note_tool_read", lambda path, serial, t0, t1: seen.append(path)
+    )
+    device.files[PREFS] = b"plain"
+    look_svc.set_markers(FP, MARKERS)
+    ps.queue_file(PREFS, serial=SERIAL)
+    _settle(look_svc)
+    assert PREFS in seen
+    assert PREFS + "-wal" in seen
+
+
+def test_probe_without_device_hashes_still_dedupes_by_content(look_svc, device):
+    device.hashes = False  # no root: no sha256sum on the device
+    device.files[PREFS] = AD_ID.encode()
+    look_svc.set_markers(FP, MARKERS)
+    for _ in range(2):
+        ps.queue_file(PREFS, serial=SERIAL)
+        _settle(look_svc)
+    assert len(look_svc.hits_for_file(PREFS)) == 1
+    assert device.pulls.count(PREFS) == 2  # pulled, but scanned once
 
 
 # ------------------------------------------------------------ NetFlowSource

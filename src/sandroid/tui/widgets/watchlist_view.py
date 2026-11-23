@@ -51,6 +51,12 @@ line): an atomic write's ``.bak`` lives for milliseconds. There is no
 polling: with the monitor off nothing is tracked, and the lens says so.
 ``u``/``U`` pull by hand (``trigger: "manual"``).
 
+**Privacy scan** (identity profile): not this view's business any more. The
+lens hands visible, unwatched writes to ``privacy_scan.queue_file``, whose own
+worker pulls a private probe copy (never a version); on a hit it becomes the
+file's quick-look copy and reports on the pull signal (``quicklook`` outcome),
+which refreshes the row here like a ``v``.
+
 **Naming note** (also in ``spotlight_controller.py``): "Spotlight" is
 overloaded in this codebase. This module is about the *forensic* Spotlight
 Files watchlist (``ForensicService._spotlight_files``) -- it is unrelated to
@@ -208,8 +214,6 @@ class WatchlistView(Widget):
         self._session_baselined: set[str] = set()
         #: Type of each quick-look copy read so far (``None``: no copy).
         self._look_types: dict[str, file_inspect.FileType | None] = {}
-        #: The monitored app (from the monitor start): its privacy auto-watch.
-        self._monitored_package: str | None = None
         #: The session's marks (``lens_shell.Mark``), kept current by the
         #: Files lens: each kept version records the mark it was pulled in.
         self.marks: list = []
@@ -264,31 +268,6 @@ class WatchlistView(Widget):
     @property
     def has_watches(self) -> bool:
         return bool(self._rows or self._watched_patterns)
-
-    @property
-    def privacy_watching(self) -> bool:
-        """An identity profile auto-watches the monitored app's data folders
-        (session only, never persisted; see ``services/privacy_scan.py``).
-        """
-        return bool(self._privacy_patterns())
-
-    def _privacy_patterns(self) -> list[str]:
-        try:
-            from sandroid.services.privacy_scan import get_privacy_scan_service
-
-            service = get_privacy_scan_service()
-            return service.auto_watch_patterns(self._monitored_package)
-        except Exception:
-            return []
-
-    def _privacy_covers(self, path: str) -> bool:
-        try:
-            from sandroid.services.privacy_scan import get_privacy_scan_service
-
-            service = get_privacy_scan_service()
-            return service.auto_watch_covers(path, self._monitored_package)
-        except Exception:
-            return False
 
     def watched_by(self, path: str) -> str | None:
         """The literal path or pattern that watches ``path``, else None."""
@@ -472,7 +451,6 @@ class WatchlistView(Widget):
         :data:`SESSION_BASELINE_CAP` files; the rest are named in a log
         warning. Runs on the pull worker. Returns how many were started.
         """
-        self._monitored_package = package
         todo = [
             p
             for p in sorted(self._rows)
@@ -545,13 +523,6 @@ class WatchlistView(Widget):
         when = when or datetime.now()
         if path not in self._rows:
             pattern = self.watched_by(path)
-            if pattern is None and self._privacy_covers(path):
-                # Privacy auto-watch: pulled like a ★ file, but no row and
-                # nothing persisted.
-                timer, first = self._auto_timers.pop(path, (None, when))
-                self._stop_timer(timer)
-                self._auto_timers[path] = (self._start_timer(path), first)
-                return True
             if pattern is None or pattern == path:
                 return False
             if not get_forensic_service().add_spotlight_file(path):
@@ -602,7 +573,7 @@ class WatchlistView(Widget):
         self._toast_check.discard(path)
         info = self._rows.get(path)
         if info is None:
-            return  # a privacy auto-watch path (no row)
+            return  # unwatched meanwhile
         if path in self._auto_timers:
             return  # written again: the pending auto-pull follows (SETTLING)
         if info.state is RowState.SETTLING:
@@ -640,24 +611,14 @@ class WatchlistView(Widget):
     def fire_auto_pull(self, path: str) -> None:
         """The writes to ``path`` went quiet: pull it (``trigger: auto``)."""
         entry = self._auto_timers.pop(path, None)
-        privacy = path not in self._rows and self._privacy_covers(path)
-        if entry is None or (path not in self._rows and not privacy):
+        if entry is None or path not in self._rows:
             return
         _timer, first = entry
         if path in self._pulling:
             # A pull is still running: try again after another quiet period.
             self._auto_timers[path] = (self._start_timer(path), first)
             return
-        if privacy:
-            from sandroid.services.privacy_scan import get_privacy_scan_service
-
-            wait = get_privacy_scan_service().auto_watch_delay(path)
-            if wait > 0:  # at most one pull per AUTO_WATCH_MIN_INTERVAL_S
-                self._auto_timers[path] = (self._start_timer(path, wait), first)
-                return
-        self._start_pull(
-            [path], trigger="privacy" if privacy else "auto", event_time=first
-        )
+        self._start_pull([path], trigger="auto", event_time=first)
 
     # -- pull / diff --------------------------------------------------------
 

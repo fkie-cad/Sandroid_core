@@ -179,6 +179,12 @@ logcat_screen_backup = true
 profile = ""                            # id of the active profile
 mode = "off"                            # off | profile
 restart = "ask"                         # framework restart (SSAID/locale): ask | always | never
+# Privacy scan: auto scans flows and files as they come; manual scans nothing
+# live (Identity lens C = scan now; your own quick looks are still scanned).
+scan = "auto"                           # auto | manual
+# Scan the files the file monitor sees being written (a quick-look-style
+# copy of each file the Files lens shows, never a version).
+scan_files = true
 
 # MCP (Model Context Protocol) client — lets the (experimental) AI Chat call
 # tools hosted by external MCP servers. No server is configured by default, and

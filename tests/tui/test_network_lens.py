@@ -2010,41 +2010,49 @@ async def test_no_identity_column_without_a_profile(flow_dir, monkeypatch):
         assert _tinted(panel.table) == set()
 
 
-async def test_identity_column_appears_when_markers_arrive_later(flow_dir, monkeypatch):
-    """Markers found after the first draw (the identity service reads them
-    on a thread) add the Identity column without ``!``; ``!`` only filters.
+async def test_identity_column_appears_with_the_first_flow_hit(flow_dir, monkeypatch):
+    """A profile with markers but no flow hits yet: no Identity column (an
+    empty column says nothing), the caption says so in words. The first hit
+    found after the first draw adds the column without ``!``; ``!`` only
+    filters.
     """
     import privacy_fakes
+    from privacy_fakes import flow_hit
 
-    fake = privacy_fakes.install(monkeypatch, [], active=False)
+    fake = privacy_fakes.install(monkeypatch, [], active=True)
     app = _app()
     async with app.run_test(size=SIZE) as pilot:
         _ms, panel = await _lens_with_flows(app, pilot, flow_dir)
         total = panel.table.row_count
         assert "ident" not in [str(c.value) for c in panel.table.columns]
-        fake.is_active = True  # the scan got its markers
+        assert "identity: none found yet" in panel._caption_info()
+        fake.add(flow_hit("flow-2"))
         await until(
             pilot, lambda: "ident" in [str(c.value) for c in panel.table.columns]
         )
         assert not panel._profile_only
         assert panel.table.row_count == total  # no row filtered
+        assert "identity: none found yet" not in panel._caption_info()
 
 
-async def test_identity_column_whenever_identity_mode_is_on(flow_dir, monkeypatch):
+async def test_no_identity_column_for_file_hits_only(flow_dir, monkeypatch):
+    """Identity mode on and hits in files only: the Network lens has no
+    flow to name values for, so no column (the old identity-mode fallback
+    is gone).
+    """
     import privacy_fakes
+    from privacy_fakes import file_hit
 
     from sandroid.config import get_config
 
-    privacy_fakes.install(monkeypatch, [], active=False)  # no markers yet
+    privacy_fakes.install(monkeypatch, [file_hit("/data/data/x/f.txt")])
     monkeypatch.setattr(get_config().identity, "mode", "profile")
     app = _app()
     async with app.run_test(size=SIZE) as pilot:
         _ms, panel = await _lens_with_flows(app, pilot, flow_dir)
         widths = {str(c.key.value): c.width for c in panel.table.columns.values()}
-        assert "ident" in widths
-        assert not panel._profile_only
-        assert widths["ident"] == 18
-        assert widths["req"] >= 24  # Request keeps a readable width
+        assert "ident" not in widths
+        assert "identity: none found yet" in panel._caption_info()
 
 
 async def test_each_row_looks_up_its_profile_values_once(flow_dir, monkeypatch):

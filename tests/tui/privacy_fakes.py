@@ -1,6 +1,7 @@
 """An in-memory stand-in for the privacy scan service (lens tests).
 
 ``FakePrivacy`` has the query API the lenses use (``hits*``, ``has_hits``,
+``has_flow_hits`` / ``has_file_hits``, ``pending_files``, ``rescan``,
 ``tags_for_*``, ``add_listener``/``remove_listener``, ``is_active``,
 ``folder``, ``revision``) over a list of real
 :class:`~sandroid.services.privacy_scan.HitRecord` s; ``add(hit)`` delivers a
@@ -32,6 +33,10 @@ class FakePrivacy:
         self.tag_calls = 0
         #: Device paths with kept versions (``has_versions``).
         self.version_paths: set[str] = set()
+        #: Files waiting for the privacy pull worker (``pending_files``).
+        self.pending = 0
+        #: ``rescan`` calls: (serial, package).
+        self.rescans: list = []
 
     def has_versions(self, device_path) -> bool:
         from sandroid.core.adb_utils import canonical_device_path
@@ -40,6 +45,19 @@ class FakePrivacy:
 
     def has_hits(self) -> bool:
         return bool(self._hits)
+
+    def has_flow_hits(self) -> bool:
+        return any(h.flow_id for h in self._hits)
+
+    def has_file_hits(self) -> bool:
+        return any(h.device_path for h in self._hits)
+
+    def pending_files(self) -> int:
+        return self.pending
+
+    def rescan(self, serial=None, package=None) -> bool:
+        self.rescans.append((serial, package))
+        return True
 
     def hits(self, *, marker_id=None):
         return [h for h in self._hits if marker_id in (None, h.marker_id)]
