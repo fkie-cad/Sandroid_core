@@ -2251,9 +2251,19 @@ class SandroidTUI(App):
         ``action_action_key``'s ``h`` -> ``open_fritap_tab()`` jump for
         friTap. Injected as a callback (constructed in ``_init_controllers``)
         rather than the controller importing ``MainScreen`` directly.
+
+        A start from the AI chat (or with the focus in the chat dock) shows
+        the lens without taking the focus out of the chat: the next approval
+        card needs the keys (E2E: ``1``-``3`` ran as Files lens hotkeys).
         """
         ms = self._get_main_screen()
-        if ms is not None:
+        if ms is None:
+            return
+        controller = getattr(self, "_monitor_controller", None)
+        from_ai = bool(getattr(controller, "started_by_ai", False))
+        if from_ai or ms.chat_has_focus:
+            ms.show_lens_keep_chat_focus("files", sub_tab="files-monitor")
+        else:
             ms.open_files_tab(sub_tab="files-monitor")
 
     def action_spotlight_files(self) -> None:

@@ -932,3 +932,103 @@ async def test_approval_while_typing_in_the_chat_swallows_stray_letters(
         await pilot.press("escape")  # Esc = No
         await until(pilot, lambda: pending.done)
         assert pending.decision.choice == "no"
+
+
+# --------------------------------------------------------------------------
+# an AI-started monitor shows the Files lens, the keys stay in the chat
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_monitor_start(monkeypatch):
+    """``_start_monitor`` runs for real up to the device: fsmon is stubbed."""
+    from sandroid.core.fsmon import FSMon
+    from sandroid.services import get_task_service
+    from sandroid.tui.controllers.monitor_controller import MonitorController
+
+    monkeypatch.setattr(FSMon, "check_and_install_fsmon", classmethod(lambda c: None))
+    monkeypatch.setattr(
+        FSMon, "run_fsmon_by_path", classmethod(lambda c, path: object())
+    )
+    monkeypatch.setattr(MonitorController, "_start_output_reader", lambda s, w: None)
+    svc = get_task_service()
+    svc._tasks.pop("monitor", None)
+    yield
+    svc._tasks.pop("monitor", None)
+
+
+def _start_monitor_as_ai(app) -> bool:
+    from sandroid.tui.controllers.monitor_controller import MonitorConfig
+
+    config = MonitorConfig(mode="path", target_path="/data/", backend="fsmon")
+    # start_with_config marshals exactly this call onto the UI thread.
+    return app._monitor_controller._start_monitor_from_ai(config)
+
+
+async def test_ai_started_monitor_keeps_the_focus_in_the_chat(
+    tmp_path, monkeypatch, fake_monitor_start
+) -> None:
+    """E2E C5/C6/C22: the AI's monitor start jumped the focus to the Files
+    lens, and the next approval's 1-3 keys and note ran there as hotkeys.
+    """
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        await pilot.press("ctrl+y")
+        await settle(pilot)
+        assert app.focused.id == "chat-input"
+        assert ms.active_lens != "files"
+
+        assert _start_monitor_as_ai(app) is True
+        await settle(pilot)
+        assert ms.active_lens == "files"  # the lens is shown ...
+        assert ms.chat_has_focus  # ... but the keys stay in the chat
+        assert app.focused.id == "chat-input"
+        assert ms.chat_mode == "split"
+
+        # The next approval card takes the focus and gets the keys.
+        pending, event = _approval(tmp_path, monkeypatch)
+        panel = ms.query_one("#chat-panel")
+        panel._sink(event)
+        await until(pilot, lambda: panel.pending_prompt() is not None)
+        prompt = panel.pending_prompt()
+        await until(pilot, lambda: prompt.has_focus)
+        await pilot.press("1")
+        await until(pilot, lambda: pending.done)
+        assert pending.decision.choice == "once"
+
+
+async def test_ai_started_monitor_with_no_focus_puts_it_in_the_chat(
+    fake_monitor_start,
+) -> None:
+    """The approval card that started the monitor was just removed (focus
+    nowhere): the focus goes back into the chat, not to the lens.
+    """
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        await pilot.press("ctrl+y")
+        await settle(pilot)
+        ms.set_focus(None)  # no settle: the start runs right after
+        assert _start_monitor_as_ai(app) is True
+        await settle(pilot)
+        assert ms.active_lens == "files"
+        assert ms.chat_has_focus
+
+
+async def test_user_started_monitor_still_focuses_the_files_lens(
+    fake_monitor_start,
+) -> None:
+    """Started from the lens (key ``o``), the Files lens takes the focus."""
+    from sandroid.tui.controllers.monitor_controller import MonitorConfig
+
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        ms.lens_widget().focus()
+        await settle(pilot)
+        config = MonitorConfig(mode="path", target_path="/data/", backend="fsmon")
+        assert app._monitor_controller._start_monitor(config) is True
+        await settle(pilot)
+        assert ms.active_lens == "files"
+        assert ms.lens_widget("files") in app.focused.ancestors_with_self

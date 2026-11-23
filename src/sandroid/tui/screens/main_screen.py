@@ -866,11 +866,17 @@ class MainScreen(Screen):
         except Exception:
             return None
 
-    def switch_lens(self, lens_id: str) -> None:
-        """Make ``lens_id`` the active lens and focus it."""
+    def switch_lens(self, lens_id: str, *, focus: bool = True) -> None:
+        """Make ``lens_id`` the active lens and focus it.
+
+        Args:
+            lens_id: The lens to show.
+            focus: False shows the lens but leaves the focus where it is
+                (e.g. in the chat dock, when an AI tool switched the lens).
+        """
         spec = LENS_BY_ID.get(lens_id)
         if spec is not None:
-            self._select_bottom_tab(spec.widget_id)
+            self._select_bottom_tab(spec.widget_id, focus=focus)
 
     def cycle_lens(self, delta: int) -> None:
         """Switch to the lens ``delta`` steps away (wraps)."""
@@ -928,8 +934,13 @@ class MainScreen(Screen):
         """Return the active lens body widget, if any."""
         return self.lens_widget()
 
-    def _select_bottom_tab(self, panel_id: str) -> None:
-        """Switch the active lens (by body widget id) and focus it."""
+    def _select_bottom_tab(self, panel_id: str, *, focus: bool = True) -> None:
+        """Switch the active lens (by body widget id) and focus it.
+
+        With ``focus=False`` the lens is shown but the focus and the chat
+        layout stay as they are: an AI tool that switches the lens must not
+        pull the keys out of the chat (its next approval card needs them).
+        """
         try:
             self.query_one("#lens-body", ContentSwitcher).current = panel_id
         except Exception:
@@ -937,7 +948,7 @@ class MainScreen(Screen):
         # A maximized chat hides the lens: switching lenses means "show me
         # the lens", so a chosen max goes back to the split, and a window
         # too short for a split closes the chat.
-        if self.chat_is_maximized:
+        if focus and self.chat_is_maximized:
             if self._chat_too_short():
                 self.close_chat()
             else:
@@ -956,7 +967,8 @@ class MainScreen(Screen):
         try:
             panel = self.query_one(f"#{panel_id}")
             panel.disabled = False
-            panel.focus()
+            if focus:
+                panel.focus()
         except Exception:
             pass
         # The other lenses go inert once focus has moved (queued after the
@@ -979,7 +991,8 @@ class MainScreen(Screen):
                         logger.debug("lens hook %s failed", hook, exc_info=True)
         except Exception:
             pass
-        self.call_after_refresh(self._ensure_view_focus, self._keys_routed())
+        if focus:
+            self.call_after_refresh(self._ensure_view_focus, self._keys_routed())
         # Whenever the lens changes -- by any means -- the active nav level
         # goes back to "outer" and stale inner highlights are cleared.
         self._reset_nav_level_to_outer()
@@ -1169,7 +1182,7 @@ class MainScreen(Screen):
         except Exception:
             pass
 
-    def open_files_tab(self, sub_tab: str | None = None) -> None:
+    def open_files_tab(self, sub_tab: str | None = None, *, focus: bool = True) -> None:
         """Switch to the Files lens (legacy ``sub_tab`` ids still accepted).
 
         The Files lens is one table now; ``sub_tab`` is a pre-lens id that
@@ -1177,12 +1190,18 @@ class MainScreen(Screen):
         on the first, watched row, ``"files-monitor"`` just shows the table.
         ``"files-diffs"`` is redirected to the Runs lens (Play lands on it on
         every press).
+
+        Args:
+            sub_tab: The legacy sub-tab id, or None.
+            focus: False shows the lens without moving the focus (see
+                :meth:`switch_lens`); the sub-tab hook, which focuses the
+                table, is then skipped.
         """
         if sub_tab in _SUBTAB_TO_LENS:
-            self.switch_lens(_SUBTAB_TO_LENS[sub_tab])
+            self.switch_lens(_SUBTAB_TO_LENS[sub_tab], focus=focus)
             return
-        self.switch_lens("files")
-        if sub_tab:
+        self.switch_lens("files", focus=focus)
+        if sub_tab and focus:
             try:
                 panel = self.query_one("#files-panel")
                 if hasattr(panel, "select_subtab"):
@@ -1664,6 +1683,39 @@ class MainScreen(Screen):
             return self.query_one("#chat-input")
         except Exception:
             return None
+
+    def show_lens_keep_chat_focus(
+        self, lens_id: str, sub_tab: str | None = None
+    ) -> None:
+        """Show a lens for the AI chat; the keys stay in the chat.
+
+        When the focus is inside the chat dock (or nowhere, e.g. the
+        approval card that started the action was just removed) the lens
+        switch does not move it; once the switch has settled, the chat's
+        focus target (a waiting approval card, else the input) gets the
+        focus back if it slipped out. With the focus elsewhere (the user is
+        working in a lens) this is a plain switch. E2E: an AI monitor start
+        jumped the focus to the Files lens, and the next approval's ``1``-``3``
+        keys and note ran there as hotkeys.
+
+        Args:
+            lens_id: The lens to show (``"files"`` uses ``open_files_tab``).
+            sub_tab: Legacy sub-tab id for the Files lens, or None.
+        """
+        keep = self.chat_is_open and (self.focused is None or self.chat_has_focus)
+        if lens_id == "files":
+            self.open_files_tab(sub_tab=sub_tab, focus=not keep)
+        else:
+            self.switch_lens(lens_id, focus=not keep)
+        if keep:
+            self.call_after_refresh(self._keep_focus_in_chat, self._keys_routed())
+
+    def _keep_focus_in_chat(self, keys_at_switch: int | None = None) -> None:
+        """Put the focus back in the chat unless a key moved it since."""
+        if keys_at_switch is not None and self._keys_routed() != keys_at_switch:
+            return
+        if self.chat_is_open and not self.chat_has_focus:
+            self._focus_chat_input()
 
     def _focus_chat_input(self) -> None:
         """Focus the chat: a waiting approval card first, else the input."""

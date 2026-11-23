@@ -2141,6 +2141,10 @@ class MonitorController:
         # False during that window. Guards against a second 'o' press (or resume)
         # opening the config modal / starting a concurrent session mid-preflight.
         self._start_pending = False
+        #: The current / last start came from the AI chat
+        #: (:meth:`start_with_config`): the ``open_files_tab`` hook then keeps
+        #: the keyboard focus in the chat (see :attr:`started_by_ai`).
+        self._started_by_ai = False
         #: Why the last start was refused (a Whole device session on fsmon;
         #: None: not refused). Reported by :meth:`start_with_config`.
         self.last_refusal: str | None = None
@@ -2179,6 +2183,16 @@ class MonitorController:
     # =========================================================================
     # Monitor Status
     # =========================================================================
+
+    @property
+    def started_by_ai(self) -> bool:
+        """The current / last start came from the AI chat.
+
+        Read by the ``open_files_tab`` hook: an AI-started monitor shows the
+        Files lens without pulling the focus out of the chat dock, whose next
+        approval card needs the keys.
+        """
+        return self._started_by_ai
 
     def is_running(self) -> bool:
         """Check if Monitor is currently running.
@@ -2316,6 +2330,10 @@ class MonitorController:
     # Monitor Operations
     # =========================================================================
 
+    def _start_monitor_from_ai(self, config: MonitorConfig) -> bool:
+        """``_start_monitor`` for the AI chat (marshaled as a plain callable)."""
+        return self._start_monitor(config, from_ai=True)
+
     def start_with_config(self, config: MonitorConfig) -> dict[str, Any]:
         """Start monitor from the AI chat -- thin wrapper around ``_start_monitor``.
 
@@ -2361,7 +2379,7 @@ class MonitorController:
             ``pending`` is True only for the async kprobe/auto case where
             the real outcome isn't known yet.
         """
-        launched = self._call_from_thread(self._start_monitor, config)
+        launched = self._call_from_thread(self._start_monitor_from_ai, config)
         fallback_target = (
             config.target_pid if config.mode == "pid" else config.target_path
         )
@@ -2480,7 +2498,7 @@ class MonitorController:
             pref = self._get_monitor_backend()
         return pref if pref in ("fsmon", "kprobe") else "kprobe"
 
-    def _start_monitor(self, config: MonitorConfig) -> bool:
+    def _start_monitor(self, config: MonitorConfig, *, from_ai: bool = False) -> bool:
         """Start Monitor, selecting the backend ABOVE any fsmon binary install.
 
         The backend decision precedes ``FSMon.check_and_install_fsmon`` so a
@@ -2500,6 +2518,9 @@ class MonitorController:
 
         Args:
             config: MonitorConfig from the configuration modal.
+            from_ai: The AI chat started it (:meth:`start_with_config`);
+                exposed as :attr:`started_by_ai` for the ``open_files_tab``
+                hook.
 
         Returns:
             True if Monitor was started (or a kprobe start was initiated).
@@ -2513,6 +2534,7 @@ class MonitorController:
         self._load_done_at = None
         self._resume_after_load = None
         self._start_pending = True
+        self._started_by_ai = from_ai
         self.last_refusal = None
 
         pref = self._resolve_backend_pref(config)
