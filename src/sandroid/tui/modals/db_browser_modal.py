@@ -10,7 +10,11 @@ version, a quick-look copy or a Rewind run copy):
 * ``/`` a search through every cell of every table, ``n`` / ``N`` step
   through the matches;
 * ``:`` one read-only query (SELECT, read pragmas) on the local copy;
-* ``Enter`` one cell in full (long text, JSON, a BLOB as hex).
+* ``Enter`` one cell in full (long text, JSON, a BLOB as hex);
+* AI content marks of the file (``marks``): marked tables say "N marked",
+  marked column headers, rows (the row number too) and cells take their
+  set's colour; with no search active ``n`` / ``N`` step through the marks
+  ("AI mark 2 of 7 · reason"), and Esc on a search goes back to them.
 
 Everything reads a private copy (:class:`~sandroid.core.file_inspect.SqliteBrowser`);
 nothing here touches the device or the pulled files. The modal returns the
@@ -22,6 +26,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -35,10 +40,14 @@ from textual.widgets import DataTable, Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
 from sandroid.core import file_inspect as fi
+from sandroid.services import content_marks as cm
 from sandroid.tui.modals.base import ForensicModal, KeyHintFooter
 from sandroid.tui.themes import lens_palette
+from sandroid.tui.widgets.highlight_bar import mark_name_style, mark_style
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from textual.app import ComposeResult
 
 logger = logging.getLogger(__name__)
@@ -50,6 +59,10 @@ CELL_HEX_BYTES = 4096
 
 HINT_GRID = (
     "{ } table  [ ] page  / search  n N match  s schema  : query  Enter cell  Esc close"
+)
+HINT_GRID_MARKS = (
+    "{ } table  [ ] page  / search  n N AI mark or match  s schema  : query  "
+    "Enter cell  Esc close"
 )
 HINT_LIST = "↑↓ table  Enter rows  / search  s schema  : query  Esc close"
 HINT_SEARCH = "Enter search all tables  Esc cancel"
@@ -65,14 +78,106 @@ def _mark() -> Style:
     return Style(color=pal.bg, bgcolor=pal.warn, bold=True)
 
 
+@dataclass(frozen=True)
+class MarkHit:
+    """One AI mark found in the database (the browser steps through them).
+
+    Attributes:
+        table: The table (its own spelling).
+        row: The row's position in page order (``None``: a table or column
+            mark).
+        column: The column's index (``None``: a table or row mark).
+        slot: The colour slot of the mark's highlight set.
+        reason: Why it was marked.
+        words: Where, in words (``table users column email row id=42``).
+    """
+
+    table: str
+    row: int | None
+    column: int | None
+    slot: int
+    reason: str = ""
+    words: str = ""
+
+
+def resolve_marks(
+    browser: fi.SqliteBrowser, marks: Iterable[Any]
+) -> tuple[list[MarkHit], int]:
+    """Place the AI marks in the browser's tables: ``(hits in table-list,
+    row and column order, marks not found)``. Rows are found by identity
+    (:meth:`~sandroid.core.file_inspect.SqliteBrowser.locate`), so their
+    positions match the pages and the search.
+    """
+    names = [t.name for t in browser.tables]
+    folded: dict[str, str] = {}
+    for name in names:
+        folded.setdefault(name.casefold(), name)
+    hits: list[MarkHit] = []
+    missing = 0
+    for m in marks:
+        anchor = getattr(m, "anchor", None) or {}
+        table = folded.get(str(anchor.get("table", "")).casefold())
+        if table is None:
+            missing += 1
+            continue
+        column = None
+        if "column" in anchor:
+            info = browser.table(table)
+            want = str(anchor["column"]).casefold()
+            column = next(
+                (
+                    i
+                    for i, c in enumerate(info.columns if info is not None else [])
+                    if str(c).casefold() == want
+                ),
+                None,
+            )
+            if column is None:
+                missing += 1
+                continue
+        row = None
+        if "row" in anchor:
+            row = browser.locate(table, anchor["row"])
+            if row is None:
+                missing += 1
+                continue
+        hits.append(
+            MarkHit(
+                table,
+                row,
+                column,
+                int(getattr(m, "slot", 0) or 0),
+                str(getattr(m, "reason", "") or ""),
+                cm.mark_words(anchor),
+            )
+        )
+    order = {name: i for i, name in enumerate(names)}
+    hits.sort(
+        key=lambda h: (
+            order.get(h.table, 0),
+            -1 if h.row is None else h.row,
+            -1 if h.column is None else h.column,
+        )
+    )
+    return hits, missing
+
+
 def cell_text(
-    value: Any, column: str = "", needle: str = "", hit: bool = False
+    value: Any,
+    column: str = "",
+    needle: str = "",
+    hit: bool = False,
+    mark: Style | None = None,
 ) -> Text:
     """One grid cell: shortened, a time hint for epoch values, a search
-    match marked (the whole cell when the match is inside a BLOB).
+    match marked (the whole cell when the match is inside a BLOB); ``mark``
+    colours a cell the AI marked (its row or the cell itself).
     """
     if value is None:
-        return Text("NULL", style=f"italic {_c('dim')}")
+        text = Text("NULL", style=f"italic {_c('dim')}")
+        if mark is not None:
+            text.stylize(mark)
+        return text
     shown = fi.format_value(value)
     if len(shown) > CELL_CHARS:
         shown = shown[: CELL_CHARS - 1] + "…"
@@ -80,6 +185,8 @@ def cell_text(
     hint = fi.timestamp_hint(value, column)
     if hint:
         text.append(f" ({hint})", style=_c("dim"))
+    if mark is not None:
+        text.stylize(mark)
     if hit and needle:
         if not text.highlight_words([needle], _mark(), case_sensitive=False):
             text.stylize(_mark())
@@ -276,11 +383,23 @@ class DbBrowserModal(ForensicModal[str | None]):
     }
     """
 
-    def __init__(self, file: Path, title: str, table: str | None = None) -> None:
+    def __init__(
+        self,
+        file: Path,
+        title: str,
+        table: str | None = None,
+        marks: Iterable[Any] = (),
+    ) -> None:
         super().__init__()
         self._file = Path(file)
         self._title = title
         self._want_table = table
+        #: AI marks inside the database (``PlacedMark``-like: anchor,
+        #: reason, slot); placed on the worker (:func:`resolve_marks`).
+        self._marks = [m for m in marks if "table" in (m.anchor or {})]
+        self._mark_hits: list[MarkHit] = []
+        self._marks_missing = 0
+        self._mark_index = -1
         self._browser: fi.SqliteBrowser | None = None
         self._table: str | None = None
         self._offset = 0
@@ -324,9 +443,10 @@ class DbBrowserModal(ForensicModal[str | None]):
                     with ScrollableContainer(id="dbb-schema"):
                         yield Static(id="dbb-schema-body")
             yield Input(id="dbb-input")
+            grid_hint = HINT_GRID_MARKS if self._marks else HINT_GRID
             yield KeyHintFooter(
                 hints={
-                    "default": f"[dim]{HINT_GRID}[/dim]",
+                    "default": f"[dim]{grid_hint}[/dim]",
                     "list": f"[dim]{HINT_LIST}[/dim]",
                     "input": f"[dim]{HINT_SEARCH}[/dim]",
                 }
@@ -364,16 +484,30 @@ class DbBrowserModal(ForensicModal[str | None]):
         if self._closed:
             browser.close()
             return
+        hits: list[MarkHit] = []
+        missing = 0
+        if self._marks:
+            try:
+                hits, missing = resolve_marks(browser, self._marks)
+            except Exception:
+                logger.debug("db browser: placing the AI marks failed", exc_info=True)
         try:
-            app.call_from_thread(self._opened, browser)
+            app.call_from_thread(self._opened, browser, hits, missing)
         except Exception:
             browser.close()
 
-    def _opened(self, browser: fi.SqliteBrowser) -> None:
+    def _opened(
+        self,
+        browser: fi.SqliteBrowser,
+        hits: list[MarkHit] | None = None,
+        missing: int = 0,
+    ) -> None:
         if self._closed or not self.is_attached:
             browser.close()
             return
         self._browser = browser
+        self._mark_hits = list(hits or [])
+        self._marks_missing = missing
         names = [t.name for t in browser.tables]
         if not names:
             self._show_error("No tables.")
@@ -398,6 +532,9 @@ class DbBrowserModal(ForensicModal[str | None]):
         counts: dict[str, int] = {}
         for hit in self._hits:
             counts[hit.table] = counts.get(hit.table, 0) + 1
+        marked: dict[str, list[MarkHit]] = {}
+        for mark in self._mark_hits:
+            marked.setdefault(mark.table, []).append(mark)
         options = []
         for t in self._browser.tables:
             prompt = Text(t.name, style=_c("text"), no_wrap=True, overflow="ellipsis")
@@ -408,6 +545,11 @@ class DbBrowserModal(ForensicModal[str | None]):
                 if t.kind == "view":
                     detail = f"view · {detail}"
             prompt.append(f"  {detail}", style=_c("dim"))
+            if marked.get(t.name):
+                mine = marked[t.name]
+                prompt.append(
+                    f"  {len(mine):,} marked", style=mark_name_style(mine[0].slot)
+                )
             if counts.get(t.name):
                 prompt.append(f"  {counts[t.name]:,} found", style=f"bold {_c('warn')}")
             options.append(Option(prompt, id=t.name))
@@ -469,13 +611,40 @@ class DbBrowserModal(ForensicModal[str | None]):
         self._fill_grid()
         self._update_head()
 
+    def _table_marks(
+        self,
+    ) -> tuple[dict[int, int], dict[int, int], dict[tuple[int, int], int]]:
+        """The shown table's marks as slots: ``(columns, rows, cells)``."""
+        cols: dict[int, int] = {}
+        rows: dict[int, int] = {}
+        cells: dict[tuple[int, int], int] = {}
+        if self._view != "table":
+            return cols, rows, cells
+        for mark in self._mark_hits:
+            if mark.table != self._table:
+                continue
+            if mark.row is None and mark.column is not None:
+                cols.setdefault(mark.column, mark.slot)
+            elif mark.row is not None and mark.column is None:
+                rows.setdefault(mark.row, mark.slot)
+            elif mark.row is not None and mark.column is not None:
+                cells.setdefault((mark.row, mark.column), mark.slot)
+        return cols, rows, cells
+
     def _fill_grid(self) -> None:
         grid = self.query_one("#dbb-grid", DataTable)
         grid.clear(columns=True)
         if not self._columns:
             return
-        for name in self._columns:
-            grid.add_column(Text(name, style=f"bold {_c('muted')}"), key=None)
+        mark_cols, mark_rows, mark_cells = self._table_marks()
+        for c, name in enumerate(self._columns):
+            slot = mark_cols.get(c)
+            header = (
+                Text(name, style=Style.parse(mark_name_style(slot)) + mark_style(slot))
+                if slot is not None
+                else Text(name, style=f"bold {_c('muted')}")
+            )
+            grid.add_column(header, key=None)
         cells = (
             self._hit_cells.get(self._table or "", set())
             if self._view == "table"
@@ -483,18 +652,30 @@ class DbBrowserModal(ForensicModal[str | None]):
         )
         base = self._offset if self._view == "table" else 0
         for i, row in enumerate(self._rows):
+            pos = base + i
+            row_slot = mark_rows.get(pos)
             grid.add_row(
                 *(
                     cell_text(
                         value,
                         self._columns[c] if c < len(self._columns) else "",
                         self._needle,
-                        (base + i, c) in cells,
+                        (pos, c) in cells,
+                        self._mark_of(mark_cells.get((pos, c), row_slot)),
                     )
                     for c, value in enumerate(row)
                 ),
-                label=Text(str(base + i + 1), style=_c("dim")),
+                label=Text(
+                    str(pos + 1),
+                    style=(
+                        mark_name_style(row_slot) if row_slot is not None else _c("dim")
+                    ),
+                ),
             )
+
+    @staticmethod
+    def _mark_of(slot: int | None) -> Style | None:
+        return mark_style(slot) if slot is not None else None
 
     def _total_rows(self) -> int | None:
         if self._browser is None or self._table is None:
@@ -538,6 +719,8 @@ class DbBrowserModal(ForensicModal[str | None]):
             text.append(" · no rows", style=_c("dim"))
         if self.has_class("-schema"):
             text.append(" · schema", style=_c("muted"))
+        if not self._needle and self._mark_hits:
+            text.append_text(self._marks_words())
         if self._needle:
             n = len(self._hits)
             if self._searching is not None:
@@ -552,6 +735,27 @@ class DbBrowserModal(ForensicModal[str | None]):
             else:
                 text.append(f" · “{self._needle}” not found", style=_c("dim"))
         head.update(text)
+
+    def _marks_words(self) -> Text:
+        """`` · AI mark 2 of 7 · reason`` (or how many there are)."""
+        text = Text()
+        n = len(self._mark_hits)
+        if 0 <= self._mark_index < n:
+            mark = self._mark_hits[self._mark_index]
+            text.append(" · ", style=_c("dim"))
+            text.append(
+                f"AI mark {self._mark_index + 1} of {n}",
+                style=mark_name_style(mark.slot),
+            )
+            text.append(f" · {mark.reason or mark.words}", style=_c("muted"))
+        else:
+            text.append(
+                f" · {n} AI mark{'s' if n != 1 else ''}, n steps through them",
+                style=_c("muted"),
+            )
+        if self._marks_missing:
+            text.append(f" · {self._marks_missing} not found", style=_c("dim"))
+        return text
 
     # -- actions -----------------------------------------------------------------
 
@@ -659,6 +863,10 @@ class DbBrowserModal(ForensicModal[str | None]):
         if self._view == "query" and self._table is not None:
             self._show_table(self._table, self._offset)
             return
+        if self._needle and self._mark_hits:
+            # A search over AI marks: Esc ends it, n / N step marks again.
+            self._start_search("")
+            return
         self._dismiss_with_refresh(self._table)
 
     # j / k (SandroidModal): move the focused grid / list.
@@ -742,6 +950,9 @@ class DbBrowserModal(ForensicModal[str | None]):
         self._update_head()
 
     def action_step_hit(self, delta: int) -> None:
+        if not self._needle and self._mark_hits:
+            self._step_mark(delta)
+            return
         if not self._hits:
             if self._needle:
                 self.app.notify(f"No match for “{self._needle}”.", timeout=3)
@@ -767,6 +978,53 @@ class DbBrowserModal(ForensicModal[str | None]):
         grid = self.query_one("#dbb-grid", DataTable)
         try:
             grid.move_cursor(row=hit.row - offset, column=hit.column, animate=False)
+        except Exception:
+            pass
+        grid.focus()
+
+    # -- AI marks ----------------------------------------------------------------
+
+    def _step_mark(self, delta: int) -> None:
+        n = len(self._mark_hits)
+        if self._mark_index < 0:
+            index = self._first_mark_index() if delta > 0 else n - 1
+        else:
+            index = (self._mark_index + delta) % n
+        self._goto_mark(index)
+
+    def _first_mark_index(self) -> int:
+        """The first mark at or after the current table and page."""
+        names = self._tables()
+        here = names.index(self._table) if self._table in names else 0
+        offset = self._offset if self._view == "table" else 0
+        for i, mark in enumerate(self._mark_hits):
+            pos = names.index(mark.table) if mark.table in names else 0
+            if (pos, mark.row if mark.row is not None else offset) >= (here, offset):
+                return i
+        return 0
+
+    def _goto_mark(self, index: int) -> None:
+        mark = self._mark_hits[index]
+        self._mark_index = index
+        if mark.row is not None:
+            offset = (mark.row // fi.BROWSE_PAGE_ROWS) * fi.BROWSE_PAGE_ROWS
+        elif mark.table == self._table and self._view == "table":
+            offset = self._offset
+        else:
+            offset = 0
+        if (
+            self._view != "table"
+            or mark.table != self._table
+            or offset != self._offset
+            or self.has_class("-schema")
+        ):
+            self._show_table(mark.table, offset)
+        else:
+            self._update_head()
+        grid = self.query_one("#dbb-grid", DataTable)
+        row = mark.row - offset if mark.row is not None else grid.cursor_coordinate.row
+        try:
+            grid.move_cursor(row=row, column=mark.column or 0, animate=False)
         except Exception:
             pass
         grid.focus()

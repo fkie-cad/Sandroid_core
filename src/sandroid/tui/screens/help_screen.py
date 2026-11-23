@@ -348,11 +348,16 @@ _HAND_SECTIONS: dict[str, list[tuple[str, str, tuple[str, ...]]]] = {
         ("{ / }", "Previous / next table", ()),
         ("[ / ]", "Previous / next page of rows", ()),
         ("/", "Find text in every table", ()),
-        ("n / N", "Next / previous match", ()),
+        ("n / N", "Next / previous match; with no search, AI mark", ()),
         ("s", "Schema: columns, CREATE statement, indexes, triggers", ()),
         (":", "Read-only query (SELECT) on the local copy", ()),
         ("Enter", "The whole cell (long text, JSON, BLOB as hex)", ()),
-        ("Esc", "Close the field, schema or query, then the browser", ()),
+        (
+            "Esc",
+            "Close the field, schema or query; with AI marks, end a search; "
+            "then the browser",
+            (),
+        ),
     ],
     # z elsewhere: the full-screen view (widgets/file_inspect.py).
     "Zoom view (z)": [
