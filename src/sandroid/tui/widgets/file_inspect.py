@@ -1948,29 +1948,8 @@ def _privacy_sections(path: str, version: Version) -> list[Section]:
 # ---------------------------------------------------------------------------
 
 
-def run_copies(scope: str | None, path: str) -> tuple[Path | None, Path | None]:
-    """``(before, after)`` copies of ``path`` a run kept under ``raw/``."""
-    if not scope:
-        return None, None
-    try:
-        from sandroid.core import run_history
-
-        run_dir = run_history.run_dir_for_scope(scope)
-    except Exception:
-        run_dir = None
-    if run_dir is None:
-        return None, None
-    rel = path.lstrip("/")
-
-    def find(*slots: str) -> Path | None:
-        for base in (run_dir / "raw", run_dir):
-            for slot in slots:
-                candidate = base / slot / rel
-                if candidate.is_file():
-                    return candidate
-        return None
-
-    return find("first_pull"), find("second_pull", "new_pull")
+# Moved to the core (the AI tools use it too); re-exported here.
+from sandroid.core.run_history import run_copies
 
 
 def review_diff_body(

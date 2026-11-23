@@ -670,6 +670,34 @@ def run_dir_for_scope(scope: str | os.PathLike[str] | None) -> Path | None:
     return None
 
 
+def run_copies(scope: str | None, path: str) -> tuple[Path | None, Path | None]:
+    """``(before, after)`` copies of ``path`` a run kept under ``raw/``.
+
+    ``scope`` is the run's scope id (:func:`run_dir_for_scope`); either copy
+    is ``None`` when the run did not keep it (a new file has no *before*, a
+    deleted one no *after*).
+    """
+    if not scope:
+        return None, None
+    try:
+        run_dir = run_dir_for_scope(scope)
+    except Exception:
+        run_dir = None
+    if run_dir is None:
+        return None, None
+    rel = path.lstrip("/")
+
+    def find(*slots: str) -> Path | None:
+        for base in (run_dir / "raw", run_dir):
+            for slot in slots:
+                candidate = base / slot / rel
+                if candidate.is_file():
+                    return candidate
+        return None
+
+    return find("first_pull"), find("second_pull", "new_pull")
+
+
 def load_run_dir(run_dir: str | os.PathLike[str]) -> RunRecord:
     """Load the :class:`RunRecord` stored in a run folder (label applied).
 
@@ -860,6 +888,7 @@ __all__ = [
     "read_results_doc",
     "recording_digest",
     "resolve_scope",
+    "run_copies",
     "run_count",
     "run_dir_for_scope",
     "run_time_window",

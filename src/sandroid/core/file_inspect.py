@@ -48,7 +48,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from logging import getLogger
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = getLogger(__name__)
 
@@ -1744,6 +1747,246 @@ def render_plain_diff(doc: dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# SQLite row identity: how a row is named and in which order rows are read
+# ---------------------------------------------------------------------------
+
+#: Names that reach a rowid table's rowid, in the order tried (a real column
+#: called ``rowid`` shadows the first).
+ROWID_NAMES = ("rowid", "_rowid_", "oid")
+
+_WITHOUT_ROWID = re.compile(r"\bWITHOUT\s+ROWID\b", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class RowIdentity:
+    """How the rows of one table are named and ordered.
+
+    A rowid table is always read in rowid order (``ORDER BY rowid``, its
+    natural order); its declared primary key, when it has one, only *names*
+    a row. A ``WITHOUT ROWID`` table is named and ordered by its primary
+    key. Views and virtual tables have no identity (``None``).
+
+    Attributes:
+        columns: The declared primary-key columns, in key order (empty: the
+            rowid names the row).
+        rowid: The name that reaches the rowid (``rowid``, or ``_rowid_`` /
+            ``oid`` when a real column shadows it); ``None`` for a
+            ``WITHOUT ROWID`` table.
+    """
+
+    columns: tuple[str, ...] = ()
+    rowid: str | None = "rowid"
+
+    @property
+    def kind(self) -> str:
+        """``pk`` (named by key columns) or ``rowid``."""
+        return "pk" if self.columns else "rowid"
+
+    @property
+    def order_by(self) -> str:
+        """The ``ORDER BY`` expression of the scan order."""
+        if self.rowid:
+            return self.rowid
+        return ", ".join(_qi(c) for c in self.columns)
+
+    def describe(self) -> str | list[str]:
+        """``"rowid"`` or the key column names (tool output)."""
+        return list(self.columns) if self.columns else "rowid"
+
+    def ident(self, columns: list[str], values: tuple, rowid: Any = None) -> tuple:
+        """The canonical identity of one row (see :func:`row_ident`).
+
+        Args:
+            columns: The row's column names (``SELECT *`` order).
+            values: The row's values.
+            rowid: Its rowid (rowid tables without a declared key).
+        """
+        if not self.columns:
+            return ("rowid", rowid)
+        index = _column_index(columns)
+        pairs = []
+        for name in self.columns:
+            i = index.get(name.casefold())
+            pairs.append((name, values[i] if i is not None else None))
+        return ("pk", tuple(sorted(pairs, key=lambda p: p[0])))
+
+
+def _column_index(columns: list[str]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for i, name in enumerate(columns):
+        out.setdefault(str(name).casefold(), i)
+    return out
+
+
+def row_ident(spec: Any) -> tuple | None:
+    """A row's identity as a hashable tuple.
+
+    Accepts the row part of a mark anchor (``{"rowid": 7}`` /
+    ``{"pk": {"id": 42}}``) or an identity tuple: ``("rowid", 7)`` or
+    ``("pk", (("id", 42),))`` (key columns sorted by name). ``None`` for
+    anything else.
+    """
+    if isinstance(spec, tuple) and len(spec) == 2 and spec[0] in ("rowid", "pk"):
+        if spec[0] == "rowid":
+            return spec
+        try:
+            return ("pk", tuple(sorted(spec[1], key=lambda p: p[0])))
+        except (TypeError, ValueError):
+            return None
+    if isinstance(spec, dict) and len(spec) == 1:
+        if "rowid" in spec:
+            return ("rowid", spec["rowid"])
+        pk = spec.get("pk")
+        if isinstance(pk, dict) and pk:
+            return ("pk", tuple(sorted(pk.items(), key=lambda p: str(p[0]))))
+    return None
+
+
+def ident_spec(ident: tuple) -> dict[str, Any]:
+    """The anchor form of an identity tuple (inverse of :func:`row_ident`)."""
+    if ident[0] == "rowid":
+        return {"rowid": ident[1]}
+    return {"pk": dict(ident[1])}
+
+
+def _is_without_rowid(con: sqlite3.Connection, table: str, sql: str) -> bool:
+    with contextlib.suppress(sqlite3.Error):
+        rows = con.execute(f"PRAGMA table_list({_qi(table)})").fetchall()
+        for row in rows:
+            if row[1] == table and len(row) > 4:
+                return bool(row[4])
+    # Older SQLite: the table options follow the last ")" of the CREATE.
+    return bool(_WITHOUT_ROWID.search(sql[sql.rfind(")") + 1 :]))
+
+
+def table_identity(con: sqlite3.Connection, table: str) -> RowIdentity | None:
+    """The :class:`RowIdentity` of ``table`` (``None``: a view, a virtual or
+    an unknown table, or a rowid table whose three rowid names are all
+    shadowed and that has no key).
+    """
+    row = con.execute(
+        "SELECT type, sql FROM sqlite_master WHERE name = ?", (table,)
+    ).fetchone()
+    if row is None or row[0] != "table":
+        return None
+    sql = row[1] or ""
+    if sql.lstrip().upper().startswith("CREATE VIRTUAL"):
+        return None
+    try:
+        info = con.execute(f"PRAGMA table_xinfo({_qi(table)})").fetchall()
+    except sqlite3.Error:
+        info = con.execute(f"PRAGMA table_info({_qi(table)})").fetchall()
+    names = {str(r[1]).casefold() for r in info}
+    pk = tuple(r[1] for r in sorted((r for r in info if r[5]), key=lambda r: r[5]))
+    if _is_without_rowid(con, table, sql):
+        return RowIdentity(pk, None) if pk else None
+    alias = next((n for n in ROWID_NAMES if n not in names), None)
+    if alias is None and not pk:
+        return None
+    return RowIdentity(pk, alias)
+
+
+def scan_sql(table: str, identity: RowIdentity | None, *, with_rowid: bool) -> str:
+    """``SELECT [rowid,] * FROM table ORDER BY <identity>``: the one row
+    order of the Inspector, the database browser, its search and
+    :func:`locate_row` (no ``ORDER BY`` for views and virtual tables).
+    """
+    head = ""
+    if with_rowid and identity is not None and identity.rowid:
+        head = f"{identity.rowid}, "
+    order = f" ORDER BY {identity.order_by}" if identity is not None else ""
+    return f"SELECT {head}* FROM {_qi(table)}{order}"  # nosec B608
+
+
+def _split_rowid(
+    identity: RowIdentity | None, columns: list[str], rows: list[tuple]
+) -> tuple[list[str], list[tuple], list[tuple | None]]:
+    """Strip the leading rowid column :func:`scan_sql` added; ``(columns,
+    rows, identities)``.
+    """
+    if identity is None:
+        return columns, rows, [None] * len(rows)
+    if identity.rowid:
+        columns = columns[1:]
+        keys = [identity.ident(columns, r[1:], r[0]) for r in rows]
+        return columns, [r[1:] for r in rows], keys
+    return columns, rows, [identity.ident(columns, r) for r in rows]
+
+
+def find_row(
+    con: sqlite3.Connection,
+    table: str,
+    identity: RowIdentity | None,
+    spec: Any,
+) -> tuple[tuple, int, list[str], tuple] | None:
+    """Find one row by its identity.
+
+    Args:
+        con: An open connection.
+        table: The table.
+        identity: Its :func:`table_identity`.
+        spec: ``{"rowid": n}`` / ``{"pk": {column: value}}`` or an identity
+            tuple (:func:`row_ident`). A key must name exactly the declared
+            key columns (any case); values are compared with the columns'
+            affinity (``"42"`` finds 42 in an INTEGER column).
+
+    Returns:
+        ``(canonical identity, scan position, columns, values)`` or ``None``
+        (no such row, no identity, a rowid asked of a ``WITHOUT ROWID``
+        table, a key that is not the declared one). The position is the
+        row's 0-based index in the :func:`scan_sql` order.
+    """
+    want = row_ident(spec)
+    if identity is None or want is None:
+        return None
+    qt = _qi(table)
+    alias = identity.rowid
+    head = f"{alias}, " if alias else ""
+    if want[0] == "rowid":
+        if not alias:
+            return None
+        cur = con.execute(
+            f"SELECT {head}* FROM {qt} WHERE {alias} = ?",  # nosec B608
+            (want[1],),
+        )
+    else:
+        given = {str(k).casefold(): v for k, v in want[1]}
+        keys = [c.casefold() for c in identity.columns]
+        if not keys or sorted(given) != sorted(keys):
+            return None
+        where = " AND ".join(f"{_qi(c)} = ?" for c in identity.columns)
+        cur = con.execute(
+            f"SELECT {head}* FROM {qt} WHERE {where} LIMIT 1",  # nosec B608
+            tuple(given[c.casefold()] for c in identity.columns),
+        )
+    row = cur.fetchone()
+    if row is None:
+        return None
+    columns = [d[0] for d in cur.description or ()]
+    cols, rows, keys_ = _split_rowid(identity, columns, [tuple(row)])
+    values = rows[0]
+    if alias:
+        position = con.execute(
+            f"SELECT count(*) FROM {qt} WHERE {alias} < ?",  # nosec B608
+            (row[0],),
+        ).fetchone()[0]
+    else:
+        index = _column_index(cols)
+        key_values = tuple(values[index[c.casefold()]] for c in identity.columns)
+        left = ", ".join(_qi(c) for c in identity.columns)
+        marks = ", ".join("?" for _ in identity.columns)
+        if len(identity.columns) == 1:
+            cond = f"{left} < ?"
+        else:
+            cond = f"({left}) < ({marks})"
+        position = con.execute(
+            f"SELECT count(*) FROM {qt} WHERE {cond}",  # nosec B608
+            key_values,
+        ).fetchone()[0]
+    return keys_[0], int(position), cols, values
+
+
+# ---------------------------------------------------------------------------
 # content preview
 # ---------------------------------------------------------------------------
 
@@ -1775,6 +2018,16 @@ class Preview:
     total_lines: int = 0
     image: dict[str, Any] = field(default_factory=dict)
     head: bytes = b""
+    #: How ``table``'s rows are named (``None``: a view / virtual table).
+    identity: RowIdentity | None = None
+    #: The identity of each row in ``rows`` (:func:`row_ident` tuples;
+    #: ``None`` entries when the table has no identity).
+    row_keys: list[tuple | None] = field(default_factory=list)
+    #: The rows asked for with ``want_rows``, wherever they are in the
+    #: table: ``(identity as asked, scan position, values)``, in the order
+    #: asked; rows not found are left out. A position below ``len(rows)``
+    #: is that row of ``rows`` (same order).
+    marked_rows: list[tuple[tuple, int, tuple]] = field(default_factory=list)
 
 
 def sqlite_tables(con: sqlite3.Connection) -> list[SqliteTable]:
@@ -1800,7 +2053,13 @@ def sqlite_tables(con: sqlite3.Connection) -> list[SqliteTable]:
     return out
 
 
-def _preview_sqlite(preview: Preview, path: str, table: str | None, limit: int) -> None:
+def _preview_sqlite(
+    preview: Preview,
+    path: str,
+    table: str | None,
+    limit: int,
+    want_rows: Any = (),
+) -> None:
     with tempfile.TemporaryDirectory(prefix="sandroid_preview_") as tmp:
         copy = readable_sqlite_copy(path, tmp, "preview.db")
         con = open_ro(copy)
@@ -1818,9 +2077,32 @@ def _preview_sqlite(preview: Preview, path: str, table: str | None, limit: int) 
                 table = ranked[0].name if ranked else (names[0] if names else None)
             preview.table = table
             if table is not None:
-                cur = con.execute(f"SELECT * FROM {_qi(table)} LIMIT ?", (limit,))  # nosec B608
-                preview.columns = [d[0] for d in cur.description or ()]
-                preview.rows = [tuple(_cell(v) for v in row) for row in cur.fetchall()]
+                identity = table_identity(con, table)
+                preview.identity = identity
+                cur = con.execute(
+                    scan_sql(table, identity, with_rowid=True) + " LIMIT ?", (limit,)
+                )
+                columns, rows, keys = _split_rowid(
+                    identity,
+                    [d[0] for d in cur.description or ()],
+                    [tuple(r) for r in cur.fetchall()],
+                )
+                preview.columns = columns
+                preview.rows = [tuple(_cell(v) for v in row) for row in rows]
+                preview.row_keys = keys
+                for want in want_rows or ():
+                    asked = row_ident(want)
+                    if asked is None:
+                        continue
+                    try:
+                        found = find_row(con, table, identity, asked)
+                    except sqlite3.Error:
+                        found = None
+                    if found is not None:
+                        _ident, position, _cols, values = found
+                        preview.marked_rows.append(
+                            (asked, position, tuple(_cell(v) for v in values))
+                        )
         finally:
             con.close()
 
@@ -1895,12 +2177,18 @@ def _jpeg_size(path: str) -> dict[str, int]:
 
 
 def preview_file(
-    path: str | Path, table: str | None = None, row_limit: int = PREVIEW_ROWS
+    path: str | Path,
+    table: str | None = None,
+    row_limit: int = PREVIEW_ROWS,
+    want_rows: Any = (),
 ) -> Preview:
     """A read-only first look inside ``path`` (see :class:`Preview`).
 
     ``table`` picks the SQLite table whose first ``row_limit`` rows are read
-    (default: the largest table).
+    (default: the largest table), in :func:`scan_sql` order, with their
+    identities in ``row_keys``. ``want_rows`` (row identities,
+    :func:`row_ident` forms) are looked up anywhere in that table into
+    ``marked_rows``. A cache of previews must key on ``want_rows`` too.
     """
     p = str(path)
     kind = detect_kind(p)
@@ -1917,7 +2205,7 @@ def preview_file(
     preview.head = head[:PREVIEW_BYTES]
     try:
         if kind == "sqlite":
-            _preview_sqlite(preview, p, table, row_limit)
+            _preview_sqlite(preview, p, table, row_limit, want_rows)
         elif kind in ("xml", "abx"):
             root = _xml_root_from_file(p, kind)
             preview.keys = [(k, t, v) for k, (t, v) in flatten_xml(root).items()]
@@ -1963,6 +2251,8 @@ _VALUE_PRAGMAS = frozenset(
     {
         "user_version", "schema_version", "application_id", "page_size",
         "page_count", "freelist_count", "encoding", "journal_mode", "auto_vacuum",
+        # FTS5 reads it itself on every query of a full-text table.
+        "data_version",
     }
 )  # fmt: skip
 _QUERY_ACTIONS = frozenset(
@@ -2025,6 +2315,111 @@ class QueryResult:
     rows: list[tuple] = field(default_factory=list)
     truncated: bool = False
     error: str = ""
+    #: ``table.column`` reads a ``read_filter`` turned into NULL.
+    masked_columns: list[str] = field(default_factory=list)
+
+
+#: Shadow tables of an FTS3/4/5 table that hold its full-text index and
+#: token counts: read only when none of its columns is masked. (``_config``
+#: holds settings only; FTS5 reads it on every query of the table.)
+FTS_SHADOW_SUFFIXES = ("_segments", "_segdir", "_docsize", "_data", "_idx", "_stat")
+_FTS_CREATE = re.compile(
+    r"^\s*CREATE\s+VIRTUAL\s+TABLE\s+.*?\bUSING\s+(fts[345])\s*\((.*)\)\s*;?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+_CONTENT_COLUMN = re.compile(r"^c(\d+)")
+
+
+def _fts_columns_from_sql(args: str) -> list[str] | None:
+    """Column names of an FTS ``USING ftsN(...)`` argument list (options
+    such as ``tokenize=...`` left out); ``None`` when it cannot be read.
+    """
+    out: list[str] = []
+    for part in args.split(","):
+        word = part.strip()
+        if not word or "=" in word:
+            continue
+        name = word.split()[0].strip("\"'`[]")
+        if not name:
+            return None
+        out.append(name)
+    return out
+
+
+def _fts_tables(con: sqlite3.Connection) -> dict[str, list[str] | None]:
+    """``{fts table: its column names (None: unknown)}``."""
+    out: dict[str, list[str] | None] = {}
+    rows = con.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table'"
+    ).fetchall()
+    for name, sql in rows:
+        match = _FTS_CREATE.match(sql or "")
+        if match is None:
+            continue
+        cols: list[str] | None = None
+        with contextlib.suppress(sqlite3.Error):
+            cols = [r[1] for r in con.execute(f"PRAGMA table_info({_qi(name)})")]
+        out[name] = cols or _fts_columns_from_sql(match.group(2))
+    return out
+
+
+def _filtered_authorizer(
+    con: sqlite3.Connection,
+    read_filter: Callable[[str], bool],
+    masked: set[str],
+    denied: set[str],
+) -> Callable[..., int]:
+    """The query authorizer with masking: reads of columns *read_filter*
+    names become NULL (``SQLITE_IGNORE``: in the result, in ``WHERE``, in
+    functions, through views and aliases alike).
+
+    Full-text tables: ``<fts>_content``'s ``c0..cN`` are judged by the FTS
+    table's own column names; the other shadow tables (the full-text index)
+    of an FTS table with a masked (or unknown) column are refused, and so
+    are ``sqlite_stat*`` (index samples) -- a ``MATCH`` on such a table
+    then fails instead of probing the masked text.
+    """
+    fts = _fts_tables(con)
+    content = {f"{name}_content": (name, cols) for name, cols in fts.items()}
+    secret_fts = {
+        name
+        for name, cols in fts.items()
+        if cols is None or any(read_filter(c) for c in cols)
+    }
+    index = {
+        f"{name}{suffix}": name for name in secret_fts for suffix in FTS_SHADOW_SUFFIXES
+    }
+
+    def authorize(action: int, arg1, arg2, db, trigger) -> int:
+        verdict = _query_authorizer(action, arg1, arg2, db, trigger)
+        if verdict != sqlite3.SQLITE_OK or action != sqlite3.SQLITE_READ:
+            return verdict
+        table = str(arg1 or "")
+        column = str(arg2 or "")
+        lowered = table.lower()
+        if lowered.startswith("sqlite_stat") or lowered == "sqlite_dbpage":
+            denied.add(table)
+            return sqlite3.SQLITE_DENY
+        if table in index:
+            denied.add(table)
+            return sqlite3.SQLITE_DENY
+        if table in content:
+            owner, cols = content[table]
+            match = _CONTENT_COLUMN.match(column)
+            if match is None:
+                return sqlite3.SQLITE_OK
+            i = int(match.group(1))
+            name = cols[i] if cols is not None and i < len(cols) else None
+            if name is None or read_filter(name):
+                masked.add(f"{owner}.{name or column}")
+                return sqlite3.SQLITE_IGNORE
+            return sqlite3.SQLITE_OK
+        if column and read_filter(column):
+            masked.add(f"{table}.{column}")
+            return sqlite3.SQLITE_IGNORE
+        return sqlite3.SQLITE_OK
+
+    return authorize
 
 
 def cell_search_text(value: Any) -> str:
@@ -2055,6 +2450,7 @@ class SqliteBrowser:
         self.path = str(path)
         self._tmp = tempfile.mkdtemp(prefix="sandroid_dbbrowse_")
         self._lock = threading.Lock()
+        self._identities: dict[str, RowIdentity | None] = {}
         try:
             self._uri = _ro_uri(readable_sqlite_copy(path, self._tmp, "browse.db"))
             self._con = self._connect()
@@ -2088,19 +2484,64 @@ class SqliteBrowser:
             return ranked[0].name
         return self.tables[0].name if self.tables else None
 
+    def _identity(self, table: str) -> RowIdentity | None:
+        """:meth:`identity` with ``self._lock`` held."""
+        if table not in self._identities:
+            try:
+                self._identities[table] = table_identity(self._con, table)
+            except sqlite3.Error:
+                self._identities[table] = None
+        return self._identities[table]
+
+    def identity(self, table: str) -> RowIdentity | None:
+        """How ``table``'s rows are named and ordered (:class:`RowIdentity`;
+        ``None`` for a view or virtual table).
+        """
+        with self._lock:
+            return self._identity(table)
+
     def page(
         self, table: str, offset: int = 0, limit: int = BROWSE_PAGE_ROWS
     ) -> tuple[list[str], list[tuple]]:
         """``(columns, rows)`` of ``table`` from row ``offset``; values raw
-        (a BLOB is its ``bytes``).
+        (a BLOB is its ``bytes``). Rows come in :func:`scan_sql` order
+        (rowid tables by rowid, ``WITHOUT ROWID`` tables by key).
         """
+        columns, rows, _keys = self.page_with_keys(table, offset, limit)
+        return columns, rows
+
+    def page_with_keys(
+        self, table: str, offset: int = 0, limit: int = BROWSE_PAGE_ROWS
+    ) -> tuple[list[str], list[tuple], list[tuple | None]]:
+        """:meth:`page` plus each row's identity (:func:`row_ident`)."""
         with self._lock:
+            identity = self._identity(table)
             cur = self._con.execute(
-                f"SELECT * FROM {_qi(table)} LIMIT ? OFFSET ?",  # nosec B608
+                scan_sql(table, identity, with_rowid=True) + " LIMIT ? OFFSET ?",
                 (max(1, limit), max(0, offset)),
             )
             columns = [d[0] for d in cur.description or ()]
-            return columns, [tuple(row) for row in cur.fetchall()]
+            return _split_rowid(identity, columns, [tuple(r) for r in cur.fetchall()])
+
+    def find_row(
+        self, table: str, ident: Any
+    ) -> tuple[tuple, int, list[str], tuple] | None:
+        """One row by its identity, wherever it is (see :func:`find_row`):
+        ``(canonical identity, position, columns, values)`` or ``None``.
+        """
+        with self._lock:
+            try:
+                return find_row(self._con, table, self._identity(table), ident)
+            except sqlite3.Error as exc:
+                logger.debug(f"browser find_row in {table} failed: {exc}")
+                return None
+
+    def locate(self, table: str, ident: Any) -> int | None:
+        """The 0-based position of the row ``ident`` names in the order
+        :meth:`page` and :meth:`search` read (``None``: not found).
+        """
+        found = self.find_row(table, ident)
+        return found[1] if found is not None else None
 
     def schema(self, table: str) -> TableSchema:
         """Columns, CREATE statement, indexes and triggers of ``table``."""
@@ -2145,7 +2586,8 @@ class SqliteBrowser:
         max_hits: int = SEARCH_MAX_HITS,
     ) -> tuple[list[SearchHit], bool]:
         """Every cell of every table / view containing ``needle`` (case
-        blind), in table-list order; ``(hits, stopped early)``.
+        blind), in table-list order; ``(hits, stopped early)``. Row
+        positions are in :meth:`page` order.
 
         A virtual table whose module is missing is skipped.
         """
@@ -2153,11 +2595,14 @@ class SqliteBrowser:
         hits: list[SearchHit] = []
         if not folded:
             return hits, False
+        identities = {t.name: self.identity(t.name) for t in self.tables}
         con = self._connect()
         try:
             for table in self.tables:
                 try:
-                    cur = con.execute(f"SELECT * FROM {_qi(table.name)}")  # nosec B608
+                    cur = con.execute(
+                        scan_sql(table.name, identities[table.name], with_rowid=False)
+                    )
                     for index, row in enumerate(cur):
                         if cancel is not None and cancel.is_set():
                             return hits, True
@@ -2177,12 +2622,19 @@ class SqliteBrowser:
         sql: str,
         max_rows: int = QUERY_MAX_ROWS,
         timeout: float = QUERY_TIMEOUT_S,
+        read_filter: Callable[[str], bool] | None = None,
     ) -> QueryResult:
         """Run one read-only statement (SELECT, read pragmas).
 
         Writes, ``ATTACH`` and several statements are refused; a query still
         running after ``timeout`` seconds is stopped. At most ``max_rows``
         rows are kept (``truncated`` says when there were more).
+
+        ``read_filter`` (``column name -> secret?``) masks: every read of a
+        column it names is NULL, however the query reaches it (alias,
+        function, ``WHERE``, view, full-text shadow table); the full-text
+        index of a table with such a column and ``sqlite_stat*`` are
+        refused. ``masked_columns`` lists what was masked.
         """
         result = QueryResult(sql=sql.strip())
         if not result.sql:
@@ -2194,7 +2646,18 @@ class SqliteBrowser:
         except sqlite3.Error as exc:
             result.error = f"The local copy is gone: {exc}"
             return result
-        con.set_authorizer(_query_authorizer)
+        masked: set[str] = set()
+        denied: set[str] = set()
+        if read_filter is None:
+            con.set_authorizer(_query_authorizer)
+        else:
+            try:
+                authorizer = _filtered_authorizer(con, read_filter, masked, denied)
+            except sqlite3.Error as exc:
+                con.close()
+                result.error = f"The local copy could not be read: {exc}"
+                return result
+            con.set_authorizer(authorizer)
         con.set_progress_handler(
             lambda: 1 if time.monotonic() > deadline else 0, 10_000
         )
@@ -2208,6 +2671,13 @@ class SqliteBrowser:
             message = str(exc)
             if "interrupted" in message:
                 message = f"Stopped after {timeout:g} s (the query ran too long)."
+            elif denied and ("authoriz" in message or "prohibited" in message):
+                message = (
+                    "Masking is on: "
+                    + ", ".join(sorted(denied))
+                    + " cannot be read (a full-text index of masked columns or "
+                    "index statistics); select the table's columns instead."
+                )
             elif "not authorized" in message:
                 message = "Only reading queries run here (SELECT, read pragmas)."
             elif "one statement" in message:
@@ -2215,6 +2685,7 @@ class SqliteBrowser:
             result.error = message
         finally:
             con.close()
+        result.masked_columns = sorted(masked)
         return result
 
 
@@ -2224,6 +2695,7 @@ __all__ = [
     "DIFF_SCHEMA_VERSION",
     "ENGINE_VERSION",
     "QUERY_MAX_ROWS",
+    "ROWID_NAMES",
     "SEARCH_MAX_HITS",
     "BinaryChange",
     "Blob",
@@ -2232,6 +2704,7 @@ __all__ = [
     "Preview",
     "QueryResult",
     "RowChange",
+    "RowIdentity",
     "SearchHit",
     "SqliteBrowser",
     "SqliteTable",
@@ -2245,11 +2718,13 @@ __all__ = [
     "diff_document",
     "diff_from_dict",
     "diff_to_dict",
+    "find_row",
     "flatten_json",
     "flatten_xml",
     "format_size",
     "format_value",
     "guess_type",
+    "ident_spec",
     "identify",
     "name_mismatch",
     "open_ro",
@@ -2257,8 +2732,11 @@ __all__ = [
     "preview_file",
     "readable_sqlite_copy",
     "render_plain_diff",
+    "row_ident",
+    "scan_sql",
     "split_sql_values",
     "structured_diff",
+    "table_identity",
     "timestamp_hint",
     "type_word",
 ]

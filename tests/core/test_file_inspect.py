@@ -720,6 +720,205 @@ class TestSqliteBrowser:
         assert fi.cell_search_text(1.5) == "1.5"
 
 
+def _identity_db(path: Path) -> Path:
+    """One table per identity case (rows inserted out of key order)."""
+    import sqlite3
+
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE plain (name TEXT);
+        INSERT INTO plain VALUES ('a'), ('b'), ('c');
+        CREATE TABLE ipk (id INTEGER PRIMARY KEY, name TEXT);
+        INSERT INTO ipk VALUES (30, 'x'), (10, 'y'), (20, 'z');
+        CREATE TABLE tpk (code TEXT PRIMARY KEY, n INTEGER);
+        INSERT INTO tpk VALUES ('zz', 1), ('aa', 2), ('mm', 3);
+        CREATE TABLE comp (a TEXT, b INTEGER, v TEXT, PRIMARY KEY (a, b))
+            WITHOUT ROWID;
+        INSERT INTO comp VALUES ('k', 2, 'k2'), ('j', 9, 'j9'), ('k', 1, 'k1');
+        CREATE TABLE shadow (rowid TEXT, v TEXT);
+        INSERT INTO shadow VALUES ('r1', 'one'), ('r2', 'two');
+        CREATE VIEW v_ipk AS SELECT name FROM ipk;
+        """)
+    con.commit()
+    con.close()
+    return path
+
+
+def _secret_db(path: Path) -> Path:
+    import sqlite3
+
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, password TEXT);
+        INSERT INTO users VALUES (1, 'a@x.org', 'hunter2'), (2, 'b@x.org', 's3cr3t');
+        CREATE INDEX users_pw ON users(password);
+        CREATE VIEW logins AS SELECT email, password AS pw FROM users;
+        CREATE VIRTUAL TABLE notes USING fts5(title, password);
+        INSERT INTO notes VALUES ('hello world', 'hunter2');
+        CREATE VIRTUAL TABLE docs USING fts4(title, body);
+        INSERT INTO docs VALUES ('plain', 'nothing secret');
+        ANALYZE;
+        """)
+    con.commit()
+    con.close()
+    return path
+
+
+def _is_secret(name: str) -> bool:
+    return name.lower() in ("password", "pw")
+
+
+class TestRowIdentity:
+    def test_identity_cases(self, tmp_path):
+        browser = fi.SqliteBrowser(_identity_db(tmp_path / "i.db"))
+        try:
+            assert browser.identity("plain") == fi.RowIdentity((), "rowid")
+            assert browser.identity("ipk") == fi.RowIdentity(("id",), "rowid")
+            assert browser.identity("tpk") == fi.RowIdentity(("code",), "rowid")
+            assert browser.identity("comp") == fi.RowIdentity(("a", "b"), None)
+            # A real column called rowid: the rowid is reached as _rowid_.
+            assert browser.identity("shadow") == fi.RowIdentity((), "_rowid_")
+            assert browser.identity("v_ipk") is None
+            assert browser.identity("nope") is None
+            assert browser.identity("plain").describe() == "rowid"
+            assert browser.identity("comp").describe() == ["a", "b"]
+        finally:
+            browser.close()
+
+    def test_rowid_tables_read_in_rowid_order_without_rowid_by_key(self, tmp_path):
+        browser = fi.SqliteBrowser(_identity_db(tmp_path / "i.db"))
+        try:
+            _cols, rows, keys = browser.page_with_keys("tpk")
+            # A TEXT key only names the row: the order stays the rowid's.
+            assert [r[0] for r in rows] == ["zz", "aa", "mm"]
+            assert keys == [("pk", (("code", c),)) for c in ("zz", "aa", "mm")]
+            _cols, rows, keys = browser.page_with_keys("ipk")
+            assert [r[0] for r in rows] == [10, 20, 30]
+            assert keys[0] == ("pk", (("id", 10),))
+            cols, rows, keys = browser.page_with_keys("comp")
+            assert cols == ["a", "b", "v"]
+            assert [r[2] for r in rows] == ["j9", "k1", "k2"]
+            assert keys[1] == ("pk", (("a", "k"), ("b", 1)))
+            cols, rows, keys = browser.page_with_keys("shadow")
+            assert cols == ["rowid", "v"]  # the extra rowid column is gone
+            assert keys == [("rowid", 1), ("rowid", 2)]
+            cols, rows, keys = browser.page_with_keys("v_ipk")
+            assert keys == [None, None, None]
+            assert browser.page("plain") == (["name"], [("a",), ("b",), ("c",)])
+        finally:
+            browser.close()
+
+    def test_page_and_search_agree(self, tmp_path):
+        browser = fi.SqliteBrowser(_identity_db(tmp_path / "i.db"))
+        try:
+            for needle, table in (("k1", "comp"), ("mm", "tpk"), ("z", "ipk")):
+                hits = [h for h in browser.search(needle)[0] if h.table == table]
+                _cols, rows = browser.page(table)
+                assert hits, needle
+                for hit in hits:
+                    assert needle in str(rows[hit.row][hit.column]).lower()
+        finally:
+            browser.close()
+
+    def test_locate_and_find_row(self, tmp_path):
+        browser = fi.SqliteBrowser(_identity_db(tmp_path / "i.db"))
+        try:
+            assert browser.locate("ipk", {"pk": {"id": 30}}) == 2
+            assert browser.locate("ipk", {"pk": {"ID": "20"}}) == 1  # affinity
+            assert browser.locate("ipk", {"rowid": 10}) == 0
+            assert browser.locate("tpk", {"pk": {"code": "mm"}}) == 2
+            # The rowid of a table with a key: the key names the row.
+            ident, pos, cols, values = browser.find_row("tpk", {"rowid": 2})
+            assert (ident, pos, values) == (("pk", (("code", "aa"),)), 1, ("aa", 2))
+            assert browser.locate("comp", {"pk": {"a": "k", "b": 2}}) == 2
+            assert browser.locate("comp", ("pk", (("a", "j"), ("b", 9)))) == 0
+            assert browser.locate("comp", {"rowid": 1}) is None  # WITHOUT ROWID
+            assert browser.locate("comp", {"pk": {"a": "k"}}) is None  # half key
+            assert browser.locate("plain", {"pk": {"name": "a"}}) is None
+            assert browser.locate("plain", {"rowid": 3}) == 2
+            assert browser.locate("shadow", {"rowid": 2}) == 1
+            assert browser.locate("v_ipk", {"rowid": 1}) is None
+            assert browser.locate("ipk", {"pk": {"id": 99}}) is None
+        finally:
+            browser.close()
+
+    def test_preview_row_keys_and_marked_rows(self, tmp_path):
+        db = _big_db(tmp_path / "contacts.db")
+        preview = fi.preview_file(
+            db,
+            "contacts",
+            row_limit=5,
+            want_rows=[{"pk": {"id": 1100}}, {"rowid": 2}, {"pk": {"id": 9999}}],
+        )
+        assert preview.identity == fi.RowIdentity(("id",), "rowid")
+        assert preview.columns == ["id", "name", "photo", "created_at"]
+        assert preview.row_keys[:2] == [("pk", (("id", 1),)), ("pk", (("id", 2),))]
+        assert [(m[0], m[1], m[2][1]) for m in preview.marked_rows] == [
+            (("pk", (("id", 1100),)), 1099, "user1099"),
+            (("rowid", 2), 1, "user1"),
+        ]
+        assert fi.row_ident({"pk": {"b": 1, "a": 2}}) == ("pk", (("a", 2), ("b", 1)))
+        assert fi.ident_spec(("pk", (("a", 2),))) == {"pk": {"a": 2}}
+        assert fi.row_ident("x") is None
+
+
+class TestReadFilter:
+    def test_secret_columns_read_as_null_however_they_are_reached(self, tmp_path):
+        browser = fi.SqliteBrowser(_secret_db(tmp_path / "s.db"))
+        try:
+
+            def q(sql):
+                result = browser.query(sql, read_filter=_is_secret)
+                assert result.error == "", (sql, result.error)
+                return result
+
+            plain = q("SELECT * FROM users ORDER BY id")
+            assert plain.rows == [(1, "a@x.org", None), (2, "b@x.org", None)]
+            assert plain.masked_columns == ["users.password"]
+            assert q("SELECT password AS p FROM users").rows == [(None,), (None,)]
+            assert q("SELECT upper(password) FROM users").rows == [(None,), (None,)]
+            # Used in WHERE: NULL there too (no probing).
+            assert q("SELECT id FROM users WHERE password = 'hunter2'").rows == []
+            assert q("SELECT count(*) FROM users WHERE password LIKE 'h%'").rows == [
+                (0,)
+            ]
+            # Through a view (and its alias).
+            assert q("SELECT pw FROM logins").rows == [(None,), (None,)]
+            # Unfiltered, the same query reads the value.
+            assert browser.query("SELECT password FROM users").rows[0] == ("hunter2",)
+        finally:
+            browser.close()
+
+    def test_fts_content_masked_index_and_stats_refused(self, tmp_path):
+        browser = fi.SqliteBrowser(_secret_db(tmp_path / "s.db"))
+        try:
+            got = browser.query("SELECT * FROM notes", read_filter=_is_secret)
+            assert got.rows == [("hello world", None)]
+            shadow = browser.query(
+                "SELECT * FROM notes_content", read_filter=_is_secret
+            )
+            assert shadow.error == ""
+            assert shadow.rows == [(1, "hello world", None)]
+            assert "notes.password" in shadow.masked_columns
+            for sql in (
+                "SELECT * FROM notes WHERE notes MATCH 'hunter2'",
+                "SELECT * FROM notes_data",
+                "SELECT * FROM sqlite_stat1",
+            ):
+                refused = browser.query(sql, read_filter=_is_secret)
+                assert refused.rows == [], sql
+                assert refused.error.startswith("Masking is on"), sql
+            # An FTS table with nothing masked keeps its full-text search.
+            ok = browser.query(
+                "SELECT title FROM docs WHERE docs MATCH 'secret'",
+                read_filter=_is_secret,
+            )
+            assert (ok.error, ok.rows) == ("", [("plain",)])
+            assert browser.query("SELECT * FROM sqlite_stat1").error == ""
+        finally:
+            browser.close()
+
+
 # ---------------------------------------------------------------------------
 # identify: the type of a pulled copy (libmagic, else our own list)
 # ---------------------------------------------------------------------------
