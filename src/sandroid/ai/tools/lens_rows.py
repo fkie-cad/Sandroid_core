@@ -27,14 +27,17 @@ Rows come from the lens itself (its registered row source, so keys and the
 ``shown`` flag are exactly what the lens has) and, without a lens (or a
 live Network lens that never polled), from the session flow log (Network)
 or the monitor's event history (Files); there ``shown`` follows the lens's
-noise rule only (``shown_basis`` says so).
+saved rules only (``shown_basis`` says so; Network: the saved flow rules
+and the saved ``N`` choice, which shows every flow by default).
 
 Scope: by default (``scope="shown"``) the tools see exactly the rows the
 lens's own filters let through: TLS-failure rows included (key
 ``tls_row_key``: the flow-log record id ``tls-<seq>`` namespaced by its flow
-dir), rows hidden by the lens filters (OS noise, app only, ``/``, review
-phases) left out. The AI filter is not a lens filter here: a new query or
-an extend of the filter set sees every row the other filters let through.
+dir), rows hidden by the lens filters (the flow rules while ``N`` hides
+their matches, app only, ``/``, review phases) left out. Network rows say
+``noise`` when the flow rules flag them (dimmed in the lens, or hidden).
+The AI filter is not a lens filter here: a new query or an extend of the
+filter set sees every row the other filters let through.
 Every result counts the matching rows the lens hides
 (``hidden_by_lens_filters``; with a body/content predicate only the cheap
 part is checked on them: ``hidden_not_searched``) and says how to include
@@ -114,7 +117,12 @@ TLS_PAIR_WINDOW_S = 10.0
 #: A stdout-only TLS row younger than this may still reach the flow log.
 TLS_YOUNG_S = 15.0
 #: ``shown_basis`` of rows that do not come from the lens itself.
-SHOWN_BASIS_FALLBACK = "noise rule only (lens not open)"
+SHOWN_BASIS_FALLBACK = (
+    "lens not open: the saved flow rules and the saved N choice decide (by "
+    "default every flow is shown); rules added this session are not known here"
+)
+#: ``shown_basis`` of Files rows that do not come from the lens itself.
+SHOWN_BASIS_FALLBACK_FILES = "hide rules only (lens not open)"
 #: Flow-log rows newer than a hidden lens's last poll, at most (the lens's
 #: own ``MAX_ROWS``).
 MAX_ROWS_AFTER = 2000
@@ -166,7 +174,8 @@ _SCOPE_PROP = {
     "description": (
         "shown (default): the rows the lens filters let through, TLS "
         "failures included (an AI filter does not narrow it). all: also the "
-        "rows the lens filters hide (OS noise, app only, /, phases); only "
+        "rows the lens filters hide (flow rules while N hides their matches, "
+        "app only, /, phases); only "
         "when the analyst asks for them."
     ),
     "default": "shown",
@@ -387,24 +396,40 @@ def _filter_bypass(lens: str) -> Callable[[str], bool]:
     return lambda key: any(e[0] == fid for e in store.lookup(lens, key))
 
 
-def _network_noise() -> Callable[[dict], bool]:
-    """The Network lens's OS-noise rule (``network_panel.is_noise``) on a row."""
+def _network_noise() -> tuple[Callable[[dict], bool], bool]:
+    """``(flagged, hide)``: the Network lens's flow rules on a row, and
+    whether the lens hides what they flag.
+
+    The lens is not open, so this reads the config: the saved rules
+    (``tui.network_noise_rules``; this session's rules from ``Z`` live only
+    in the lens) and ``tui.network_hide_noise`` (False, the default: every
+    flow is shown). The spotlight app's flows skip the default rules, and
+    rows of the active AI filter set are never flagged (as in the lens).
+    """
     try:
-        from sandroid.tui.widgets.network_panel import is_noise
+        from sandroid.tui.widgets.network_rules import NetworkRules
     except Exception:  # pragma: no cover - import guard
-        return lambda _row: False
+        return (lambda _row: False), False
+    try:
+        from sandroid.config import get_config
+
+        hide = bool(get_config().tui.network_hide_noise)
+    except Exception:
+        hide = False
+    rules = NetworkRules.from_config()
     focus = _spotlight_package()
     bypass = _filter_bypass("network")
 
-    def noisy(row: dict) -> bool:
-        return is_noise(
+    def flagged(row: dict) -> bool:
+        app = str(row.get("app") or "")
+        return rules.hides(
             str(row.get("host") or "?"),
             str(row.get("path") or ""),
-            str(row.get("app") or ""),
-            focus,
+            app,
+            skip_defaults=bool(focus) and app == focus,
         ) and not bypass(str(row.get("key") or ""))
 
-    return noisy
+    return flagged, hide
 
 
 def _files_noise() -> Callable[[str], bool]:
@@ -460,7 +485,9 @@ def _flow_log_rows_after(flow_dir: Path, seq: int) -> list[dict]:
 
 
 def _records_as_rows(records: list[dict], flow_dir: Path) -> list[dict]:
-    """Flow-log records as rows; ``shown`` follows the lens's noise rule."""
+    """Flow-log records as rows; ``shown`` / ``noise`` follow the saved
+    flow rules (:func:`_network_noise`).
+    """
     rows = []
     for rec in records:
         if rec.get("kind") == "tls":
@@ -498,9 +525,10 @@ def _records_as_rows(records: list[dict], flow_dir: Path) -> list[dict]:
             }
         )
     if rows:
-        noisy = _network_noise()
+        flagged, hide = _network_noise()
         for row in rows:
-            row["shown"] = not noisy(row)
+            row["noise"] = flagged(row)
+            row["shown"] = not (hide and row["noise"])
     return rows
 
 
@@ -832,7 +860,7 @@ def _add_unpolled(raw: list[dict], snap: Any) -> int:
     The lens polls only while it is shown, so its snapshot ends at its
     last poll (``polled_through``). The newer records come in here (tool
     thread, never a UI poll) as the fallback's rows: same keys, ``shown``
-    by the noise rule only. Run after :func:`_pair_unkeyed_tls`, so a TLS
+    by the saved flow rules only. Run after :func:`_pair_unkeyed_tls`, so a TLS
     record a stdout row of the lens has paired with is not added twice.
     Returns how many rows were added.
     """
@@ -1559,7 +1587,7 @@ def _hidden_hint(
     searched: bool = True,
 ) -> str:
     """How to include the *hidden* rows the lens filters hide (words)."""
-    what = "OS noise, app only, the / filter or review phases"
+    what = "flow rules (N hides their matches), app only, the / filter or review phases"
     if lens == "files":
         what = "hide rules, the / filter or the app filter"
     if scope == "all":
@@ -1581,12 +1609,14 @@ def _add_unkeyed(result: dict, got: _Collected) -> None:
     """Say so when shown TLS failures could not be listed (no key), and
     where ``shown`` came from when the rows are not the lens's own.
     """
-    if got.source != "lens":
+    if got.source == "monitor":
+        result["shown_basis"] = SHOWN_BASIS_FALLBACK_FILES
+    elif got.source != "lens":
         result["shown_basis"] = SHOWN_BASIS_FALLBACK
     elif got.newer:
         result["shown_basis"] = (
             f"the lens; {got.newer} newer row(s) it has not loaded yet (it "
-            "is not shown): noise rule only"
+            "is not shown): the saved flow rules only"
         )
     if got.unkeyed:
         n = got.unkeyed
@@ -3680,7 +3710,9 @@ def _row_marks(item: dict[str, Any], lens: str, key: str) -> None:
         "Read compact digests of Network/Files lens rows (summary, capped "
         "headers/bodies or local file content) to check matches or handle a "
         "few rows yourself: by keys (<=20) or a page (cursor, limit<=50). "
-        "Pages hold the rows the lens shows (scope='all' adds hidden ones)."
+        "Pages hold the rows the lens shows (scope='all' adds hidden ones). "
+        "Network rows say noise=true when the lens's flow rules flag them "
+        "(background traffic, dimmed or hidden in the lens)."
     ),
     parameters={
         "type": "object",
@@ -3765,6 +3797,9 @@ def get_rows(
             "shown": row.get("shown", True),
             "row": _row_line(lens, row, mask=mask),
         }
+        if lens == "network":
+            # The lens's flow rules flag it (dimmed, or hidden by N).
+            item["noise"] = bool(row.get("noise", False))
         if include_content:
             if lens == "network":
                 digest = rc.network_digest(

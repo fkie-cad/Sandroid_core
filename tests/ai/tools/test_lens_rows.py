@@ -237,7 +237,7 @@ def test_find_rows_network_predicates(store, flow_dir, where, expected):
     ]
     result = lens_rows.find_rows("network", where)
     assert result["source"] == "flow_log"
-    assert result["shown_basis"] == "noise rule only (lens not open)"
+    assert result["shown_basis"] == lens_rows.SHOWN_BASIS_FALLBACK
     assert result["keys"] == expected
     assert result["scanned"] == 4  # the TLS failure row is a row (tls-4)
     assert result["matched"] == len(expected)
@@ -1655,15 +1655,19 @@ def test_classify_rows_never_leaves_a_set_scanning(
     assert [s.id for s in store.sets()] == [hid]
 
 
-def test_fallback_rows_follow_the_lens_noise_rule(store, flow_dir, monkeypatch):
-    """Finding 5: mitm.it and OS paths are not "shown" without a lens."""
+def test_fallback_rows_follow_the_lens_noise_rule(
+    store, flow_dir, monkeypatch, network_hide_noise
+):
+    """Finding 5: mitm.it and OS paths are not "shown" without a lens (when
+    the saved N choice hides rule matches).
+    """
     with open(flow_dir / "flows.jsonl", "a") as f:
         f.write(json.dumps(_record(9, "n9", "GET", "mitm.it", "/cert/pem", 200)) + "\n")
     mitmproxy_flow_log._CURSOR_CACHE.clear()
     res = lens_rows.find_rows("network", {})
     assert "n9" not in res["keys"]
     assert res["hidden_by_lens_filters"] == 1
-    assert res["shown_basis"] == "noise rule only (lens not open)"
+    assert res["shown_basis"] == lens_rows.SHOWN_BASIS_FALLBACK
     events = [
         {"path": "/data/data/com.x/a.xml", "event_type": "MODIFY", "timestamp": 1},
         {"path": "/proc/1/stat", "event_type": "OPEN", "timestamp": 2},
@@ -1679,7 +1683,45 @@ def test_fallback_rows_follow_the_lens_noise_rule(store, flow_dir, monkeypatch):
     files = lens_rows.find_rows("files", {})
     assert files["keys"] == ["/data/data/com.x/a.xml"]
     assert files["hidden_by_lens_filters"] == 1
-    assert files["shown_basis"] == "noise rule only (lens not open)"
+    assert files["shown_basis"] == lens_rows.SHOWN_BASIS_FALLBACK_FILES
+
+
+def test_fallback_shows_every_flow_by_default_and_flags_noise(store, flow_dir):
+    """The lens shows every flow by default (tui.network_hide_noise off): a
+    rule match is a shown row with noise=true, and the basis says that only
+    the saved rules are known (not this session's).
+    """
+    with open(flow_dir / "flows.jsonl", "a") as f:
+        f.write(json.dumps(_record(9, "n9", "GET", "mitm.it", "/cert/pem", 200)) + "\n")
+    mitmproxy_flow_log._CURSOR_CACHE.clear()
+    res = lens_rows.find_rows("network", {})
+    assert "n9" in res["keys"]
+    assert res["hidden_by_lens_filters"] == 0
+    assert "not known" in res["shown_basis"]
+    assert "every flow is shown" in res["shown_basis"]
+    got = lens_rows.get_rows("network", keys=["n9", "a1"], include_content=False)
+    noise = {item["key"]: item["noise"] for item in got["rows"]}
+    assert noise == {"n9": True, "a1": False}
+
+
+def test_fallback_reads_the_saved_rules(store, flow_dir, network_hide_noise):
+    """A saved user rule hides in the fallback too; a saved ``show`` rule
+    takes a default back.
+    """
+    from sandroid.config import get_config
+
+    get_config().tui.network_noise_rules = [
+        {"action": "hide", "kind": "host", "pattern": "api.example.com"},
+        {"action": "show", "kind": "host", "pattern": "mitm.it"},
+    ]
+    with open(flow_dir / "flows.jsonl", "a") as f:
+        f.write(json.dumps(_record(9, "n9", "GET", "mitm.it", "/cert/pem", 200)) + "\n")
+    mitmproxy_flow_log._CURSOR_CACHE.clear()
+    res = lens_rows.find_rows("network", {}, scope="all")
+    rows = {r["key"]: r for r in lens_rows.collect_rows("network")[0]}
+    assert (rows["n9"]["shown"], rows["n9"]["noise"]) == (True, False)
+    assert (rows["a1"]["shown"], rows["a1"]["noise"]) == (False, True)
+    assert "a1" in res["keys"]
 
 
 def _flow_dir_with(tmp_path, name, host, count):
@@ -1708,7 +1750,9 @@ def test_rows_after_a_hidden_lens_cursor_are_the_newest(tmp_path, monkeypatch):
     the newest ones (the first page used to be the oldest).
     """
     flow_dir = _flow_dir_with(tmp_path, "f", "h.example", 3000)
-    monkeypatch.setattr(lens_rows, "_network_noise", lambda: (lambda row: False))
+    monkeypatch.setattr(
+        lens_rows, "_network_noise", lambda: ((lambda row: False), False)
+    )
     rows = lens_rows._flow_log_rows_after(flow_dir, 500)
     seqs = [r["seq"] for r in rows]
     assert len(seqs) == lens_rows.MAX_ROWS_AFTER
@@ -1723,7 +1767,9 @@ def test_a_hidden_lens_of_an_old_flow_dir_is_not_the_view(tmp_path, monkeypatch)
     old = _flow_dir_with(tmp_path, "A", "old.device", 5)
     new = _flow_dir_with(tmp_path, "B", "new.device", 5)
     monkeypatch.setattr(mitmproxy_flow_log, "resolve_flow_dir", lambda: new)
-    monkeypatch.setattr(lens_rows, "_network_noise", lambda: (lambda row: False))
+    monkeypatch.setattr(
+        lens_rows, "_network_noise", lambda: ((lambda row: False), False)
+    )
 
     class _Store:
         def snapshot_rows(self, lens):
