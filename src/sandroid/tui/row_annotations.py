@@ -179,6 +179,24 @@ class RowAnnotationRegistry:
         out.sort(key=lambda a: -a.priority)
         return out
 
+    def marks_for(self, lens: str, key: str) -> list[Any]:
+        """Every source's content marks of a row (``PlacedMark``s).
+
+        A provider offers them with an optional ``marks_for(lens, key)``
+        method (looked up with ``getattr``; :class:`RowAnnotationProvider`
+        does not require it).
+        """
+        out: list[Any] = []
+        for p in self.providers():
+            fn = getattr(p, "marks_for", None)
+            if fn is None:
+                continue
+            try:
+                out.extend(fn(lens, key) or ())
+            except Exception:
+                logger.debug("marks_for failed (%s)", p.source, exc_info=True)
+        return out
+
     def tint_role_for(self, lens: str, key: str) -> str | None:
         """The row tint role of the highest-priority note that has one."""
         tint = self.tint_for(lens, key)

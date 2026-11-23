@@ -31,6 +31,17 @@ starts empty. Without a folder the sets live in memory only. A set saved
 while ``classify_rows`` was still running (``scanning``: the process ended
 mid-scan) loads as *partial*: no scan survives a restart.
 
+Content marks (:mod:`sandroid.services.content_marks`): a set may also
+name places *inside* its rows (``HighlightSet.marks``: row key -> stored
+marks). A mark implies its row (the row is in ``reasons``); marks go with
+their rows (removed rows, replaced sets keep only marks of rows still in
+the set). Caps: :data:`MAX_MARKS_PER_ROW`, :data:`MAX_MARKS_PER_SET`,
+:data:`MAX_MARKS_TOTAL`. A second copy-on-write index
+(``lens -> {key: ((set_id, slot, short, mark), ...)}``) serves
+:meth:`HighlightStore.marks_for` lock-free; the row index is untouched. A
+file written as schema ``/1`` (no marks) still loads; a bad mark is dropped
+on its own, never the whole file.
+
 Row sources: a lens registers a snapshot callable
 (:meth:`HighlightStore.register_row_source`); tools call
 :meth:`HighlightStore.snapshot_rows` from their helper thread, which runs the
@@ -52,7 +63,7 @@ import logging
 import re
 import threading
 import time
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -92,7 +103,15 @@ HIGHLIGHT_TINT = 0.18
 #: File name under ``<session>/ai/``.
 HIGHLIGHTS_FILE = "highlights.json"
 #: Schema tag written into the file.
-SCHEMA = "sandroid-row-highlights/1"
+SCHEMA = "sandroid-row-highlights/2"
+#: Schemas this version reads (``/1``: before content marks).
+SCHEMAS_READ = ("sandroid-row-highlights/1", SCHEMA)
+#: Content marks per row, per set and in the whole store.
+MAX_MARKS_PER_ROW = 200
+MAX_MARKS_PER_SET = 2000
+MAX_MARKS_TOTAL = 10_000
+#: Mark actions of :meth:`HighlightStore.apply_marks`.
+MARK_ACTIONS = ("add", "remove", "replace")
 #: Origins of a set.
 ORIGINS = ("structural", "ai", "manual")
 #: Keys kept in ``basis["not_judged"]`` (rows hidden when the set was made).
@@ -136,6 +155,9 @@ class HighlightSet:
         stats: ``scanned``, ``matched``, ``uncertain``, ``skipped``,
             ``bytes_sent``...
         created_at: Creation time (epoch seconds).
+        marks: Row key -> stored content marks (``{"anchor", "reason",
+            "found", "at"}``; never mutated after creation). Every key is
+            also in ``reasons``.
     """
 
     id: str
@@ -152,6 +174,7 @@ class HighlightSet:
     stats: dict = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
     scanning: bool = False
+    marks: dict[str, tuple[dict, ...]] = field(default_factory=dict)
     #: The store's bind generation when this copy was taken (not persisted).
     generation: int = field(default=0, compare=False)
 
@@ -172,8 +195,14 @@ class HighlightSet:
             stats=dict(self.stats),
             created_at=self.created_at,
             scanning=self.scanning,
+            marks=dict(self.marks),
             generation=self.generation,
         )
+
+    @property
+    def mark_count(self) -> int:
+        """Content marks in the set."""
+        return sum(len(v) for v in self.marks.values())
 
     @property
     def state(self) -> str:
@@ -230,13 +259,14 @@ class HighlightSet:
             # Saved mid-scan (the process ended): never "scanning" again.
             complete = False
         created = need("created_at", (int, float), time.time())
+        clean_reasons = {k: _clip(v, REASON_MAX) for k, v in reasons.items()}
         return cls(
             id=set_id,
             lens=lens,
             label=_clip(need("label", str), LABEL_MAX),
             short=_clip(need("short", str), SHORT_MAX),
             slot=slot,
-            reasons={k: _clip(v, REASON_MAX) for k, v in reasons.items()},
+            reasons=clean_reasons,
             origin=need("origin", str, "manual"),
             query=need("query", str, ""),
             scope=scope,
@@ -244,7 +274,41 @@ class HighlightSet:
             complete=complete,
             stats=dict(need("stats", dict, {})),
             created_at=float(created),
+            marks=_load_marks(lens, data.get("marks"), clean_reasons),
         )
+
+
+def _load_marks(
+    lens: str, raw: Any, reasons: Mapping[str, str]
+) -> dict[str, tuple[dict, ...]]:
+    """Persisted marks, leniently: a bad mark (or row entry) is dropped on its
+    own; marks of rows not in the set and over the caps are dropped too.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    from sandroid.services.content_marks import anchor_id, valid_stored_mark
+
+    out: dict[str, tuple[dict, ...]] = {}
+    total = 0
+    for key, items in raw.items():
+        if not isinstance(key, str) or key not in reasons:
+            continue
+        if not isinstance(items, list | tuple):
+            continue
+        kept: dict[str, dict] = {}
+        for item in items:
+            mark = valid_stored_mark(item, lens)
+            if mark is None:
+                continue
+            if len(kept) >= MAX_MARKS_PER_ROW or total >= MAX_MARKS_PER_SET:
+                break
+            aid = anchor_id(mark["anchor"])
+            if aid not in kept:
+                total += 1
+            kept[aid] = mark
+        if kept:
+            out[key] = tuple(kept.values())
+    return out
 
 
 def _clip(text: Any, limit: int) -> str:
@@ -409,6 +473,8 @@ class HighlightStore:
         self._folder: Any = _UNBOUND
         #: lens -> {key: ((set_id, slot, short, reason), ...)}, copy-on-write.
         self._index: dict[str, dict[str, tuple[tuple[str, int, str, str], ...]]] = {}
+        #: lens -> {key: (PlacedMark, ...)} by slot, copy-on-write (marks).
+        self._marks_index: dict[str, dict[str, tuple[Any, ...]]] = {}
         self._pred_cache: dict[str, tuple[int, Callable[[str], bool] | None]] = {}
         self._sources: dict[str, list[_RowSource]] = {}
         self._sources_lock = threading.Lock()
@@ -495,6 +561,22 @@ class HighlightStore:
         with self._lock:
             hs = self._sets.get(set_id)
             return list(hs.reasons) if hs is not None else []
+
+    def marks_for(self, lens: str, key: str) -> tuple[Any, ...]:
+        """The content marks of one row (``PlacedMark``s, by slot); lock-free.
+
+        Also the optional ``marks_for`` of a row annotation provider (the
+        registry looks it up with ``getattr``).
+        """
+        index = self._marks_index.get(lens)
+        if not index:
+            return ()
+        return index.get(key, ())
+
+    def mark_total(self) -> int:
+        """Content marks in the whole store."""
+        with self._lock:
+            return sum(s.mark_count for s in self._sets.values())
 
     # -- RowAnnotationProvider ------------------------------------------------
 
@@ -622,6 +704,9 @@ class HighlightStore:
                 complete=bool(complete) and not scanning,
                 scanning=bool(scanning),
             )
+            if old is not None:
+                # Marks go with their rows: only rows still in the set keep them.
+                hs.marks = {k: v for k, v in old.marks.items() if k in clean}
             self._sets[set_id] = hs
             if filter:
                 self._filters[lens] = set_id
@@ -678,6 +763,7 @@ class HighlightStore:
                 return len(hs.reasons)
             for k in gone:
                 del hs.reasons[k]
+                hs.marks.pop(k, None)
             self._commit(hs.lens)
             total, lens = len(hs.reasons), hs.lens
         self._notify(lens, gone)
@@ -701,10 +787,119 @@ class HighlightStore:
                 )
             changed = set(hs.reasons) | set(clean)
             hs.reasons = clean
+            if hs.marks:
+                hs.marks = {k: v for k, v in hs.marks.items() if k in clean}
             self._commit(hs.lens)
             total, lens = len(clean), hs.lens
         self._notify(lens, changed)
         return total
+
+    def apply_marks(
+        self,
+        set_id: str,
+        marks: Mapping[str, Iterable[Mapping[str, Any]]],
+        *,
+        action: str = "add",
+        reasons: Mapping[str, str] | None = None,
+        generation: int | None = None,
+    ) -> dict[str, int]:
+        """Add, remove or replace content marks of a set.
+
+        Args:
+            set_id: The set.
+            marks: Row key -> stored marks
+                (:func:`~sandroid.services.content_marks.make_mark`; for
+                ``remove`` a mark or a bare canonical anchor). Marks are
+                taken as they are (resolved and validated by the caller).
+            action: ``add`` (a mark with the same anchor replaces the old
+                one), ``remove`` (by anchor) or ``replace`` (the set's marks
+                become exactly *marks*).
+            reasons: Row reasons for rows a mark adds to the set (default:
+                the first mark's reason).
+            generation: See :meth:`create`.
+
+        Returns:
+            ``{"applied", "removed", "rows", "capped"}``: marks stored,
+            marks removed, rows touched, marks dropped by the caps (200 a
+            row, 2000 a set, 10 000 in all) or the set's row cap.
+
+        Raises:
+            HighlightError: Unknown set or action.
+            StaleGenerationError: *generation* is from before a session switch.
+        """
+        if action not in MARK_ACTIONS:
+            raise HighlightError("mark action must be add, remove or replace")
+        from sandroid.services.content_marks import anchor_id
+
+        out = {"applied": 0, "removed": 0, "rows": 0, "capped": 0}
+        with self._lock:
+            self._check_generation(generation)
+            hs = self._require(set_id)
+            lens = hs.lens
+            new_marks = dict(hs.marks)
+            new_reasons = dict(hs.reasons)
+            touched: set[str] = set()
+            if action == "replace":
+                out["removed"] = hs.mark_count
+                touched.update(new_marks)
+                new_marks = {}
+            others = sum(s.mark_count for s in self._sets.values() if s is not hs)
+            set_total = sum(len(v) for v in new_marks.values())
+            for raw_key, items in marks.items():
+                key = normalize_key(lens, raw_key)
+                if not key:
+                    continue
+                items = list(items or ())
+                current = {anchor_id(m["anchor"]): m for m in new_marks.get(key, ())}
+                before = len(current)
+                if action == "remove":
+                    for item in items:
+                        anchor = item.get("anchor", item)
+                        if current.pop(anchor_id(anchor), None) is not None:
+                            out["removed"] += 1
+                    if len(current) != before:
+                        touched.add(key)
+                        if current:
+                            new_marks[key] = tuple(current.values())
+                        else:
+                            new_marks.pop(key, None)
+                    continue
+                if key not in new_reasons:
+                    if len(new_reasons) >= MAX_KEYS_PER_SET:
+                        out["capped"] += len(items)
+                        continue
+                    first = next((str(m.get("reason") or "") for m in items), "")
+                    reason = (reasons or {}).get(raw_key) or (reasons or {}).get(key)
+                    new_reasons[key] = _clip(
+                        reason or first or "marked by the assistant", REASON_MAX
+                    )
+                for mark in items:
+                    aid = anchor_id(mark["anchor"])
+                    if aid in current:
+                        current[aid] = mark
+                        out["applied"] += 1
+                        continue
+                    if (
+                        len(current) >= MAX_MARKS_PER_ROW
+                        or set_total >= MAX_MARKS_PER_SET
+                        or set_total + others >= MAX_MARKS_TOTAL
+                    ):
+                        out["capped"] += 1
+                        continue
+                    current[aid] = mark
+                    set_total += 1
+                    out["applied"] += 1
+                if current:
+                    new_marks[key] = tuple(current.values())
+                touched.add(key)
+            out["rows"] = len(touched)
+            if not touched and not out["removed"]:
+                return out
+            hs.marks = new_marks
+            hs.reasons = new_reasons
+            self._commit(lens)
+        self._notify(lens, touched or None)
+        return out
 
     def finish(
         self,
@@ -889,6 +1084,7 @@ class HighlightStore:
                 raise _BadFileError(f"duplicate set id or slot ({hs.id})")
             slots.add((hs.lens, hs.slot))
             sets[hs.id] = hs
+        _trim_marks(sets.values())
         filters: dict[str, str] = {}
         for lens, sid in raw_filters.items():
             if lens not in LENSES or sid not in sets or sets[sid].lens != lens:
@@ -930,11 +1126,28 @@ class HighlightStore:
 
     def _snapshot(self) -> dict:
         """Under the lock: the file content of the current state."""
-        sets = []
-        for hs in self._sets.values():
-            data = asdict(hs)
-            data.pop("generation", None)
-            sets.append(data)
+        # One level of copies only (no deep copy under the lock): stored marks
+        # and their anchors are immutable, the writer serialises them later.
+        sets = [
+            {
+                "id": hs.id,
+                "lens": hs.lens,
+                "label": hs.label,
+                "short": hs.short,
+                "slot": hs.slot,
+                "reasons": dict(hs.reasons),
+                "origin": hs.origin,
+                "query": hs.query,
+                "scope": hs.scope,
+                "basis": dict(hs.basis),
+                "complete": hs.complete,
+                "stats": dict(hs.stats),
+                "created_at": hs.created_at,
+                "scanning": hs.scanning,
+                "marks": {k: list(v) for k, v in hs.marks.items()},
+            }
+            for hs in self._sets.values()
+        ]
         return {
             "schema": SCHEMA,
             "next_id": self._next_id,
@@ -1102,9 +1315,39 @@ class HighlightStore:
         index = dict(self._index)
         index[lens] = {k: tuple(v) for k, v in entries.items()}
         self._index = index
+        self._rebuild_marks_index(lens)
+
+    def _rebuild_marks_index(self, lens: str) -> None:
+        from sandroid.services.content_marks import PlacedMark
+
+        entries: dict[str, list[Any]] = {}
+        for hs in sorted(
+            (s for s in self._sets.values() if s.lens == lens and s.marks),
+            key=lambda s: s.slot,
+        ):
+            role = f"highlight_{hs.slot}"
+            for key, marks in hs.marks.items():
+                bucket = entries.setdefault(key, [])
+                bucket.extend(
+                    PlacedMark(
+                        anchor=m["anchor"],
+                        reason=m.get("reason", ""),
+                        slot=hs.slot,
+                        role=role,
+                        source=self.source,
+                        group=hs.id,
+                        label=hs.short,
+                        found=int(m.get("found", 1)),
+                    )
+                    for m in marks
+                )
+        index = dict(self._marks_index)
+        index[lens] = {k: tuple(v) for k, v in entries.items()}
+        self._marks_index = index
 
     def _rebuild_all(self) -> None:
         self._index = {}
+        self._marks_index = {}
         for lens in LENSES:
             self._rebuild_index(lens)
 
@@ -1121,6 +1364,20 @@ class HighlightStore:
             registry().notify(lens, keys)
         except Exception:
             logger.debug("highlight notify failed", exc_info=True)
+
+
+def _trim_marks(sets: Iterable[HighlightSet]) -> None:
+    """Drop loaded marks past :data:`MAX_MARKS_TOTAL` (file order)."""
+    total = 0
+    for hs in sets:
+        kept: dict[str, tuple[dict, ...]] = {}
+        for key, marks in hs.marks.items():
+            room = MAX_MARKS_TOTAL - total
+            if room <= 0:
+                break
+            kept[key] = marks[:room]
+            total += len(kept[key])
+        hs.marks = kept
 
 
 def _id_number(set_id: str) -> int:
@@ -1226,7 +1483,11 @@ __all__ = [
     "HIGHLIGHTS_FILE",
     "HIGHLIGHT_TINT",
     "LENSES",
+    "MARK_ACTIONS",
     "MAX_KEYS_PER_SET",
+    "MAX_MARKS_PER_ROW",
+    "MAX_MARKS_PER_SET",
+    "MAX_MARKS_TOTAL",
     "MAX_SETS_PER_LENS",
     "HighlightError",
     "HighlightSet",

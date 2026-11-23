@@ -909,39 +909,12 @@ def encoding_words(transform: str) -> str:
 def where_words(part: str, source: dict | None = None, offsets: Any = ()) -> str:
     """Where in a flow or file a value was found, in words.
 
-    ``url`` is ``query string`` when the match lies after the ``?`` (else
-    ``URL path`` / ``host name``); headers name the header; ``file:<member>``
-    names a companion file (``-wal``) when it is not the file itself.
+    The place vocabulary lives in :mod:`sandroid.services.content_marks`
+    (shared with the AI content marks).
     """
-    part = part or ""
-    if part == "url":
-        src = source or {}
-        host = str(src.get("host") or "")
-        full = host + str(src.get("path") or "")
-        first = next(iter(offsets or ()), None)
-        query = full.find("?")
-        if isinstance(first, int):
-            if query >= 0 and first > query:
-                return "query string"
-            if first < len(host):
-                return "host name"
-            return "URL path"
-        return "URL"
-    head, _, name = part.partition(":")
-    if head == "req.header":
-        return f"header {name}"
-    if head == "resp.header":
-        return f"response header {name}"
-    if head == "req.body":
-        return "request body"
-    if head == "resp.body":
-        return "response body"
-    if head == "file":
-        device_path = str((source or {}).get("device_path") or "")
-        if not name or device_path.rsplit("/", 1)[-1] == name:
-            return "file"
-        return f"file {name}"
-    return part.replace(".", " ")
+    from sandroid.services.content_marks import where_words as words
+
+    return words(part, source, offsets)
 
 
 def party_words(party: str | None) -> str:

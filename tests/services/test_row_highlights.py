@@ -552,3 +552,154 @@ def test_store_follows_analysis_session_changes(tmp_path, monkeypatch):
     finally:
         rh.reset_for_tests()
     assert listeners == []
+
+
+# --------------------------------------------------------------------------
+# content marks
+# --------------------------------------------------------------------------
+
+
+def _mark(name: str, reason: str = "r") -> dict:
+    from sandroid.services.content_marks import make_mark
+
+    return make_mark(
+        {"part": "header", "side": "request", "name": name}, reason, found=1, at=1.0
+    )
+
+
+def test_marks_add_imply_rows_and_index(store, notes):
+    hs = store.create("network", "auth", reasons={"f1": "row"})
+    notes.clear()
+    out = store.apply_marks(hs.id, {"f1": [_mark("a")], "f2": [_mark("b", "why b")]})
+    assert out == {"applied": 2, "removed": 0, "rows": 2, "capped": 0}
+    got = store.get(hs.id)
+    assert got.reasons == {"f1": "row", "f2": "why b"}  # a mark implies its row
+    assert got.mark_count == 2
+    placed = store.marks_for("network", "f2")
+    assert len(placed) == 1
+    assert placed[0].slot == 1
+    assert placed[0].group == hs.id
+    assert placed[0].role == "highlight_1"
+    assert placed[0].reason == "why b"
+    assert store.lookup("network", "f2")  # the row index has it too
+    assert notes
+    assert notes[-1][0] == "network"
+    # Same anchor again: replaces, no duplicate.
+    store.apply_marks(hs.id, {"f1": [_mark("a", "new")]})
+    assert [m.reason for m in store.marks_for("network", "f1")] == ["new"]
+
+
+def test_marks_remove_and_replace(store):
+    hs = store.create("network", "auth", reasons={"f1": "row"})
+    store.apply_marks(hs.id, {"f1": [_mark("a"), _mark("b")]})
+    out = store.apply_marks(
+        hs.id,
+        {"f1": [{"part": "header", "side": "request", "name": "a"}]},
+        action="remove",
+    )
+    assert out["removed"] == 1
+    assert [m.anchor["name"] for m in store.marks_for("network", "f1")] == ["b"]
+    out = store.apply_marks(hs.id, {"f2": [_mark("c")]}, action="replace")
+    assert out["removed"] == 1
+    assert out["applied"] == 1
+    assert store.marks_for("network", "f1") == ()
+    assert "f1" in store.get(hs.id).reasons  # rows stay
+    with pytest.raises(HighlightError):
+        store.apply_marks(hs.id, {}, action="bogus")
+
+
+def test_marks_go_with_their_rows(store):
+    hs = store.create("network", "auth", reasons={"f1": "r", "f2": "r"})
+    store.apply_marks(hs.id, {"f1": [_mark("a")], "f2": [_mark("b")]})
+    store.remove_keys(hs.id, ["f1"])
+    assert store.marks_for("network", "f1") == ()
+    store.replace_keys(hs.id, {"f3": "r"})
+    assert store.marks_for("network", "f2") == ()
+    store.apply_marks(hs.id, {"f3": [_mark("c")], "f4": [_mark("d")]})
+    # create(replace_id=...) carries over only marks of rows still in the set.
+    store.create("network", "auth again", reasons={"f3": "r"}, replace_id=hs.id)
+    assert len(store.marks_for("network", "f3")) == 1
+    assert store.marks_for("network", "f4") == ()
+    store.remove(hs.id)
+    assert store.marks_for("network", "f3") == ()
+
+
+def test_mark_caps(store, monkeypatch):
+    monkeypatch.setattr(rh, "MAX_MARKS_PER_ROW", 2)
+    monkeypatch.setattr(rh, "MAX_MARKS_PER_SET", 3)
+    monkeypatch.setattr(rh, "MAX_MARKS_TOTAL", 4)
+    a = store.create("network", "a")
+    out = store.apply_marks(a.id, {"f1": [_mark("x"), _mark("y"), _mark("z")]})
+    assert (out["applied"], out["capped"]) == (2, 1)
+    out = store.apply_marks(a.id, {"f2": [_mark("x"), _mark("y")]})
+    assert (out["applied"], out["capped"]) == (1, 1)
+    b = store.create("network", "b")
+    out = store.apply_marks(b.id, {"f9": [_mark("x"), _mark("y")]})
+    assert (out["applied"], out["capped"]) == (1, 1)
+
+
+def test_marks_persist_and_load_leniently(tmp_path, notes):
+    store = HighlightStore()
+    store.bind_folder(tmp_path)
+    hs = store.create("network", "auth", reasons={"f1": "r"})
+    store.apply_marks(hs.id, {"f1": [_mark("a")]})
+    assert store.flush()
+    path = tmp_path / "ai" / "highlights.json"
+    data = json.loads(path.read_text())
+    assert data["schema"] == "sandroid-row-highlights/2"
+    assert data["sets"][0]["marks"]["f1"][0]["anchor"]["name"] == "a"
+    # One bad mark, one mark of a row not in the set, one bad row entry.
+    data["sets"][0]["marks"]["f1"].append({"anchor": {"part": "bogus"}})
+    data["sets"][0]["marks"]["zz"] = [_mark("q")]
+    data["sets"][0]["marks"]["f2"] = "nope"
+    path.write_text(json.dumps(data))
+    other = HighlightStore()
+    other.bind_folder(tmp_path)
+    assert [m.anchor["name"] for m in other.marks_for("network", "f1")] == ["a"]
+    assert other.marks_for("network", "zz") == ()
+    assert other.get(hs.id).reasons == {"f1": "r"}
+
+
+def test_schema_1_file_still_loads(tmp_path, notes):
+    path = tmp_path / "ai" / "highlights.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "sandroid-row-highlights/1",
+                "next_id": 2,
+                "filters": {},
+                "sets": [
+                    {
+                        "id": "h1",
+                        "lens": "network",
+                        "label": "old",
+                        "short": "old",
+                        "slot": 1,
+                        "reasons": {"f1": "r"},
+                    }
+                ],
+            }
+        )
+    )
+    store = HighlightStore()
+    store.bind_folder(tmp_path)
+    assert store.get("h1").marks == {}
+    assert store.marks_for("network", "f1") == ()
+
+
+def test_snapshot_copies_one_level(store):
+    hs = store.create("network", "auth", reasons={"f1": "r"})
+    store.apply_marks(hs.id, {"f1": [_mark("a")]})
+    with store._lock:
+        snap = store._snapshot()
+    data = snap["sets"][0]
+    assert data["reasons"] is not store._sets[hs.id].reasons
+    assert data["marks"]["f1"][0] is store._sets[hs.id].marks["f1"][0]
+
+
+def test_registry_collects_marks_via_getattr(store, notes):
+    notes.reg.register(store)
+    hs = store.create("network", "auth", reasons={"f1": "r"})
+    store.apply_marks(hs.id, {"f1": [_mark("a")]})
+    assert [m.group for m in notes.reg.marks_for("network", "f1")] == [hs.id]
