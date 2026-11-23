@@ -250,7 +250,9 @@ async def test_network_tint_column_bar_and_inspector(flow_dir, store):
         assert _cell(table, "f2", "hl") == "POST trackers, Meta"
 
 
-async def test_network_ai_filter_noise_bypass_H_cycle_and_esc_order(flow_dir, store):
+async def test_network_ai_filter_noise_bypass_H_cycle_and_esc_order(
+    flow_dir, store, network_hide_noise
+):
     app = _app()
     async with app.run_test(size=SIZE) as pilot:
         ms, panel = await _network(app, pilot, flow_dir)
@@ -275,7 +277,7 @@ async def test_network_ai_filter_noise_bypass_H_cycle_and_esc_order(flow_dir, st
         await settle(pilot)
         # the noise set's rows bypass the noise filter while it filters
         assert sorted(_keys(table)) == ["f1", "f5"]
-        assert not panel._show_noise
+        assert panel._hide_noise  # N still hides the other rule matches
         await pilot.press("H")
         await settle(pilot)
         assert store.filter_set("network") is None
@@ -375,7 +377,7 @@ async def test_network_X_clears_after_confirm_and_the_column_follows_width(
         assert not panel.check_action("clear_highlights", ())
 
 
-async def test_network_row_source_snapshot(flow_dir, store):
+async def test_network_row_source_snapshot(flow_dir, store, network_hide_noise):
     app = _app()
     async with app.run_test(size=SIZE) as pilot:
         _ms, panel = await _network(app, pilot, flow_dir)
@@ -392,6 +394,8 @@ async def test_network_row_source_snapshot(flow_dir, store):
         assert fb["seq"] == 2
         assert fb["flow_dir"] == str(flow_dir)
         assert by_key["flow-1"]["shown"] is False  # OS noise, hidden
+        assert by_key["flow-1"]["noise"] is True  # the rules flag it
+        assert fb["noise"] is False
         assert by_key["flow-6"]["kind"] == "error"
         before = {r["key"] for r in rows if r["shown"]}
         store.create("network", "fb", reasons={"flow-2": "fb"}, filter=True)
@@ -1048,7 +1052,7 @@ def _append_tls(flow_dir, seq: int, host: str) -> None:
 
 
 async def test_network_tls_failed_tracker_row_is_highlighted(
-    flow_dir, store, monkeypatch
+    flow_dir, store, monkeypatch, network_hide_noise
 ):
     from sandroid.ai.tools import lens_rows
 
@@ -1272,7 +1276,7 @@ async def test_hidden_network_lens_tls_row_is_paired_by_the_tools(
 
 
 async def test_flows_logged_while_the_lens_is_hidden_are_rows_of_the_tools(
-    flow_dir, store, monkeypatch
+    flow_dir, store, monkeypatch, network_hide_noise
 ):
     """The original report: the analyst works (and chats) in another lens;
     the hidden Network lens does not poll, yet the tools see the flows that
@@ -1346,7 +1350,7 @@ async def test_flows_logged_while_the_lens_is_hidden_are_rows_of_the_tools(
 
 
 async def test_never_shown_network_lens_reads_the_flow_log_with_the_noise_rule(
-    flow_dir, store, monkeypatch
+    flow_dir, store, monkeypatch, network_hide_noise
 ):
     """Findings 2 and 5: a lens that never polled is no empty view; the
     fallback rows follow the lens's noise rule and say so.
@@ -1366,7 +1370,7 @@ async def test_never_shown_network_lens_reads_the_flow_log_with_the_noise_rule(
             assert panel._highlight_rows_snapshot() is None
         res = await asyncio.to_thread(lens_rows.find_rows, "network")
         assert res["source"] == "flow_log"
-        assert res["shown_basis"] == "noise rule only (lens not open)"
+        assert res["shown_basis"] == lens_rows.SHOWN_BASIS_FALLBACK
         assert "flow-1" not in res["keys"]  # connectivity check: OS noise
         assert "flow-2" in res["keys"]
         assert res["hidden_by_lens_filters"] >= 1
@@ -1411,13 +1415,15 @@ async def test_two_tls_failures_to_one_host_keep_their_order(flow_dir, store):
 
 
 async def test_shown_scope_set_counts_rows_it_did_not_judge(
-    flow_dir, store, monkeypatch
+    flow_dir, store, monkeypatch, network_hide_noise
 ):
     """Finding 4: rows hidden when the set was made show as "not judged"."""
+    from sandroid import config as config_module
     from sandroid.ai.context import _describe_lens_highlights
     from sandroid.ai.tools import lens_rows
 
     monkeypatch.setattr("sandroid.core.timeline.emit", lambda *a, **k: None)
+    monkeypatch.setattr(config_module, "update_config", lambda *a, **k: None)
     app = _app()
     async with app.run_test(size=SIZE) as pilot:
         _ms, panel = await _network(app, pilot, flow_dir)

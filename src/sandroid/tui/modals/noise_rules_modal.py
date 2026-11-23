@@ -54,6 +54,8 @@ from textual.widgets.option_list import Option
 from sandroid.config.schema import (
     FILES_RULE_ACTIONS,
     FILES_RULE_KINDS,
+    NETWORK_RULE_ACTIONS,
+    NETWORK_RULE_KINDS,
     default_files_noise_rules,
 )
 from sandroid.tui.themes import lens_palette
@@ -194,11 +196,6 @@ FILES_SPEC = RulesSpec(
     ),
     mute_format=_files_choice_value,
 )
-
-#: The Network lens's rule kinds and actions (step C may point these at
-#: ``sandroid.tui.widgets.network_rules``).
-NETWORK_RULE_KINDS: tuple[str, ...] = ("app", "host", "glob")
-NETWORK_RULE_ACTIONS: tuple[str, ...] = ("hide", "show")
 
 _NETWORK_KIND_HELP = {
     "app": "the exact app package, e.g. com.google.android.gms",

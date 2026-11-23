@@ -31,13 +31,22 @@ Data flow
   "error" rows.
 
 Filters: ``/`` text (host, path, app, recipient, status; Esc clears it),
-``T`` (target) spotlight app only, ``N`` show OS noise (connectivity checks,
-Play services background traffic, Google ``*-pa`` APIs, Sandroid's own
-``mitm.it`` probe; hidden by default, the caption counts what it hides). ``N`` is "show hidden noise" in the Files lens
-too, and ``v`` is only the Sessions lens's "review". The frame caption carries the
-counts ("38 of 412"). A flow that carries an identity-profile value is never
-hidden as noise (the Identity lens counts it, whichever app sent it), and a
-``J`` from another lens lifts every filter that hides its flow and says which.
+``T`` (target) spotlight app only, and the flow rules
+(:mod:`sandroid.tui.widgets.network_rules`, ``tui.network_noise_rules``): an
+ordered hide / show list whose defaults name background OS traffic
+(connectivity checks, Play services, Google ``*-pa`` APIs, Sandroid's own
+``mitm.it`` probe). By default every flow is shown and the ones the rules
+match are dimmed ("12 match the rules, N hides them"); ``N`` hides them
+("N: 12 hidden by rules, R lists them") and remembers that
+(``tui.network_hide_noise``). ``R`` edits the rules (``NoiseRulesModal`` with
+the Network spec, a "flows" count per rule), ``Z`` hides flows like the
+selected one (this host, its domain, this app; for this session or always).
+The spotlight app's flows skip the default rules (the user's own rules apply
+to them too); a flow that carries an identity-profile value or is in the
+active AI filter set is never hidden nor dimmed. ``N`` hides / shows in the
+Files lens too, and ``v`` is only the Sessions lens's "review". The frame
+caption carries the counts ("38 of 412"). A ``J`` from another lens lifts
+every filter that hides its flow and says which (for the view only).
 
 Identity profile values (:mod:`sandroid.services.privacy_scan`): a flow that
 carries a seeded value gets a faint warn-tinted row and, from 100 columns, an
@@ -118,13 +127,20 @@ from sandroid.tui.widgets.highlight_bar import (
 )
 from sandroid.tui.widgets.lens_shell import InspectorContent, is_shown
 from sandroid.tui.widgets.mitmproxy_panel import MitmproxyPanel
-from sandroid.tui.widgets.network_rules import default_rules
+from sandroid.tui.widgets.network_rules import (
+    NetworkRule,
+    NetworkRules,
+    default_rules,
+    normalise_flow,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from rich.console import RenderableType
     from textual.app import ComposeResult
+
+    from sandroid.tui.modals.noise_rules_modal import RulesSpec
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +235,32 @@ def registrable_domain(host: str) -> str:
     return ".".join(parts[-keep:])
 
 
+#: Second-level labels that make a country's public suffix (``com.cn``,
+#: ``org.tr``, ``ac.at``): a "domain" of one of these and a TLD is no one's
+#: domain, so ``Z`` does not offer it.
+_PUBLIC_SLDS = frozenset(
+    ("ac", "co", "com", "edu", "gob", "go", "gov", "mil", "ne", "net", "nic")
+    + ("or", "org")
+)
+
+
+def hide_domain_of(host: str) -> str | None:
+    """The domain ``Z`` offers to hide for ``host`` (``None``: no choice).
+
+    :func:`registrable_domain`, but only when it differs from the host and
+    keeps a label of its own besides the public suffix: ``a.b.fittrack.de``
+    gives ``fittrack.de``, ``api.shop.com.cn`` gives none (``com.cn`` is a
+    public suffix), and an IP address gives none.
+    """
+    h = (host or "").lower().rstrip(".")
+    domain = registrable_domain(h)
+    if not domain or domain == h or "." not in domain:
+        return None
+    if domain.split(".", 1)[0] in _PUBLIC_SLDS:
+        return None
+    return domain
+
+
 _INSIGHT_LABELLER: Any = None
 
 
@@ -279,6 +321,16 @@ def is_noise(host: str, path: str, app: str, focus_app: str | None = None) -> bo
     return default_rules().hides(host, path, app)
 
 
+def _hide_noise_setting() -> bool:
+    """``tui.network_hide_noise`` of the live config (False: show all)."""
+    try:
+        from sandroid.config import get_config
+
+        return bool(get_config().tui.network_hide_noise)
+    except Exception:
+        return False
+
+
 # --------------------------------------------------------------------------
 # formatting helpers
 # --------------------------------------------------------------------------
@@ -292,6 +344,17 @@ def human_size(n: int | None) -> str:
     if n < 1024 * 1024:
         return f"{n / 1024:.1f} KB"
     return f"{n / (1024 * 1024):.1f} MB"
+
+
+def _dimmed(text: Text, style: str, keep: int = 0) -> Text:
+    """``text`` in one dim ``style``; its first ``keep`` cells keep their
+    own styles (a review row's ``dry`` / ``setup`` mark).
+    """
+    out = Text(no_wrap=True, overflow=text.overflow or "ellipsis")
+    if keep:
+        out.append_text(text[:keep])
+    out.append(text.plain[keep:], style=style)
+    return out
 
 
 def _ellipsize(text: str, width: int) -> str:
@@ -1445,7 +1508,11 @@ class NetworkPanel(Widget):
         Binding("T", "toggle_app_only", "App only"),
         Binding("W", "network_method", "Network method", show=False),
         Binding("ctrl+d", "mitm('toggle_device')", "Device proxy"),
-        Binding("N", "toggle_noise", "Show OS noise", show=False),
+        Binding(
+            "N", "toggle_noise", "Hide or show flows matching the rules", show=False
+        ),
+        Binding("R", "noise_rules", "Rules…", show=False),
+        Binding("Z", "hide_like_row", "Hide flows like this one…", show=False),
         Binding("H", "cycle_highlight_filter", "AI filter: next set / off", show=False),
         Binding("X", "clear_highlights", "Clear the AI highlights", show=False),
         Binding("I", "status", "Network status", show=False),
@@ -1580,11 +1647,17 @@ class NetworkPanel(Widget):
         # view state
         self._filter = ""
         self._app_only = False
-        self._show_noise = False
+        #: Hide the flows the rules flag (``N``; ``tui.network_hide_noise``).
+        #: Off (the default): every flow is shown, flagged ones dimmed.
+        self._hide_noise = _hide_noise_setting()
+        #: The flow rules: the config's (defaults + saved) and this
+        #: session's (``Z`` / ``R``, never saved).
+        self._rules = NetworkRules.from_config()
         self._focus_app: str | None = None
         self._shown = 0
-        # Rows hidden only because they are OS noise (shown in the caption).
-        self._noise_hidden = 0
+        #: Rows the rules flag that pass the other filters: hidden while
+        #: ``N`` hides them, dimmed otherwise (the caption counts them).
+        self._noise_count = 0
         self._width = -1
         self._net_layout: list[tuple[str, str, int]] = []
         self._status_pending = False
@@ -1948,7 +2021,7 @@ class NetworkPanel(Widget):
             and not app_matches(row.app, self._focus_app)
         ):
             return False
-        if noise and self._noise_hides(row):
+        if noise and self._hide_noise and self._noise_flagged(row):
             return False
         if ai and not self._hl.passes(row.flow_id):
             return False
@@ -1984,28 +2057,39 @@ class NetworkPanel(Widget):
                 out[row.phase] = out.get(row.phase, 0) + 1
         return out
 
-    def _noise_hides(self, row: FlowRow) -> bool:
-        """The noise filter hides ``row``: OS noise while ``N`` is off.
+    def _noise_flagged(self, row: FlowRow, rules: NetworkRules | None = None) -> bool:
+        """The rules hide ``row`` (whether ``N`` hides it or it is dimmed).
 
-        Never a flow an AI highlight set names, nor one that carries an
-        identity-profile value: the Identity lens counts those, so the
-        Network lens lists them too (whichever app sent them).
+        The spotlight app's flows skip the default rules (the user's own
+        rules, saved or session, apply to them too). Never a flow the
+        active AI filter set names, nor one that carries an identity-profile
+        value: the Identity lens counts those, so the Network lens lists
+        them too (whichever app sent them).
+
+        Args:
+            row: The flow row.
+            rules: Other rules to ask (``Z``'s counts); default the lens's.
         """
-        return (
-            not self._show_noise
-            and is_noise(row.host, row.path, row.app, self._focus_app)
-            and not self._hl.bypass_noise(row.flow_id)
-            and not self._flow_tags(row)
+        if not self._rules_match(row, rules):
+            return False
+        return not self._hl.bypass_noise(row.flow_id) and not self._flow_tags(row)
+
+    def _rules_match(self, row: FlowRow, rules: NetworkRules | None = None) -> bool:
+        """The rules hide ``row`` before the exemptions (profile values, AI);
+        the spotlight app's flows skip the default rules.
+        """
+        rules = rules if rules is not None else self._rules
+        focus = self._focus_app
+        return rules.hides(
+            row.host, row.path, row.app, skip_defaults=bool(focus) and row.app == focus
         )
 
     def _count_noise(self, rows: list[FlowRow]) -> int:
-        """How many of ``rows`` the noise filter alone hides."""
-        if self._show_noise:
-            return 0
+        """How many of ``rows`` the rules flag and the other filters pass."""
         return sum(
             1
             for row in rows
-            if self._noise_hides(row) and self._passes(row, noise=False)
+            if self._noise_flagged(row) and self._passes(row, noise=False)
         )
 
     # -- table -------------------------------------------------------------
@@ -2053,16 +2137,24 @@ class NetworkPanel(Widget):
         req = max(12, avail - fixed_of(cols))
         return [(k, label, w or req) for k, label, w in cols]
 
-    def _cells(self, row: FlowRow, layout: list[tuple[str, str, int]]) -> list[Text]:
+    def _cells(
+        self, row: FlowRow, layout: list[tuple[str, str, int]], *, dim: bool = False
+    ) -> list[Text]:
+        """The row's cells; ``dim``: the rules flag it (shown while ``N``
+        does not hide them): Recipient and Request in the dim colour, a
+        status code muted. Error and TLS-failure colours stay.
+        """
+        pal = lens_palette()
         widths = {k: w for k, _, w in layout}
         req_w, who_w = widths["req"], widths.get("who", 0)
-        t = Text(
-            time.strftime("%H:%M:%S", time.localtime(row.ts)), style=lens_palette().dim
-        )
+        t = Text(time.strftime("%H:%M:%S", time.localtime(row.ts)), style=pal.dim)
         label, known = row.recipient
         # Only an organisation name says more than the Request's host
         # ("Meta" for graph.facebook.com); a bare domain repeats it (N3-V3).
-        who = Text(_ellipsize(label, who_w) if known else "", style=lens_palette().text)
+        who = Text(
+            _ellipsize(label, who_w) if known else "",
+            style=pal.dim if dim else pal.text,
+        )
         app = Text(
             app_label(row.app, widths.get("app", 0)),
             style=lens_palette().muted,
@@ -2076,7 +2168,7 @@ class NetworkPanel(Widget):
                 req.append(f"{tag} ", style=lens_palette().warn)
             req.append("TLS ", style=lens_palette().muted)
             host_w = req_w - 4 - (len(tag) + 1 if tag else 0)
-            req.append(_ellipsize(row.host, host_w), style=lens_palette().text)
+            req.append(_ellipsize(row.host, host_w), style=pal.dim if dim else pal.text)
             status = Text("TLS failed", style=f"bold {lens_palette().bad}")
             size = Text("")
         else:
@@ -2088,6 +2180,8 @@ class NetworkPanel(Widget):
                 )
             else:
                 req = smart_request(row.method, row.host, row.path, req_w)
+            if dim:
+                req = _dimmed(req, pal.dim, keep=len(tag) + 1 if tag else 0)
             if row.error:
                 status = Text(error_status(row.error), style=lens_palette().bad)
             elif row.status is None:
@@ -2095,9 +2189,10 @@ class NetworkPanel(Widget):
             else:
                 code = int(row.status)
                 color = lens_palette().muted
-                if 400 <= code < 500:
+                # A row the rules flag: every code muted.
+                if not dim and 400 <= code < 500:
                     color = lens_palette().warn
-                elif code >= 500:
+                elif not dim and code >= 500:
                     color = lens_palette().bad
                 status = Text(str(code), style=color)
             if tls_word(row) == "plain":
@@ -2180,10 +2275,12 @@ class NetworkPanel(Widget):
             keep = self._cursor_key()
         layout = self._columns(table)
         rows = [r for r in self._model() if self._passes(r)]
-        self._noise_hidden = self._count_noise(self._model())
+        self._noise_count = self._count_noise(self._model())
         self._phase_hidden = self._count_phase_hidden()
         for row in rows:
-            table.add_row(*self._cells(row, layout), key=row.key)
+            table.add_row(
+                *self._cells(row, layout, dim=self._noise_flagged(row)), key=row.key
+            )
         self._shown = len(rows)
         self._update_highlight_bar()
         target = None
@@ -2225,10 +2322,11 @@ class NetworkPanel(Widget):
         # is the user's choice; ↑ / a click above stops it).
         self._check_follow(table)
         added = 0
-        self._noise_hidden += self._count_noise(rows)
+        self._noise_count += self._count_noise(rows)
         for row in rows:
             if self._passes(row):
-                table.add_row(*self._cells(row, self._net_layout), key=row.key)
+                cells = self._cells(row, self._net_layout, dim=self._noise_flagged(row))
+                table.add_row(*cells, key=row.key)
                 self._shown += 1
                 added += 1
         if added and self._follow.live:
@@ -2313,8 +2411,8 @@ class NetworkPanel(Widget):
                 widen.append("/ edits the filter")
             if self._app_only:
                 widen.append("T shows all apps")
-            if not self._show_noise:
-                widen.append("N shows OS noise")
+            if self._hide_noise and self._noise_count:
+                widen.append("N shows flows hidden by rules")
             if self._profile_only:
                 widen.append("! shows flows without profile values")
             head = "Nothing matches"
@@ -2454,10 +2552,10 @@ class NetworkPanel(Widget):
             parts.append(f"{total} flow" + ("s" if total != 1 else ""))
         if self._app_only and self._focus_app:
             parts.append("app only")
-        if self._show_noise:
-            parts.append("+ OS noise")
-        elif self._noise_hidden:
-            parts.append(f"N: {self._noise_hidden} OS noise hidden")
+        if self._noise_count and self._hide_noise:
+            parts.append(f"N: {self._noise_count} hidden by rules, R lists them")
+        elif self._noise_count:
+            parts.append(f"{self._noise_count} match the rules, N hides them")
         if self.in_review and self._phase_hidden:
             hidden = " · ".join(
                 f"{n} {phase}" for phase, n in sorted(self._phase_hidden.items())
@@ -2763,9 +2861,10 @@ class NetworkPanel(Widget):
             self._app_only = False
             sender = row.app or "an unknown app"
             lifted.append(f"spotlight-app filter off (T), the flow came from {sender}")
-        if self._noise_hides(row):
-            self._show_noise = True
-            lifted.append("OS noise shown (N hides it again)")
+        if self._hide_noise and self._noise_flagged(row):
+            # For the view only: the saved N choice stays.
+            self._hide_noise = False
+            lifted.append("flows hidden by rules shown (N hides them again)")
         if not self._hl.passes(row.flow_id) and self._hl.leave_filter():
             lifted.append("AI filter off (H)")
         if self._filter and self._filter.lower() not in self._haystack(row):
@@ -3266,6 +3365,11 @@ class NetworkPanel(Widget):
                         rebuild = True
                         break
                     continue
+                if self._rules_match(row):
+                    # A value exempts a dimmed row: its look and the
+                    # caption count change.
+                    rebuild = True
+                    break
                 cells = dict(
                     zip(keys, self._cells(row, self._net_layout), strict=False)
                 )
@@ -3322,10 +3426,12 @@ class NetworkPanel(Widget):
     def _highlight_rows_snapshot(self) -> list[dict] | None:
         """Every row of this view (live or the reviewed run) for the AI tools.
 
-        ``shown`` = passes the lens's own filters (noise, app only, ``/``,
-        phases), NOT the AI filter: the tools and the bar's "hidden by lens
-        filters" agree, and a new query or an extend of the filter set sees
-        every row the lens filters let through. TLS failures carry their
+        ``shown`` = passes the lens's own filters (the flow rules while
+        ``N`` hides their matches, app only, ``/``, phases), NOT the AI
+        filter: the tools and the bar's "hidden by lens filters" agree, and
+        a new query or an extend of the filter set sees every row the lens
+        filters let through. ``noise`` = the rules flag the row (dimmed, or
+        hidden while ``N`` hides rule matches). TLS failures carry their
         ``tls_row_key``. Rows without one (a stdout-only TLS failure the poll
         has not paired yet) come with key None and ``flow_dir`` = the polled
         flow dir: the tools pair them with the flow log themselves.
@@ -3344,7 +3450,12 @@ class NetworkPanel(Widget):
             flow_dir=None if self.in_review else live_dir,
         )
         for r in self._model():
-            snap = flow_snapshot(r, self._passes(r, ai=False), self._scope)
+            snap = flow_snapshot(
+                r,
+                self._passes(r, ai=False),
+                self._scope,
+                noise=self._noise_flagged(r),
+            )
             if r.flow_id is None and snap["flow_dir"] is None:
                 snap["flow_dir"] = live_dir
             out.append(snap)
@@ -3385,7 +3496,7 @@ class NetworkPanel(Widget):
             return self.in_review
         if action in ("cycle_highlight_filter", "clear_highlights"):
             return self._hl.active
-        if action in ("filter", "toggle_app_only"):
+        if action in ("filter", "toggle_app_only", "hide_like_row"):
             # Nothing to filter yet: hidden, so the footer shows Ctrl+D instead.
             return bool(self._model())
         return True
@@ -3461,9 +3572,201 @@ class NetworkPanel(Widget):
         self._do_refresh_status()
 
     def action_toggle_noise(self) -> None:
-        self._show_noise = not self._show_noise
+        """``N``: hide the flows the rules flag, or show them all (dimmed);
+        the choice is saved (``tui.network_hide_noise``).
+        """
+        self._hide_noise = not self._hide_noise
         self._rebuild()
         self._do_refresh_status()
+        try:
+            from sandroid.config import update_config
+
+            update_config({"tui.network_hide_noise": self._hide_noise})
+        except Exception as exc:
+            logger.warning(f"Could not save the Network lens N choice: {exc}")
+
+    # -- flow rules (R, Z) -------------------------------------------------
+
+    def _rules_spec(self) -> RulesSpec:
+        """The rule editor's spec for this lens (counts from the model)."""
+        from sandroid.config.schema import default_network_noise_rules
+        from sandroid.tui.modals.noise_rules_modal import network_rules_spec
+
+        return network_rules_spec(
+            default_rules=default_network_noise_rules,
+            counts=self.rule_counts,
+            apply=self.apply_noise_rules,
+        )
+
+    def action_noise_rules(self) -> None:
+        """``R``: the live hide / show rule editor."""
+        from sandroid.tui.modals.noise_rules_modal import NoiseRulesModal
+
+        self._focus_app = self._spotlight_package()
+        self.app.push_screen(
+            NoiseRulesModal(self._rules.to_list(), spec=self._rules_spec())
+        )
+
+    def rule_counts(self, rules: list[dict]) -> list[int | None]:
+        """The flows each rule matches, each on its own (the editor's
+        "flows" column): rows the other filters pass, without the exempt
+        ones (profile values, AI filter set; a default rule never counts
+        the spotlight app's flows). Off rules are counted too.
+        """
+        from sandroid.config.schema import default_network_noise_rules
+
+        defaults = {
+            (r["action"], r["kind"], r["pattern"])
+            for r in default_network_noise_rules()
+        }
+        focus = self._focus_app
+        rows = []
+        for row in self._model():
+            if not self._passes(row, noise=False):
+                continue
+            if self._hl.bypass_noise(row.flow_id) or self._flow_tags(row):
+                continue
+            host, path, app = normalise_flow(row.host, row.path, row.app)
+            rows.append((host, path, app, bool(focus) and row.app == focus))
+        out: list[int | None] = []
+        for data in rules:
+            rule = NetworkRule.from_dict(data)
+            if rule is None:
+                out.append(None)
+                continue
+            default = not rule.session and rule.ident() in defaults
+            out.append(
+                sum(
+                    1
+                    for host, path, app, spot in rows
+                    if not (default and spot) and rule.matches(host, path, app)
+                )
+            )
+        return out
+
+    def apply_noise_rules(
+        self, rules: list[dict], persist: bool = True, append: bool = False
+    ) -> str | None:
+        """Use ``rules`` now (and save them as ``tui.network_noise_rules``).
+
+        ``append``: add ``rules`` after the current ones (an equal rule
+        already there is turned on instead; a saved one replaces an equal
+        session-only one). Session-only rules (``"session": True``, from
+        ``Z``) apply but are never saved. Returns an error text when the
+        rules could not be saved (they still apply).
+        """
+        if append:
+            merged = self._rules.to_list()
+            idents = [(r["action"], r["kind"], r["pattern"]) for r in merged]
+            for rule in rules:
+                key = (rule.get("action"), rule.get("kind"), rule.get("pattern"))
+                if key not in idents:
+                    merged.append(dict(rule))
+                    idents.append(key)
+                    continue
+                old = merged[idents.index(key)]
+                old["enabled"] = True
+                if not rule.get("session"):
+                    old.pop("session", None)
+            rules = merged
+        self._rules = NetworkRules(rules)
+        self._rebuild()
+        self._do_refresh_status()
+        if not persist:
+            return None
+        try:
+            from sandroid.config import update_config
+
+            update_config({"tui.network_noise_rules": self._rules.saved_list()})
+        except Exception as exc:
+            logger.warning(f"Could not save the Network rules: {exc}")
+            return str(exc)
+        return None
+
+    def hide_choices(self, row: FlowRow) -> list[tuple[str, str, dict, int]]:
+        """``Z``: ``(label, shown value, hide rule, flows it would hide)``:
+        this host, its domain (:func:`hide_domain_of`), this app (only an
+        attributed flow of another app than the spotlight app).
+        """
+        scopes: list[tuple[str, str, str]] = []  # (label, kind, pattern)
+        host = (row.host or "").lower().rstrip(".")
+        if host and host != "?":
+            scopes.append(("this host", "host", host))
+            domain = hide_domain_of(host)
+            if domain:
+                scopes.append(("its domain", "host", domain))
+        app = row.app or ""
+        if app and app != self._focus_app:
+            scopes.append(("this app", "app", app))
+        out = []
+        for label, kind, pattern in scopes:
+            rule = {"action": "hide", "kind": kind, "pattern": pattern, "enabled": True}
+            out.append((label, pattern, rule, self._hide_count(rule)))
+        return out
+
+    def _hide_count(self, rule: dict) -> int:
+        """The flows ``rule`` would hide, added as a session rule: the rows
+        it decides that the rules then flag (exemptions as in the lens)
+        and the other filters pass.
+        """
+        parsed = NetworkRule.from_dict({**rule, "session": True})
+        if parsed is None:
+            return 0
+        trial = NetworkRules([*self._rules.rules, parsed])
+        n = 0
+        for row in self._model():
+            if not self._passes(row, noise=False):
+                continue
+            hit = trial.classify(
+                row.host,
+                row.path,
+                row.app,
+                skip_defaults=bool(self._focus_app) and row.app == self._focus_app,
+            )
+            if hit is not None and hit[1] is parsed and self._noise_flagged(row, trial):
+                n += 1
+        return n
+
+    def action_hide_like_row(self) -> None:
+        """``Z``: hide flows like the selected one (chooser: host, domain,
+        app; Enter for this session, ``a`` always).
+        """
+        row = self._row_by_key(self._cursor_key())
+        if row is None:
+            self.app.notify("Select a flow row to hide.", severity="warning")
+            return
+        self._focus_app = self._spotlight_package()
+        choices = self.hide_choices(row)
+        if not choices:
+            self.app.notify("This flow has no host or app to hide.", severity="warning")
+            return
+        from sandroid.tui.modals.noise_rules_modal import MuteRowModal
+
+        self.app.push_screen(
+            MuteRowModal(choices, self.apply_hide, spec=self._rules_spec())
+        )
+
+    def apply_hide(self, rule: dict, always: bool = False) -> None:
+        """Add a hide rule from ``Z``: session-only unless ``always``. The
+        view then hides the rule matches (not saved; ``N`` shows them).
+        """
+        rule = {**rule, "enabled": True}
+        if not always:
+            rule["session"] = True
+        self._hide_noise = True  # this view only: tui.network_hide_noise stays
+        error = self.apply_noise_rules([rule], persist=always, append=True)
+        shown = f"{rule.get('kind')} {rule.get('pattern')}"
+        if error:
+            self.app.notify(
+                f"Hidden, but not saved: {error}", severity="warning", markup=False
+            )
+            return
+        how = "saved" if always else "this session"
+        self.app.notify(
+            f"Hidden: {shown} ({how}). N shows them again, R lists the rules.",
+            timeout=4,
+            markup=False,
+        )
 
     def set_filter(self, text: str) -> None:
         self._filter = (text or "").strip()

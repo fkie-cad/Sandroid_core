@@ -740,8 +740,13 @@ class HighlightBar(Static):
 # --------------------------------------------------------------------------
 
 
-def flow_snapshot(row: Any, shown: bool, scope: str | None = None) -> dict:
+def flow_snapshot(
+    row: Any, shown: bool, scope: str | None = None, *, noise: bool = False
+) -> dict:
     """One Network row (``FlowRow``) for the AI tools; key = flow id.
+
+    ``noise``: the lens's flow rules flag the row (it is dimmed, or hidden
+    while ``N`` hides rule matches; exempt rows are never flagged).
 
     TLS failures: key = ``tls_row_key`` of the flow-log record id (None
     while a stdout-only row is not paired yet; the tools pair it with the
@@ -759,6 +764,7 @@ def flow_snapshot(row: Any, shown: bool, scope: str | None = None) -> dict:
     return {
         "key": row.flow_id,
         "shown": bool(shown),
+        "noise": bool(noise),
         "flow_id": row.flow_id,
         "seq": row.seq,
         "method": row.method,

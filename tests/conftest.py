@@ -610,6 +610,17 @@ def _reset_timeline():
     _real_tl.reset_for_tests()
 
 
+@pytest.fixture
+def network_hide_noise():
+    """The Network lens hides the flows its rules flag (``N`` on), as
+    ``tui.network_hide_noise = true`` in a config says (default: every flow
+    is shown, rule matches dimmed). The config is a fresh copy per test.
+    """
+    from sandroid.config import get_config
+
+    get_config().tui.network_hide_noise = True
+
+
 @pytest.fixture(autouse=True)
 def _reset_network_method():
     """Drop the Network method service and the device guard after every test.

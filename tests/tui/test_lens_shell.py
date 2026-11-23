@@ -806,11 +806,14 @@ async def test_layout_degrades_gracefully(width) -> None:
 
 
 def test_filter_keys_are_consistent_across_lenses() -> None:
-    """``N`` = show hidden noise (Network + Files); ``v`` = review in Runs and
+    """``N`` = hide / show what the lens's rules match (Network: hide or
+    show the flows matching the flow rules; Files: show everything raw),
+    ``R`` = the rule editor (Network + Files); ``v`` = review in Runs and
     quick look in Files (nowhere else among these lenses).
 
     The Network lens's app-only filter has a key no other lens and no global
-    binding uses.
+    binding uses; its ``R`` / ``Z`` are not global keys either, and no lens
+    binds one key twice.
     """
     from sandroid.tui.app import SandroidTUI
     from sandroid.tui.screens.main_screen import MainScreen
@@ -829,6 +832,16 @@ def test_filter_keys_are_consistent_across_lenses() -> None:
         "runs": keys(DiffsView),
     }
     assert lenses["network"]["N"] == lenses["files"]["N"] == "toggle_noise"
+    assert lenses["network"]["R"] == lenses["files"]["R"] == "noise_rules"
+    assert lenses["network"]["Z"] == "hide_like_row"
+    for cls in (SpotlightPanel, NetworkPanel, FilesPanel, DiffsView):
+        bound = [
+            key.strip()
+            for b in cls.BINDINGS
+            if hasattr(b, "key")
+            for key in b.key.split(",")
+        ]
+        assert len(bound) == len(set(bound)), cls.__name__
     assert [lens for lens, bound in lenses.items() if "v" in bound] == [
         "files",
         "runs",
@@ -842,6 +855,7 @@ def test_filter_keys_are_consistent_across_lenses() -> None:
         if lens != "network":
             others |= set(bound)
     assert "T" not in others
+    assert not {"R", "Z"} & (set(keys(SandroidTUI)) | set(keys(MainScreen)))
 
 
 # --------------------------------------------------------------------------

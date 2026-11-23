@@ -382,10 +382,11 @@ _CHAT_PREFIX = "AI chat "
 _SECTION_NOTES: dict[str, str] = {
     "Network lens": (
         "Columns: Time, App (which app sent the flow), Recipient, Request, "
-        "TLS (TLS / plain / TLS failed), Identity, Status, Size (sent / "
-        "received). Narrow views drop Size, TLS, Time, then App. The lens "
-        "bar counts TLS failures you have not seen yet (e.g. "
-        "'27 TLS failed')."
+        "Identity, Status (says TLS failed, or plain for a flow sent without "
+        "TLS), Size (sent / received). Narrow views drop Size, Recipient, "
+        "then Time. Flows the rules match are dimmed; N hides them, R lists "
+        "the rules, Z hides flows like the selected one. The lens bar counts "
+        "TLS failures you have not seen yet (e.g. '27 TLS failed')."
     ),
     "Files lens": (
         "Columns: ★ (watched), Path, Type (sqlite, xml, abx, json, image, "

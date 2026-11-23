@@ -177,6 +177,26 @@ def write_flows(
     return records
 
 
+@pytest.fixture(autouse=True)
+def saved_config(monkeypatch) -> list[dict]:
+    """``update_config`` calls (N, R, Z save): recorded, applied in memory
+    only, never written to a file.
+    """
+    from sandroid import config as config_module
+
+    saved: list[dict] = []
+
+    def record(updates, **_kw):
+        saved.append(dict(updates))
+        tui = config_module.get_config().tui
+        for key, value in updates.items():
+            setattr(tui, key.removeprefix("tui."), value)
+        return config_module.get_config(), None
+
+    monkeypatch.setattr(config_module, "update_config", record)
+    return saved
+
+
 @pytest.fixture
 def flow_dir(tmp_path, monkeypatch):
     d = tmp_path / "mitm_flows"
@@ -406,7 +426,7 @@ async def test_space_starts_a_stopped_mitm_with_flows_listed(flow_dir, monkeypat
         assert calls == ["toggle"]
 
 
-async def test_flows_fill_the_table_noise_hidden(flow_dir):
+async def test_flows_fill_the_table_noise_hidden(flow_dir, network_hide_noise):
     app = _app()
     async with app.run_test(size=SIZE) as pilot:
         ms, panel = await _lens_with_flows(app, pilot, flow_dir)
@@ -605,7 +625,9 @@ async def test_proxy_controls_stay_bound(flow_dir, monkeypatch):
         assert [n for n, _ in ms.inspector_content.tabs] == ["Mitmproxy", "friTap"]
 
 
-async def test_review_scope_filters_by_run_window(flow_dir, tmp_path):
+async def test_review_scope_filters_by_run_window(
+    flow_dir, tmp_path, network_hide_noise
+):
     base = time.time() - 1000
     # window covers flows 3..5 (t = 20 s .. 40 s)
     run = write_run(tmp_path / "runs" / "20261117_100000_ab12cd", base + 19, base + 41)
@@ -964,19 +986,27 @@ def test_noise_rules_cover_play_services_background_traffic():
     assert not is_noise("en.wikipedia.org", "/api/rest_v1/feed", "")
 
 
-async def test_caption_says_how_much_noise_is_hidden(flow_dir):
-    """M5: "9 of 15" did not say that N brings the rest back."""
+async def test_caption_says_how_much_noise_is_hidden(flow_dir, saved_config):
+    """M5: "9 of 15" did not say that N brings the rest back. Now every flow
+    is shown by default and the caption counts the rule matches (dimmed);
+    N hides them, says so, and saves the choice.
+    """
+    from sandroid.config import get_config
+
     app = _app()
     async with app.run_test(size=SIZE) as pilot:
         ms, panel = await _lens_with_flows(app, pilot, flow_dir)
         info = ms._lens_captions["network"][1]
-        assert "N: 2 OS noise hidden" in info
+        assert panel.table.row_count == len(_SPECS)
+        assert "2 match the rules, N hides them" in info
+        assert "OS noise" not in info
         await pilot.press("N")
         await settle(pilot)
         info = ms._lens_captions["network"][1]
-        assert "+ OS noise" in info
-        assert "hidden" not in info
-        await pilot.press("N")
+        assert "N: 2 hidden by rules, R lists them" in info
+        assert panel.table.row_count == len(_SPECS) - 2
+        assert saved_config == [{"tui.network_hide_noise": True}]
+        assert get_config().tui.network_hide_noise is True
         write_flows(
             flow_dir,
             time.time(),
@@ -985,8 +1015,13 @@ async def test_caption_says_how_much_noise_is_hidden(flow_dir):
         )
         panel.poll_now()
         await until(
-            pilot, lambda: "N: 3 OS noise" in (ms._lens_captions["network"][1] or "")
+            pilot,
+            lambda: "N: 3 hidden by rules" in (ms._lens_captions["network"][1] or ""),
         )
+        await pilot.press("N")
+        await settle(pilot)
+        assert "3 match the rules, N hides them" in ms._lens_captions["network"][1]
+        assert saved_config[-1] == {"tui.network_hide_noise": False}
 
 
 async def test_filter_matches_status_and_esc_clears_it(flow_dir):
@@ -1560,7 +1595,9 @@ def test_export_run_flows_is_bounded(tmp_path):
     assert meta["flow_log_present"] is False
 
 
-async def test_review_reads_the_bundle_and_hides_dry_run_flows(flow_dir, tmp_path):
+async def test_review_reads_the_bundle_and_hides_dry_run_flows(
+    flow_dir, tmp_path, network_hide_noise
+):
     """H-6 + H-7: a run reviewed from a *later* session (empty session log)
     shows its replay flows from the bundle; dry-run and setup flows are
     hidden and counted, A shows them marked.
@@ -2248,7 +2285,9 @@ async def test_reveal_lands_on_a_flow_the_hidden_lens_has_not_loaded(flow_dir):
 GMS = "com.google.android.gms,com.google.android.gsf"
 
 
-async def test_a_noise_flow_carrying_a_profile_value_is_listed(flow_dir, monkeypatch):
+async def test_a_noise_flow_carrying_a_profile_value_is_listed(
+    flow_dir, monkeypatch, network_hide_noise
+):
     """The Identity lens counted Play services flows that sent the SIM
     operator name; the Network lens hid them as OS noise (N off), so the
     user could not find them. A flow with a profile value is never noise.
@@ -2266,7 +2305,7 @@ async def test_a_noise_flow_carrying_a_profile_value_is_listed(flow_dir, monkeyp
         keys = {str(k.value) for k in panel.table.rows}
         assert "f5" in keys  # play.googleapis.com from Play services
         assert "f1" not in keys  # the connectivity check stays noise
-        assert "N: 1 OS noise hidden" in ms._lens_captions["network"][1]
+        assert "N: 1 hidden by rules, R lists them" in ms._lens_captions["network"][1]
         # A hit found later on a hidden noise flow brings it in.
         write_flows(
             flow_dir,
@@ -2289,7 +2328,7 @@ async def test_a_noise_flow_carrying_a_profile_value_is_listed(flow_dir, monkeyp
 
 
 async def test_reveal_lifts_the_filters_that_hide_the_flow_and_says_so(
-    flow_dir, monkeypatch
+    flow_dir, monkeypatch, network_hide_noise, saved_config
 ):
     """J from the Identity lens always lands on its flow: T, / and N give
     way when they hide it, and a notice names each.
@@ -2316,15 +2355,17 @@ async def test_reveal_lifts_the_filters_that_hide_the_flow_and_says_so(
         assert "spotlight-app filter off (T)" in notes[0]
         assert "com.other.app" in notes[0]
         assert "text filter cleared (/)" in notes[0]
-        assert "OS noise" not in notes[0]
+        assert "hidden by rules" not in notes[0]
         assert "·" not in notes[0]
-        # A noise flow: N is turned on for it.
+        # A rule-hidden flow: the view shows rule matches again (N), but the
+        # saved N choice stays.
         notes.clear()
         assert panel.reveal_flow("flow-1")
         await settle(pilot)
-        assert panel._show_noise
+        assert not panel._hide_noise
         assert notes
-        assert "OS noise shown (N hides it again)" in notes[0]
+        assert "flows hidden by rules shown (N hides them again)" in notes[0]
+        assert saved_config == []
         # Nothing hides it: no notice.
         notes.clear()
         assert panel.reveal_flow("flow-2")
@@ -3124,3 +3165,268 @@ def test_body_renderable_marks_form_text_and_truncated_json():
         [({"part": "body", "side": "request", "json": "$.a.b"}, mark_style(1, 0))],
     )
     assert _lines_with_meta(out) == ['{"a": {"b": 1, "c": "lon']
+
+
+# --------------------------------------------------------------------------
+# flow rules: show all by default, dimmed matches, N / R / Z
+# --------------------------------------------------------------------------
+
+
+def _styles(text) -> set[str]:
+    """Every style a drawn cell uses (its own and its spans')."""
+    out = {str(s.style) for s in text.spans if str(s.style)}
+    if str(text.style):
+        out.add(str(text.style))
+    return out
+
+
+def _keys(panel) -> set[str]:
+    return {str(k.value) for k in panel.table.rows}
+
+
+def _on_row(panel, key: str) -> None:
+    table = panel.table
+    table.move_cursor(row=table.get_row_index(key), animate=False)
+
+
+async def test_every_flow_is_shown_and_rule_matches_are_dimmed(flow_dir, monkeypatch):
+    """The default (tui.network_hide_noise off) shows every flow; the flows
+    the rules flag are dimmed, an exempt one (it carries a profile value)
+    is not, and the caption says how many match and that N hides them.
+    """
+    import privacy_fakes
+    from privacy_fakes import flow_hit
+
+    from sandroid.tui.themes import lens_palette
+
+    privacy_fakes.install(
+        monkeypatch,
+        [flow_hit("flow-5", "SIM operator name", "SimOp", app=GMS)],
+    )
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms, panel = await _lens_with_flows(app, pilot, flow_dir)
+        pal = lens_palette()
+        assert _keys(panel) == {f"f{n}" for n in range(1, len(_SPECS) + 1)}
+        table = panel.table
+        # f1: the connectivity check, flagged by a default rule
+        assert _styles(table.get_cell("f1", "req")) == {pal.dim}
+        assert _styles(table.get_cell("f1", "status")) == {pal.muted}
+        # f5: Play services, but it sent a profile value: never dimmed
+        assert pal.text in _styles(table.get_cell("f5", "req"))
+        # f2: the app's own flow
+        assert pal.text in _styles(table.get_cell("f2", "req"))
+        info = ms._lens_captions["network"][1]
+        assert "1 match the rules, N hides them" in info
+        assert not panel._hide_noise
+
+
+def test_dimmed_cells_keep_error_and_tls_colours():
+    """A flagged row: Request and Recipient dim, a status code muted (a 5xx
+    too), but an error, a TLS failure and "plain" keep their colours.
+    """
+    from sandroid.tui.themes import lens_palette
+
+    pal = lens_palette()
+    panel = NetworkPanel()
+    layout = [
+        ("who", "Recipient", 18),
+        ("req", "Request", 40),
+        ("status", "Status", 13),
+    ]
+
+    def cells(row, dim):
+        return dict(
+            zip(
+                ("who", "req", "status"),
+                panel._cells(row, layout, dim=dim),
+                strict=True,
+            )
+        )
+
+    meta = FlowRow(key="m", ts=0.0, host="graph.facebook.com", status=503)
+    assert _styles(cells(meta, False)["status"]) == {pal.bad}
+    dimmed = cells(meta, True)
+    assert _styles(dimmed["status"]) == {pal.muted}
+    assert _styles(dimmed["who"]) == {pal.dim}
+    assert _styles(dimmed["req"]) == {pal.dim}
+    err = FlowRow(key="e", ts=0.0, host="a.io", error="Connection reset by peer")
+    assert _styles(cells(err, True)["status"]) == {pal.bad}
+    tls = FlowRow(key="t", ts=0.0, host="a.io", kind="tls", reason="cert")
+    tls_cells = cells(tls, True)
+    assert pal.bad in str(tls_cells["status"].style)
+    assert tls_cells["status"].plain == "TLS failed"
+    plain = FlowRow(key="p", ts=0.0, host="a.io", status=200, protocol="HTTP/1.1")
+    assert pal.warn in _styles(cells(plain, True)["status"])
+
+
+async def test_a_user_rule_hides_a_spotlight_app_host(
+    flow_dir, monkeypatch, network_hide_noise
+):
+    """D2: the default rules never touch the spotlight app's flows, but the
+    user's own rules do (a chatty tracker host the app talks to).
+    """
+    from sandroid.config import get_config
+
+    get_config().tui.network_noise_rules = [
+        {"action": "hide", "kind": "host", "pattern": "app-measurement.com"}
+    ]
+    monkeypatch.setattr(NetworkPanel, "_spotlight_package", lambda self: PKG)
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms, panel = await _lens_with_flows(app, pilot, flow_dir)
+        write_flows(
+            flow_dir,
+            time.time(),
+            specs=[("POST", "play.googleapis.com", "/log", 200, PKG, None, None, None)],
+            start_seq=40,
+        )
+        panel.poll_now()
+        await until(pilot, lambda: "f40" in _keys(panel))
+        keys = _keys(panel)
+        assert "f4" not in keys  # app-measurement.com from PKG: the user's rule
+        assert "f40" in keys  # a default-rule host from PKG stays
+        assert "f1" not in keys  # the connectivity check (no app) stays hidden
+        assert "N: 3 hidden by rules, R lists them" in ms._lens_captions["network"][1]
+
+
+async def test_rule_editor_counts_flows_and_saves_without_session_rules(
+    flow_dir, saved_config
+):
+    """R opens the Files lens's editor with the Network spec: a "flows"
+    count per rule, and applying saves only the changes to the defaults
+    (a session rule from Z applies but is never saved).
+    """
+    from sandroid.tui.modals.noise_rules_modal import NoiseRulesModal
+
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms, panel = await _lens_with_flows(app, pilot, flow_dir)
+        panel.apply_hide(
+            {"action": "hide", "kind": "host", "pattern": "graph.facebook.com"}
+        )
+        assert saved_config == []  # session only
+        panel.table.focus()
+        await pilot.press("R")
+        await until(pilot, lambda: isinstance(app.screen, NoiseRulesModal))
+        modal = app.screen
+        assert modal.spec.noun == "flows"
+        rules = modal.rules
+        counts = dict(
+            zip((r["pattern"] for r in rules), modal.counts or [], strict=True)
+        )
+        assert counts["graph.facebook.com"] == 1
+        assert counts["connectivitycheck.gstatic.com"] == 1
+        assert counts["com.google.android.gms"] == 1
+        assert counts["mtalk.google.com"] == 0
+        assert [r["pattern"] for r in rules if r.get("session")] == [
+            "graph.facebook.com"
+        ]
+        assert modal.add_rule("hide", "host", "cdn.other-app.com")
+        saved = saved_config[-1]["tui.network_noise_rules"]
+        assert [r["pattern"] for r in saved] == ["cdn.other-app.com"]
+        assert modal.counts[-1] == 1
+        await pilot.press("escape")
+        await until(pilot, lambda: not isinstance(app.screen, NoiseRulesModal))
+        # both rules apply; the session rule is still in the lens's list
+        assert panel._noise_flagged(panel._row_by_key("f7"))
+        assert panel._noise_flagged(panel._row_by_key("f2"))
+        assert any(r.session for r in panel._rules.rules)
+        info = ms._lens_captions["network"][1]
+        assert "hidden by rules" in info
+
+
+def test_hide_domain_guards_public_suffixes():
+    assert np_mod.hide_domain_of("graph.facebook.com") == "facebook.com"
+    assert np_mod.hide_domain_of("a.b.shop.co.uk") == "shop.co.uk"
+    assert np_mod.hide_domain_of("facebook.com") is None  # it is the host
+    assert np_mod.hide_domain_of("api.shop.com.cn") is None  # com.cn
+    assert np_mod.hide_domain_of("x.y.org.tr") is None
+    assert np_mod.hide_domain_of("10.0.2.2") is None
+
+
+async def test_hide_like_this_choices_counts_and_keys(
+    flow_dir, monkeypatch, saved_config
+):
+    """Z: this host, its domain and this app (not for the spotlight app),
+    each with the flows it would hide; Enter = this session, a = always.
+    After it the view hides the rule matches without saving N.
+    """
+    from sandroid.tui.modals.noise_rules_modal import MuteRowModal
+
+    monkeypatch.setattr(NetworkPanel, "_spotlight_package", lambda self: PKG)
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms, panel = await _lens_with_flows(app, pilot, flow_dir)
+        notes: list[str] = []
+        monkeypatch.setattr(app, "notify", lambda msg, **kw: notes.append(str(msg)))
+        fb = panel.hide_choices(panel._row_by_key("f2"))
+        assert [(c[0], c[1], c[3]) for c in fb] == [
+            ("this host", "graph.facebook.com", 1),
+            ("its domain", "facebook.com", 1),
+        ]  # no "this app": PKG is the spotlight app
+        other = panel.hide_choices(panel._row_by_key("f7"))
+        assert [(c[0], c[2]["kind"], c[3]) for c in other] == [
+            ("this host", "host", 1),
+            ("its domain", "host", 1),
+            ("this app", "app", 1),
+        ]
+        # a: always (saved), the first choice (this host)
+        panel.table.focus()
+        _on_row(panel, "f7")
+        await pilot.press("Z")
+        await until(pilot, lambda: isinstance(app.screen, MuteRowModal))
+        assert len(app.screen.choices) == 3
+        await pilot.press("a")
+        await until(pilot, lambda: not isinstance(app.screen, MuteRowModal))
+        await settle(pilot)
+        assert saved_config[-1] == {
+            "tui.network_noise_rules": [
+                {
+                    "action": "hide",
+                    "kind": "host",
+                    "pattern": "cdn.other-app.com",
+                    "enabled": True,
+                }
+            ]
+        }
+        assert panel._hide_noise  # the view hides the matches now...
+        assert not any("network_hide_noise" in u for u in saved_config)  # ...unsaved
+        assert "f7" not in _keys(panel)
+        assert any("N shows them again" in n for n in notes)
+        # Enter: this session only (nothing saved)
+        before = len(saved_config)
+        _on_row(panel, "f2")
+        await pilot.press("Z")
+        await until(pilot, lambda: isinstance(app.screen, MuteRowModal))
+        await pilot.press("enter")
+        await until(pilot, lambda: not isinstance(app.screen, MuteRowModal))
+        await settle(pilot)
+        assert len(saved_config) == before
+        assert "f2" not in _keys(panel)
+        assert any(
+            r.session and r.pattern == "graph.facebook.com" for r in panel._rules.rules
+        )
+        info = ms._lens_captions["network"][1]
+        assert "hidden by rules, R lists them" in info
+        # N shows them again (and saves that choice)
+        await pilot.press("N")
+        await settle(pilot)
+        assert {"f2", "f7"} <= _keys(panel)
+        assert saved_config[-1] == {"tui.network_hide_noise": False}
+
+
+async def test_hide_count_skips_exempt_flows(flow_dir, monkeypatch):
+    """Z's counts use the lens's rule semantics: a flow that carries a
+    profile value is never hidden, so it does not count.
+    """
+    import privacy_fakes
+    from privacy_fakes import flow_hit
+
+    privacy_fakes.install(monkeypatch, [flow_hit("flow-2")])
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        _ms, panel = await _lens_with_flows(app, pilot, flow_dir)
+        choices = panel.hide_choices(panel._row_by_key("f2"))
+        assert choices[0][1] == "graph.facebook.com"
+        assert choices[0][3] == 0
