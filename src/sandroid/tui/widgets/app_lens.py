@@ -3003,7 +3003,7 @@ class AppLensSections(Vertical):
         self._inflight_workers = 0
         # PRIVACY (static): the privacy scan / identity listeners (worker
         # threads) post one coalesced refresh of the runtime snapshot.
-        self._privacy_listening: tuple[Any, Any] = (None, None)
+        self._privacy_listening: list[tuple[Any, Any]] = []
         self._privacy_post = threading.Event()
         self._privacy_inflight = False
         self._privacy_again = False
@@ -3536,43 +3536,42 @@ class AppLensSections(Vertical):
         (markers) refresh the PRIVACY section: a switch alters "profile off"
         / "no profile value" without any hit.
         """
-        privacy = ident = None
+        registered: list[tuple[Any, Any]] = []
+
+        def add(service: Any, name: str, cb: Any) -> None:
+            # Each listener on its own: one missing method never leaves an
+            # added one behind (it would outlive the lens).
+            try:
+                getattr(service, f"add_{name}")(cb)
+            except Exception:
+                logger.debug("App lens: no %s", name, exc_info=True)
+                return
+            registered.append((getattr(service, f"remove_{name}", None), cb))
+
         try:
             from sandroid.services.privacy_scan import get_privacy_scan_service
 
-            privacy = get_privacy_scan_service()
-            privacy.add_listener(self._on_privacy_hit)
+            add(get_privacy_scan_service(), "listener", self._on_privacy_hit)
         except Exception:
-            privacy = None
-            logger.debug("App lens: no privacy scan listener", exc_info=True)
+            logger.debug("App lens: no privacy scan service", exc_info=True)
         try:
             from sandroid.services.identity import get_identity_service
 
             ident = get_identity_service()
-            ident.add_status_listener(self._on_identity_status)
-            ident.add_markers_listener(self._on_identity_markers)
+            add(ident, "status_listener", self._on_identity_status)
+            add(ident, "markers_listener", self._on_identity_markers)
         except Exception:
-            ident = None
-            logger.debug("App lens: no identity listener", exc_info=True)
-        self._privacy_listening = (privacy, ident)
+            logger.debug("App lens: no identity service", exc_info=True)
+        self._privacy_listening = registered
 
     def _detach_privacy_listeners(self) -> None:
-        privacy, ident = self._privacy_listening
-        self._privacy_listening = (None, None)
-        if privacy is not None:
+        registered, self._privacy_listening = self._privacy_listening, []
+        for remove, cb in registered:
             try:
-                privacy.remove_listener(self._on_privacy_hit)
+                if remove is not None:
+                    remove(cb)
             except Exception:
                 pass
-        if ident is not None:
-            for remove, cb in (
-                ("remove_status_listener", self._on_identity_status),
-                ("remove_markers_listener", self._on_identity_markers),
-            ):
-                try:
-                    getattr(ident, remove)(cb)
-                except Exception:
-                    pass
 
     def _on_privacy_hit(self, _record: Any) -> None:
         self._post_privacy()  # worker thread
