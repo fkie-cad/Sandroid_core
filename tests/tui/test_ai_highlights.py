@@ -474,7 +474,7 @@ async def test_network_privacy_marks_in_the_inspector(flow_dir, store, monkeypat
     from sandroid.tui.row_annotations import registry
     from sandroid.tui.widgets.lens_shell import Inspector
 
-    privacy_scan._PLACES.clear()
+    privacy_scan.clear_place_caches()
     body = "event=MOBILE_APP_INSTALL&advertiser_id=3b9f"
     hits = [
         flow_hit(

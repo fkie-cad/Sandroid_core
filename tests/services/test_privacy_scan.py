@@ -1533,9 +1533,9 @@ def test_value_key_cache_does_not_keep_needle_sets_alive():
 
 @pytest.fixture
 def places_cleared():
-    ps._PLACES.clear()
+    ps.clear_place_caches()
     yield
-    ps._PLACES.clear()
+    ps.clear_place_caches()
 
 
 def _marks(svc, lens: str, key: str) -> list:
@@ -1616,7 +1616,9 @@ def test_flow_marks_url_path_form_field_and_text(svc, flow_dir, places_cleared):
     assert {"part": "body", "side": "response", "text": AD_ID} in anchors
 
 
-def test_flow_body_marks_wait_for_the_details_file(svc, flow_dir, places_cleared):
+def test_flow_body_marks_wait_for_the_details_file(
+    svc, flow_dir, places_cleared, monkeypatch
+):
     from sandroid.tui.row_annotations import LENS_NETWORK
 
     rec = _rec(1, path="/x")
@@ -1628,8 +1630,104 @@ def test_flow_body_marks_wait_for_the_details_file(svc, flow_dir, places_cleared
     assert _marks(svc, LENS_NETWORK, "f1") == []  # no details: no body place
     (flow_dir / "details" / "f1.json").write_text(json.dumps(detail))
     svc.revision += 1
+    # The miss is remembered for a short while (redraws read nothing) ...
+    assert _marks(svc, LENS_NETWORK, "f1") == []
+    # ... then the details file is read again.
+    monkeypatch.setattr(ps, "DETAIL_MISS_S", 0.0)
+    ps._FLOW_TEXTS.clear()
+    svc.revision += 1
     (mark,) = _marks(svc, LENS_NETWORK, "f1")
     assert mark.anchor == {"part": "body", "side": "response", "json": "$.aid"}
+
+
+def _count_calls(monkeypatch, owner, name: str) -> list:
+    calls: list = []
+    real = getattr(owner, name)
+
+    def spy(*args, **kw):
+        calls.append(args)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(owner, name, spy)
+    return calls
+
+
+def test_flow_details_are_read_once_across_revisions(
+    svc, flow_dir, places_cleared, monkeypatch
+):
+    """New hits / revisions do not read a flow's details again; a missing
+    details file is not read on every redraw.
+    """
+    from sandroid.services import mitmproxy_flow_log
+    from sandroid.tui.row_annotations import LENS_NETWORK
+
+    rec = _rec(1, path="/x")
+    _write_flow(flow_dir, rec, _detail("f1", resp=json.dumps({"aid": AD_ID}).encode()))
+    svc.set_markers(FP, MARKERS)
+    assert svc.flush()
+    # (The scan read the details itself; only the marks' reads count.)
+    reads = _count_calls(monkeypatch, mitmproxy_flow_log, "read_flow_detail")
+    assert len(_marks(svc, LENS_NETWORK, "f1")) == 1
+    ps._PLACES.clear()  # as if new hits of the flow came in
+    for _ in range(3):
+        svc.revision += 1
+        assert len(_marks(svc, LENS_NETWORK, "f1")) == 1
+    assert len(reads) == 1
+
+    rec2 = _rec(2, path="/y")
+    _write_flow(flow_dir, rec2, _detail("f2", resp=json.dumps({"m": EMAIL}).encode()))
+    svc.submit_flow(rec2, flow_dir, 2)
+    assert svc.flush()
+    assert svc.hits_for_flow("f2")
+    reads.clear()
+    (flow_dir / "details" / "f2.json").unlink()
+    for _ in range(3):
+        svc.revision += 1
+        assert _marks(svc, LENS_NETWORK, "f2") == []
+    assert len(reads) == 1  # the miss is remembered
+
+
+def test_large_details_are_placed_on_a_worker(
+    svc, flow_dir, places_cleared, monkeypatch
+):
+    """A details file over PLACE_INLINE_BYTES is first read off the calling
+    thread; the row is notified and then has its marks.
+    """
+    from sandroid.tui import row_annotations as ra
+
+    monkeypatch.setattr(ps, "PLACE_INLINE_BYTES", 256)
+    resp = json.dumps({"pad": "x" * 2000, "aid": AD_ID}).encode()
+    _write_flow(flow_dir, _rec(1, path="/x"), _detail("f1", resp=resp))
+    svc.set_markers(FP, MARKERS)
+    assert svc.flush()
+    notified: list = []
+    done = threading.Event()
+
+    def listener(lens, keys):
+        notified.append((lens, keys))
+        done.set()
+
+    ra.registry().subscribe(listener)
+    try:
+        prov = ps.PrivacyAnnotations(svc)
+        main = threading.get_ident()
+        reader = []
+        real = ps.flow_text
+
+        def spy(*args):
+            reader.append(threading.get_ident())
+            return real(*args)
+
+        monkeypatch.setattr(ps, "flow_text", spy)
+        assert prov.marks_for(ra.LENS_NETWORK, "f1") == ()  # pending
+        assert done.wait(5)
+        assert (ra.LENS_NETWORK, frozenset({"f1"})) in notified
+        assert reader
+        assert main not in reader
+        (mark,) = prov.marks_for(ra.LENS_NETWORK, "f1")
+        assert mark.anchor == {"part": "body", "side": "response", "json": "$.aid"}
+    finally:
+        ra.registry().unsubscribe(listener)
 
 
 def test_url_place_query_index_and_names():
@@ -1743,3 +1841,49 @@ def test_file_places_text_file_sweep_and_binary_match(places_cleared):
     assert ps.file_places(_file_rec(notes, "v009_gone", EMAIL)) == ({"text": EMAIL},)
     assert ps.version_label("v012_09-08-07") == "v12 09:08:07"
     assert ps.version_label("odd") == "odd"
+
+
+def test_file_hits_of_one_version_read_the_copy_once(places_cleared, monkeypatch):
+    """Every hit of one kept version is placed from one read and scan."""
+    path = "/data/data/com.fittrack.app/files/state.json"
+    body = json.dumps({"a": EMAIL, "b": {"c": EMAIL}, "d": [EMAIL]})
+    vdir = _version(path, 1, {"state.json": body.encode()})
+    from sandroid.services import content_marks as cm
+
+    scans = _count_calls(monkeypatch, cm, "scan_json")
+    reads = _count_calls(monkeypatch, Path, "read_bytes")
+    data = body.encode()
+    offsets = [i for i in range(len(data)) if data.startswith(EMAIL.encode(), i)]
+    got = [ps.file_places(_file_rec(path, vdir.name, EMAIL, (off,))) for off in offsets]
+    assert got == [({"json": "$.a"},), ({"json": "$.b.c"},), ({"json": "$.d[0]"},)]
+    assert (len(scans), len(reads)) == (1, 1)
+
+
+def test_large_file_copy_is_placed_on_a_worker(svc, places_cleared, monkeypatch):
+    from sandroid.tui import row_annotations as ra
+
+    monkeypatch.setattr(ps, "PLACE_INLINE_BYTES", 256)
+    path = "/data/data/com.fittrack.app/files/big.json"
+    body = json.dumps({"pad": "x" * 2000, "profile": {"email": EMAIL}})
+    svc.set_markers(FP, MARKERS)
+    assert svc.flush()
+    vdir = _version(path, 1, {"big.json": body.encode()})
+    svc.submit_version(path, vdir, 1)
+    assert svc.flush()
+    done = threading.Event()
+    notified: list = []
+
+    def listener(lens, keys):
+        notified.append((lens, keys))
+        done.set()
+
+    ra.registry().subscribe(listener)
+    try:
+        prov = ps.PrivacyAnnotations(svc)
+        assert prov.marks_for(ra.LENS_FILES, path) == ()  # being read
+        assert done.wait(5)
+        assert any(lens == ra.LENS_FILES for lens, _keys in notified)
+        (mark,) = prov.marks_for(ra.LENS_FILES, path)
+        assert mark.anchor == {"json": "$.profile.email"}
+    finally:
+        ra.registry().unsubscribe(listener)

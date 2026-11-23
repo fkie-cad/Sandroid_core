@@ -1871,7 +1871,7 @@ def test_content_draws_profile_values_as_privacy_marks(tmp_path, monkeypatch):
     )
     fake._hits = [dataclasses.replace(hit, offsets=(offset,))]
     fake.revision += 1
-    privacy_scan._PLACES.clear()
+    privacy_scan.clear_place_caches()
     placed = registry().marks_for(LENS_FILES, PREFS)
     assert [m.anchor for m in placed] == [{"key": "advertising_id"}]
     newest = fins.content_version(PREFS)

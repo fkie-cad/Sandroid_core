@@ -53,7 +53,7 @@ import threading
 import time
 import weakref
 import zlib
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
@@ -2911,6 +2911,64 @@ MARK_READ_CAP = 1024 * 1024
 _PLACES_MAX = 4096
 _PLACES: dict[tuple, tuple[dict, ...]] = {}
 _PLACES_LOCK = threading.Lock()
+#: A details file / kept copy up to this size is placed on the calling
+#: (UI) thread; a larger one's first placing runs on a worker, and the row's
+#: marks follow with a ``registry().notify``.
+PLACE_INLINE_BYTES = 64 * 1024
+#: How long a missing / unreadable flow details file is remembered as
+#: missing (redraws do not read it again; it may still be written).
+DETAIL_MISS_S = 2.0
+
+
+class _Memo:
+    """A small thread-safe LRU (newest last)."""
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+        self._items: OrderedDict[tuple, Any] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple) -> Any:
+        with self._lock:
+            if key not in self._items:
+                return None
+            self._items.move_to_end(key)
+            return self._items[key]
+
+    def put(self, key: tuple, value: Any) -> None:
+        with self._lock:
+            self._items[key] = value
+            self._items.move_to_end(key)
+            while len(self._items) > self.size:
+                self._items.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+
+
+#: ``(files root, device path, version) -> _FileText``: a kept version's
+#: main file read and scanned once for all its hits (versions never change).
+_FILE_TEXTS = _Memo(8)
+#: ``(flow folder, flow id) -> (_FlowText, expires)``: a flow's details read
+#: once for all its hits (``expires``: monotonic time a miss is forgotten,
+#: ``None`` for a details file read; those never change).
+_FLOW_TEXTS = _Memo(32)
+
+
+def clear_place_caches() -> None:
+    """Forget every placed hit and every read copy / details file (tests)."""
+    with _PLACES_LOCK:
+        _PLACES.clear()
+    _FILE_TEXTS.clear()
+    _FLOW_TEXTS.clear()
+
+
+def _place_known(key: tuple) -> bool:
+    with _PLACES_LOCK:
+        return key in _PLACES
+
+
 _PREF_ELEMENT_RE = re.compile(
     r"<([A-Za-z_][\w.\-]*)\b[^<>]*?\bname\s*=\s*(?:\"([^\"]*)\"|'([^']*)')"
 )
@@ -3064,6 +3122,62 @@ class _BodyText:
         return None
 
 
+class _FlowText:
+    """One flow's details (``None``: not stored) and its bodies, read once
+    for every hit of the flow (:data:`_FLOW_TEXTS`).
+    """
+
+    def __init__(self, detail: dict | None) -> None:
+        self.detail = detail
+        self._bodies: dict[str, _BodyText] = {}
+
+    def body(self, side: str) -> _BodyText | None:
+        if self.detail is None:
+            return None
+        got = self._bodies.get(side)
+        if got is None:
+            got = self._bodies[side] = _BodyText(side, self.detail)
+        return got
+
+
+def _detail_file(flow_dir: Path, flow_id: str) -> Path | None:
+    """The details file of *flow_id* (``None``: not a bare file name)."""
+    if not flow_id or Path(flow_id).name != flow_id:
+        return None
+    from sandroid.services.mitmproxy_flow_log import _details_dir
+
+    return _details_dir(Path(flow_dir)) / f"{flow_id}.json"
+
+
+def _flow_text_cached(flow_dir: Path, flow_id: str) -> _FlowText | None:
+    """The remembered :class:`_FlowText` (a miss only while it is fresh)."""
+    got = _FLOW_TEXTS.get((str(flow_dir), flow_id))
+    if got is None:
+        return None
+    text, expires = got
+    if expires is not None and time.monotonic() >= expires:
+        return None
+    return text
+
+
+def flow_text(flow_dir: Path, flow_id: str) -> _FlowText:
+    """The flow's details read once (a missing file: for a short while)."""
+    text = _flow_text_cached(flow_dir, flow_id)
+    if text is not None:
+        return text
+    detail = None
+    try:
+        from sandroid.services.mitmproxy_flow_log import read_flow_detail
+
+        detail = read_flow_detail(Path(flow_dir), flow_id)
+    except Exception:
+        logger.debug("privacy marks: flow details unreadable", exc_info=True)
+    text = _FlowText(detail)
+    expires = None if detail is not None else time.monotonic() + DETAIL_MISS_S
+    _FLOW_TEXTS.put((str(flow_dir), flow_id), (text, expires))
+    return text
+
+
 def _form_field_at(text: str, pos: int) -> str | None:
     """The form field (``name=value``) of a form body holding *pos*."""
     from sandroid.services import content_marks as cm
@@ -3072,6 +3186,9 @@ def _form_field_at(text: str, pos: int) -> str | None:
         if start <= pos + 1 < end:
             return name or None
     return None
+
+
+_BODY_PARTS = ("req.body", "resp.body")
 
 
 def flow_places(
@@ -3133,6 +3250,74 @@ def _version_copy_file(device_path: str, version: str) -> Path | None:
     return None
 
 
+class _FileText:
+    """The main file of one kept version, read and scanned once for every
+    hit in it (:data:`_FILE_TEXTS`): its JSON nodes or preference keys.
+    """
+
+    def __init__(self, main: Path | None) -> None:
+        from sandroid.core import file_inspect as fi
+        from sandroid.services import content_marks as cm
+
+        #: The main file's name (``None``: the version is not kept).
+        self.member = main.name if main is not None else None
+        self.data = b""
+        self.nodes: list = []
+        self.keys: list[tuple[int, int, str]] | None = None
+        if main is None:
+            return
+        try:
+            kind = fi.detect_kind(main)
+            if kind not in ("json", "xml") or main.stat().st_size > MARK_READ_CAP:
+                return
+            data = main.read_bytes()
+        except OSError:
+            return
+        self.data = data
+        text = data.decode("utf-8", "replace")
+        if kind == "json":
+            self.nodes = cm.scan_json(text)
+        else:
+            self.keys = _pref_keys(main, text)
+
+    def place(self, offset: int) -> dict | None:
+        """The JSON field / preference holding byte *offset* (else None)."""
+        from sandroid.services import content_marks as cm
+
+        if not self.nodes and not self.keys:
+            return None
+        pos = char_offset(self.data, offset, "replace")
+        if self.nodes:
+            node = cm.json_node_at(self.nodes, pos)
+            if node is not None and node.path:
+                return {"json": cm.format_json_path(node.path)}
+        elif self.keys:
+            key = _pref_key_at(self.keys, pos)
+            if key is not None:
+                return {"key": key}
+        return None
+
+
+def _file_text_key(device_path: str, version: str) -> tuple:
+    from sandroid.core import watchlist_store as store
+
+    try:
+        root = str(store.files_root())
+    except Exception:
+        root = ""
+    return (root, device_path, version)
+
+
+def file_text(device_path: str, version: str) -> _FileText:
+    """Kept version *version* of *device_path* read once (memoised)."""
+    key = _file_text_key(device_path, version)
+    text = _FILE_TEXTS.get(key)
+    if text is None:
+        text = _FileText(_version_copy_file(device_path, version))
+        _FILE_TEXTS.put(key, text)
+    return text
+
+
 def file_places(rec: HitRecord) -> tuple[dict, ...]:
     """The places of a file hit in the kept version it was found in.
 
@@ -3140,9 +3325,9 @@ def file_places(rec: HitRecord) -> tuple[dict, ...]:
     preference holding each offset; everything else (a database, its
     ``-wal`` / ``-journal``, binary XML, a copy over :data:`MARK_READ_CAP`):
     the found text. ``()``: no place (an end-of-run sweep's copy, a match
-    that is not text).
+    that is not text). The copy is read once for all its hits
+    (:func:`file_text`).
     """
-    from sandroid.core import file_inspect as fi
     from sandroid.services import content_marks as cm
 
     src = rec.source or {}
@@ -3152,37 +3337,34 @@ def file_places(rec: HitRecord) -> tuple[dict, ...]:
         return ()
     found = hit_text(rec)
     fallback = (cm.canonical_files_anchor({"text": found}),) if found else ()
-    main = _version_copy_file(device_path, version)
-    if main is None or src.get("member") != main.name:
+    text = file_text(device_path, version)
+    if text.member is None or src.get("member") != text.member:
         return fallback  # a companion (-wal / -journal): database pages
-    try:
-        kind = fi.detect_kind(main)
-        if kind not in ("json", "xml") or main.stat().st_size > MARK_READ_CAP:
-            return fallback
-        data = main.read_bytes()
-    except OSError:
-        return fallback
-    text = data.decode("utf-8", "replace")
     out: list[dict] = []
-    nodes = cm.scan_json(text) if kind == "json" else []
-    keys = _pref_keys(main, text) if kind == "xml" else None
     for off in rec.offsets:
-        pos = char_offset(data, off, "replace")
-        place: dict | None = None
-        if nodes:
-            node = cm.json_node_at(nodes, pos)
-            if node is not None and node.path:
-                place = {"json": cm.format_json_path(node.path)}
-        elif keys:
-            key = _pref_key_at(keys, pos)
-            if key is not None:
-                place = {"key": key}
+        place = text.place(off)
         try:
             out.append(cm.canonical_files_anchor(place) if place else fallback[0])
         except (cm.MarkError, IndexError):
             if fallback:
                 out.append(fallback[0])
     return _distinct(out)
+
+
+def _file_needs_worker(device_path: str, version: str) -> bool:
+    """Whether placing hits of this kept version first reads a large copy
+    (not read yet, between :data:`PLACE_INLINE_BYTES` and the read cap).
+    """
+    if _FILE_TEXTS.get(_file_text_key(device_path, version)) is not None:
+        return False
+    main = _version_copy_file(device_path, version)
+    if main is None:
+        return False
+    try:
+        size = main.stat().st_size
+    except OSError:
+        return False
+    return PLACE_INLINE_BYTES < size <= MARK_READ_CAP
 
 
 def _pref_keys(file: Path, text: str) -> list[tuple[int, int, str]] | None:
@@ -3310,12 +3492,24 @@ class PrivacyAnnotations:
         self._lock = threading.Lock()
         self._rev: Any = object()
         self._cache: dict[tuple[str, str], list] = {}
+        #: ``(kind, key)`` being worked out on a worker.
+        self._pending: set[tuple[str, str]] = set()
 
     @property
     def revision(self) -> int:
         return getattr(self.service, "revision", 0)
 
-    def _cached(self, kind: str, key: str, compute: Callable[[str], list]) -> list:
+    def _cached(
+        self,
+        kind: str,
+        key: str,
+        compute: Callable[[str], list],
+        heavy: tuple[str, Callable[[str], bool]] | None = None,
+    ) -> list:
+        """*compute(key)* once per service revision. *heavy*: ``(lens,
+        key -> whether the first computation reads a large file)``; such a
+        one runs on a worker (``[]`` meanwhile) and the row is notified.
+        """
         rev = self.revision
         with self._lock:
             if rev != self._rev:
@@ -3323,11 +3517,51 @@ class PrivacyAnnotations:
             found = self._cache.get((kind, key))
         if found is not None:
             return found
+        if heavy is not None:
+            lens, needs_worker = heavy
+            try:
+                slow = needs_worker(key)
+            except Exception:
+                slow = False
+            if slow:
+                self._in_background(kind, key, compute, lens, rev)
+                return []
         value = compute(key)
         with self._lock:
             if rev == self._rev:
                 self._cache[(kind, key)] = value
         return value
+
+    def _in_background(
+        self,
+        kind: str,
+        key: str,
+        compute: Callable[[str], list],
+        lens: str,
+        rev: Any,
+    ) -> None:
+        """Work *compute(key)* out on a worker; then notify the row."""
+        job = (kind, key)
+        with self._lock:
+            if job in self._pending:
+                return
+            self._pending.add(job)
+
+        def work() -> None:
+            value = None
+            try:
+                value = compute(key)
+            except Exception:
+                logger.debug("privacy marks: placing failed", exc_info=True)
+            with self._lock:
+                self._pending.discard(job)
+                if value is not None and rev == self._rev == self.revision:
+                    self._cache[job] = value
+            # A newer revision computes again, from the copies read here.
+            with contextlib.suppress(Exception):
+                self._ra.registry().notify(lens, (key,))
+
+        threading.Thread(target=work, name="privacy-marks", daemon=True).start()
 
     # -- tags (the Identity column) -----------------------------------------
 
@@ -3390,9 +3624,23 @@ class PrivacyAnnotations:
         if not key:
             return ()
         if lens == self._ra.LENS_NETWORK:
-            return tuple(self._cached("flow-marks", key, self._flow_marks))
+            return tuple(
+                self._cached(
+                    "flow-marks",
+                    key,
+                    self._flow_marks,
+                    (lens, self._flow_needs_worker),
+                )
+            )
         if lens == self._ra.LENS_FILES:
-            return tuple(self._cached("file-marks", _canonical(key), self._file_marks))
+            return tuple(
+                self._cached(
+                    "file-marks",
+                    _canonical(key),
+                    self._file_marks,
+                    (lens, self._file_needs_worker),
+                )
+            )
         return ()
 
     def _flow_marks(self, flow_id: str) -> list:
@@ -3402,44 +3650,85 @@ class PrivacyAnnotations:
             return []
         if not hits:
             return []
-        bodies: dict[str, _BodyText | None] = {}
-        detail: list[dict | None] = []
+        flow: list[_FlowText] = []
 
         def body(side: str) -> _BodyText | None:
-            if not detail:
-                detail.append(self._read_detail(flow_id))
-            if detail[0] is None:
-                return None
-            if side not in bodies:
-                bodies[side] = _BodyText(side, detail[0])
-            return bodies[side]
+            if not flow:
+                flow.append(self._flow_text(flow_id))
+            return flow[0].body(side)
 
         out: list = []
         for rec in sorted(hits, key=_hit_strength):
-            is_body = rec.part in ("req.body", "resp.body")
+            is_body = rec.part in _BODY_PARTS
 
             def compute(rec: HitRecord = rec, is_body: bool = is_body):
                 places = flow_places(rec, body)
-                # No details file (yet): try again on the next lookup.
-                return None if is_body and detail and detail[0] is None else places
+                # No details file (yet): try again on a later lookup.
+                missing = is_body and flow and flow[0].detail is None
+                return None if missing else places
 
             places = _remembered(("flow", flow_id, rec), compute)
             out += _placed(rec, places)
         return _cap_marks(out)
 
-    def _read_detail(self, flow_id: str) -> dict | None:
-        """The flow's details file (headers, bodies), or ``None``."""
+    def _flow_dir(self) -> Path | None:
         try:
             fn = getattr(self.service, "flow_dir_now", None)
             flow_dir = fn() if fn is not None else _default_flow_dir()
-            if flow_dir is None:
-                return None
-            from sandroid.services.mitmproxy_flow_log import read_flow_detail
-
-            return read_flow_detail(Path(flow_dir), flow_id)
         except Exception:
-            logger.debug("privacy marks: flow details unreadable", exc_info=True)
             return None
+        return Path(flow_dir) if flow_dir is not None else None
+
+    def _flow_text(self, flow_id: str) -> _FlowText:
+        """The flow's details (headers, bodies) read once (:func:`flow_text`)."""
+        flow_dir = self._flow_dir()
+        if flow_dir is None:
+            return _FlowText(None)
+        return flow_text(flow_dir, flow_id)
+
+    def _flow_needs_worker(self, flow_id: str) -> bool:
+        """Whether this flow's marks first read a large details file."""
+        try:
+            hits = self.service.hits_for_flow(flow_id)
+        except Exception:
+            return False
+        if not any(
+            rec.part in _BODY_PARTS and not _place_known(("flow", flow_id, rec))
+            for rec in hits
+        ):
+            return False
+        flow_dir = self._flow_dir()
+        if flow_dir is None or _flow_text_cached(flow_dir, flow_id) is not None:
+            return False
+        file = _detail_file(flow_dir, flow_id)
+        try:
+            return file is not None and file.stat().st_size > PLACE_INLINE_BYTES
+        except OSError:
+            return False
+
+    def _file_needs_worker(self, path: str) -> bool:
+        """Whether this file's marks first read a large kept copy."""
+        try:
+            hits = [
+                h for alias in _aliases(path) for h in self.service.hits_for_file(alias)
+            ]
+        except Exception:
+            return False
+        seen: set[tuple[str, str]] = set()
+        for rec in hits:
+            src = rec.source or {}
+            device_path = str(src.get("device_path") or "")
+            version = str(src.get("version") or "")
+            if not version or version.startswith("sweep:") or not device_path:
+                continue
+            if _place_known(("file", src.get("device_path"), version, rec)):
+                continue
+            if (device_path, version) in seen:
+                continue
+            seen.add((device_path, version))
+            if _file_needs_worker(device_path, version):
+                return True
+        return False
 
     def _file_marks(self, path: str) -> list:
         hits: list[HitRecord] = []
