@@ -1672,7 +1672,62 @@ class TestCoverage:
         assert "This report is not sealed" in json.dumps(_section(doc, "seal"))
 
 
+def _cache_insight(monkeypatch, root: Path, package: str = "com.x") -> None:
+    """An APK cache entry of ``package`` recording a Dexray Insight run."""
+    from sandroid.services import app_info_service
+
+    monkeypatch.setattr(app_info_service, "default_apk_cache_root", lambda: root)
+    entry = root / "apk" / ("ab" * 32)
+    entry.mkdir(parents=True)
+    meta = {
+        "package": package,
+        "version_name": "10.69.1",
+        "updated_at": "2026-11-23T03:04:07+00:00",
+        "insight": {
+            "recorded_at": "2026-11-23T03:04:07+00:00",
+            "result_name": "dexray_com.x_2026-11-23_04-02-34.json",
+            "version": "2.1.1",
+            "options": {"profile": "privacy", "trackers": True},
+            "security_findings": {
+                "total": 72,
+                "by_severity": {"high": 5, "medium": 54, "low": 13},
+            },
+            "summary": {
+                "tracker_analysis": {"detected_trackers": [{"name": "Google AdMob"}]},
+            },
+        },
+    }
+    (entry / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
 class TestResultsAndSeal:
+    def test_cached_static_analysis_of_the_runs_app(self, session, monkeypatch):
+        _cache_insight(monkeypatch, session.root / "apk-cache")
+        blocks = _section(_build(session), "results")["blocks"]
+        titles = [b["text"] for b in blocks if b["type"] == "heading"]
+        assert titles[0] == "Summary"  # the results file's tables stay
+        assert "Static analysis (Dexray Insight)" in titles
+        dumped = json.dumps(blocks)
+        assert "com.x 10.69.1: from the cache, analysed 2026-11-23" in dumped
+        assert "72 (5 high, 54 medium, 13 low)" in dumped
+        assert "Google AdMob" in dumped
+        # Without a results file the cached analysis is the section.
+        (session.bundle / "sandroid.json").unlink()
+        blocks = _section(_build(session), "results")["blocks"]
+        assert blocks[0] == {
+            "type": "heading",
+            "level": 2,
+            "text": "Static analysis (Dexray Insight)",
+        }
+        assert "No analysis results" not in json.dumps(blocks)
+
+    def test_no_cached_static_analysis_for_another_app(self, session, monkeypatch):
+        _cache_insight(monkeypatch, session.root / "apk-cache", package="org.other")
+        (session.bundle / "sandroid.json").unlink()
+        blocks = _section(_build(session), "results")["blocks"]
+        assert "No analysis results" in json.dumps(blocks)
+        assert "Static analysis" not in json.dumps(blocks)
+
     def test_results_parity_with_legacy_sections(self, session):
         data = _results()
         data[run_report.RUN_METADATA_KEY] = {"settings": {"analysis": {"x": 1}}}

@@ -185,6 +185,10 @@ class ReportContext:
     #: the session's ``recordings/*/recording.json``), see
     #: :func:`_load_recordings`.
     recordings: list[dict[str, Any]] = field(default_factory=list)
+    #: The run's app's cached Dexray Insight result (``insight`` of its APK
+    #: cache entry, plus ``package``/``version_name``), see
+    #: :func:`_load_cached_insight`; None when there is none.
+    static_cache: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -403,6 +407,113 @@ def _load_bundle(
     except Exception as exc:
         logger.warning("Report: results JSON unavailable: %s", exc)
         ctx.bundle_error = f"{type(exc).__name__}: {exc}"
+
+
+def _run_package(ctx: ReportContext) -> str | None:
+    """The app the report is about: the most frequent ``pkg`` of the lines
+    in scope (else of every line).
+    """
+    for lines in (ctx.scoped, ctx.lines):
+        counts = Counter(
+            str(ln["pkg"])
+            for ln in lines
+            if isinstance(ln.get("pkg"), str) and ln["pkg"]
+        )
+        if counts:
+            return counts.most_common(1)[0][0]
+    return None
+
+
+def _load_cached_insight(ctx: ReportContext) -> None:
+    """``ctx.static_cache``: the newest APK cache entry of the run's app
+    that records a Dexray Insight run (the static analysis lives in the
+    shared APK cache, not in the run's results file).
+    """
+    package = _run_package(ctx)
+    if not package:
+        return
+    try:
+        from sandroid.services.app_info_service import ApkCache
+
+        entries = ApkCache().find(package)
+    except Exception as exc:
+        logger.debug("Report: APK cache unavailable: %s", exc)
+        return
+    for _key, meta in entries:
+        insight = meta.get("insight")
+        if isinstance(insight, dict) and insight.get("recorded_at"):
+            ctx.static_cache = {
+                **insight,
+                "package": package,
+                "version_name": meta.get("version_name"),
+                "version_code": meta.get("version_code"),
+            }
+            return
+
+
+def _analysed_words(recorded_at: Any) -> str:
+    """``2026-11-23T03:04:07+00:00`` -> ``2026-11-23 04:04`` (local time)."""
+    try:
+        dt = datetime.fromisoformat(str(recorded_at))
+    except ValueError:
+        return str(recorded_at)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone()
+    return dt.strftime("%Y-%m-%d %H:%M")
+
+
+def _static_cache_blocks(cache: Mapping[str, Any]) -> list[dict]:
+    """The cached static analysis: where it comes from, then its key facts."""
+    version = cache.get("version_name")
+    app = f"{cache['package']} {version}" if version else str(cache["package"])
+    blocks: list[dict] = [
+        _heading("Static analysis (Dexray Insight)", 2),
+        _text(
+            f"{app}: from the cache, analysed "
+            f"{_analysed_words(cache.get('recorded_at'))}."
+        ),
+    ]
+    summary = cache.get("summary") if isinstance(cache.get("summary"), dict) else {}
+    options = cache.get("options") if isinstance(cache.get("options"), dict) else {}
+    rows: list[list[Any]] = []
+    if options.get("profile"):
+        rows.append(["Profile", options["profile"]])
+    if cache.get("version"):
+        rows.append(["Insight version", cache["version"]])
+    findings = cache.get("security_findings")
+    if isinstance(findings, dict) and isinstance(findings.get("total"), int):
+        by = findings.get("by_severity") or {}
+        parts = [
+            f"{by[level]} {level}"
+            for level in ("critical", "high", "medium", "low", "info")
+            if isinstance(by.get(level), int) and by[level]
+        ]
+        text = str(findings["total"])
+        rows.append(
+            ["Security findings", f"{text} ({', '.join(parts)})" if parts else text]
+        )
+    trackers = summary.get("tracker_analysis")
+    if isinstance(trackers, dict):
+        names = [
+            str(t.get("name"))
+            for t in trackers.get("detected_trackers") or []
+            if isinstance(t, dict) and t.get("name")
+        ]
+        rows.append(["Trackers", ", ".join(names) if names else "none found"])
+    elif options.get("trackers") is False:
+        rows.append(["Trackers", "not analysed"])
+    libraries = summary.get("library_detection")
+    if isinstance(libraries, dict):
+        found = libraries.get("detected_libraries") or []
+        rows.append(["Libraries", len(found)])
+    overview = summary.get("apk_overview")
+    if isinstance(overview, dict) and overview.get("cross_platform_framework"):
+        rows.append(["Framework", overview["cross_platform_framework"]])
+    if cache.get("result_name"):
+        rows.append(["Results file", cache["result_name"]])
+    if rows:
+        blocks.append({"type": "kv", "rows": rows, "mono_keys": ["Results file"]})
+    return blocks
 
 
 # ---------------------------------------------------------------------------
@@ -2724,17 +2835,25 @@ def build_recordings(ctx: ReportContext) -> dict:
 
 
 def build_results(ctx: ReportContext) -> dict:
-    """The legacy result tables, built from the bundle's results JSON."""
+    """The legacy result tables, built from the bundle's results JSON, and
+    the run's app's static analysis from the APK cache when there is one.
+    """
+    static = _static_cache_blocks(ctx.static_cache) if ctx.static_cache else []
     if ctx.bundle is None and ctx.recordings and not ctx.bundle_error:
         return {
             "blocks": [
                 _text(
                     "No analysis results file: this folder holds Record/Replay "
                     "data, shown under Recording and replay."
-                )
+                ),
+                *static,
             ]
         }
     if ctx.bundle is None:
+        if static:
+            # The static analysis is not in a run results file: it is kept
+            # in the shared APK cache.
+            return {"blocks": static}
         reason = ctx.bundle_error or "this report has no run bundle"
         return {"blocks": [_text(f"No analysis results: {reason}.")]}
     data = ctx.bundle
@@ -2749,6 +2868,7 @@ def build_results(ctx: ReportContext) -> dict:
         if sub:
             blocks.append(_heading(title, 2))
             blocks.extend(sub)
+    blocks.extend(static)
     blocks.append(
         _text(
             "File hashes are given as SHA-256 (MD5 retained for compatibility). A "
@@ -2929,6 +3049,8 @@ def build_report(
     # _load_bundle does not warn about it there.
     _load_recordings(ctx, bundle_dir)
     _load_bundle(ctx, bundle_dir, results_json)
+    if "results" in {spec.id for spec in _plan(options.sections)}:
+        _load_cached_insight(ctx)
     sections = [
         _run_section(spec, ctx)
         for spec in _plan(options.sections)
