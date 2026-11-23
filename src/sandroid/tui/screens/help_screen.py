@@ -379,12 +379,6 @@ _CHAT_PREFIX = "AI chat "
 #: A note in the detail pane under a section's keys (what the view shows,
 #: not keys). Plain words, from the view's owner.
 _SECTION_NOTES: dict[str, str] = {
-    "Files lens": (
-        "Android's /data system folders are grouped rows (Enter opens one); "
-        "/proc, /sys, /dev and /system are hidden (R rules, N raw). "
-        "Inspector Versions: J or a click on 'In N recordings' opens the "
-        "newest recording with the file (Before, After, After (replay 1...n))."
-    ),
     "Network lens": (
         "Columns: Time, App (which app sent the flow), Recipient, Request, "
         "TLS (TLS / plain / TLS failed), Identity, Status, Size (sent / "
@@ -399,7 +393,11 @@ _SECTION_NOTES: dict[str, str] = {
         "there is room. A type in amber means the content does not fit the "
         "name (a .db that is no SQLite database); the full label and its "
         "source (libmagic or Sandroid's list) are in the Inspector Summary. "
-        "Narrow views drop Type, then Count, then Last."
+        "Narrow views drop Type, then Count, then Last. "
+        "Android's /data system folders are grouped rows (Enter opens one); "
+        "/proc, /sys, /dev and /system are hidden (R rules, N raw). "
+        "Inspector Versions: J or a click on 'In N recordings' opens the "
+        "newest recording with the file (Before, After, After (replay 1...n))."
     ),
     "Proxy settings (y)": (
         "Device tab: the Kill switch (on with Whole device) blocks every app "
