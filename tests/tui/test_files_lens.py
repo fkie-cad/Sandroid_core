@@ -11,6 +11,7 @@ a class-level ``FileExtractionService.pull_file`` fake.
 
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import time
@@ -5575,3 +5576,285 @@ async def test_files_without_changes_are_counted_not_listed(
             "1 change in 1 file · 1 more without changes (t by file)"
             in (panel.caption()[1])
         )
+
+
+# Review round 1 of the Changes view: one regression test per finding.
+
+
+def _writes(panel: FilesPanel, path: str, start: datetime, n: int, gap: float = 2.0):
+    """``n`` separate changes of ``path`` (``gap`` s apart: past the quiet)."""
+    for i in range(n):
+        panel.ingest(
+            _items(_fse("FSE_CONTENT_MODIFIED", path)),
+            now=start + timedelta(seconds=gap * i),
+        )
+
+
+async def test_cap_boundary_never_empties_a_segment_or_filter(
+    files_changes_view,
+) -> None:
+    """Scrolled back with the row cap's boundary set, a step to an older
+    segment (or a filter) lists that segment's changes, not nothing.
+    """
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.activity.max_paths = 50
+        _writes(panel, AAID, T0, 20)
+        panel.drop_mark("m", T0 + timedelta(seconds=100))
+        _writes(panel, PREFS, T0 + timedelta(seconds=200), 60)
+        panel.refresh_rows()
+        panel.set_following(False)
+        panel.table.focus()
+        await pilot.press("less_than_sign")
+        await pilot.pause()
+        assert panel.segment == 0
+        rows = _change_rows(panel)
+        assert len(rows) == 20
+        assert not any(r.sep and r.sep.kind == "older" for r in panel._rows)
+        # A text filter on the whole session: its file's changes are listed.
+        panel._segment = None
+        panel._filter = "aaid"
+        assert len(_change_rows(panel)) == 20
+
+
+async def test_moving_between_two_moments_of_one_folder_updates_the_inspector(
+    files_changes_view,
+) -> None:
+    from sandroid.tui.app import SandroidTUI
+
+    folder = f"{ROOT}/cache"
+    burst = [f"{folder}/img_{i}" for i in range(3)]
+    app = SandroidTUI()
+    async with app.run_test(size=(180, 45)) as pilot:
+        ms = await boot(app, pilot)
+        await pilot.press("3")
+        await settle(pilot)
+        panel = ms.lens_widget("files")
+        for second in (0, 10):
+            panel.ingest(
+                _items(*[_fse("FSE_CONTENT_MODIFIED", f) for f in burst]),
+                now=T0 + timedelta(seconds=second),
+            )
+        panel.refresh_rows()
+        moments = [r for r in panel._rows if r.moment]
+        assert len(moments) == 2
+        panel.table.focus()
+        panel.table.move_cursor(row=panel._rows.index(moments[1]))
+        await pilot.pause()
+        ms.open_inspector(panel._group_inspector(moments[1]))
+        panel._inspected_rid = moments[1].rid
+        await settle(pilot)
+        newer = ms.inspector_content
+        await pilot.press("up")
+        await settle(pilot)
+        assert panel.current_row().rid == moments[0].rid
+        assert panel._inspected_rid == moments[0].rid
+        assert ms.inspector_content is not newer
+        # The inspected moment gone: the folder's newest, not its oldest.
+        panel._inspected_rid = "gone"
+        panel._refresh_inspector()
+        await settle(pilot)
+        span = _plain(_tab(ms.inspector_content, "Summary"))
+        assert "10:40:10" in span
+
+
+async def test_a_note_keeps_an_open_since_note_segment_open(
+    files_changes_view,
+) -> None:
+    app = _Harness()
+    async with app.run_test(size=(160, 40)):
+        panel = app.query_one(FilesPanel)
+        panel.drop_mark("first", T0)
+        panel.action_toggle_since_mark()  # A: since the newest note (open)
+        assert panel.segment == 1
+        panel.drop_mark("second", T0 + timedelta(seconds=10))
+        assert panel.segment == 2  # still "since the newest note"
+        _writes(panel, PREFS, T0 + timedelta(seconds=20), 1)
+        assert len(_change_rows(panel)) == 1
+        # The whole list stays the whole list.
+        panel._segment = None
+        panel.drop_mark("third", T0 + timedelta(seconds=30))
+        assert panel.segment is None
+        # A note added while REVIEW shows a run does not narrow it later.
+        panel._scope = "run-1"
+        panel.drop_mark("in review", T0 + timedelta(seconds=40))
+        panel._scope = None
+        assert panel.segment is None
+
+
+async def test_a_redraw_builds_rows_for_the_cap_not_every_kept_change(
+    files_changes_view,
+) -> None:
+    """100 files x 200 kept changes: the Changes view picks the newest
+    changes within the cap and builds rows for those only. The time is
+    printed for the record.
+    """
+    app = _Harness()
+    async with app.run_test(size=(180, 50)) as pilot:
+        panel = app.query_one(FilesPanel)
+        for f in range(100):
+            path = f"{ROOT}/files/f{f:03d}.bin"
+            for i in range(200):
+                panel.activity.ingest(
+                    _items(_fse("FSE_CONTENT_MODIFIED", path)),
+                    now=T0 + timedelta(seconds=2 * (i * 100 + f)),
+                )
+        built: list = []
+        real = FilesPanel._change_row
+
+        def counting(row, change):
+            built.append(change)
+            return real(row, change)
+
+        panel.refresh_rows()
+        await pilot.pause()
+        panel._change_row = counting
+        start = time.perf_counter()
+        panel._live_rows()
+        rows_ms = (time.perf_counter() - start) * 1000
+        assert 0 < len(built) <= panel.activity.max_paths
+        _writes(panel, f"{ROOT}/files/f000.bin", T0 + timedelta(days=1), 1)
+        start = time.perf_counter()
+        panel.refresh_rows(incremental=True)
+        tick_ms = (time.perf_counter() - start) * 1000
+        print(f"100 files x 200 changes: rows {rows_ms:.0f} ms, tick {tick_ms:.0f} ms")
+        older = next(r for r in panel._rows if r.sep and r.sep.kind == "older")
+        assert older.sep.text.startswith("19,")  # 20,001 kept, the cap listed
+        assert rows_ms < 1000
+
+
+async def test_t_keeps_the_selected_file(files_changes_view) -> None:
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        _alarm_session(panel)
+        panel.refresh_rows()
+        prefs = next(r for r in _change_rows(panel) if r.key == CLOCK_PREFS)
+        panel.table.focus()
+        panel.table.move_cursor(row=panel._rows.index(prefs))
+        await pilot.pause()
+        panel.set_following(False)
+        await pilot.press("t")
+        await pilot.pause()
+        assert panel.current_row().key == CLOCK_PREFS
+        await pilot.press("t")
+        await pilot.pause()
+        row = panel.current_row()
+        assert row.key == CLOCK_PREFS
+        assert row.change is not None
+
+
+async def test_scrolled_back_past_twice_the_cap_drops_in_chunks(
+    files_changes_view,
+) -> None:
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.activity.max_paths = 50
+        _writes(panel, PREFS, T0, 40)
+        panel.refresh_rows()
+        panel.set_following(False)
+        panel.table.move_cursor(row=len(panel._rows) - 5)
+        await pilot.pause()
+        firsts = []
+        for i in range(80):
+            _writes(panel, AAID, T0 + timedelta(seconds=100 + 2 * i), 1)
+            panel.refresh_rows(incremental=True)
+            firsts.append(panel._cap_from)
+        moves = sum(1 for a, b in itertools.pairwise(firsts) if a != b)
+        assert moves <= 2  # chunks, not one row per new change
+        assert len(_change_rows(panel)) <= 100
+
+
+async def test_incremental_redraw_updates_idle_watched_rows(
+    files_changes_view,
+) -> None:
+    """An idle ★ row's ops change (an attribute) on the append-only path
+    as on a full rebuild.
+    """
+    get_forensic_service().add_spotlight_file(DB)
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        await pilot.pause()
+        _writes(panel, PREFS, T0, 2)
+        panel.refresh_rows()
+        panel.ingest(
+            _items(_fse("FSE_STAT_CHANGED", DB)), now=T0 + timedelta(seconds=9)
+        )
+        _writes(panel, PREFS, T0 + timedelta(seconds=10), 1)
+        panel.refresh_rows(incremental=True)
+        await pilot.pause()
+        fast = [str(c) for c in panel.table.get_row_at(0)]
+        panel.refresh_rows()
+        await pilot.pause()
+        assert [str(c) for c in panel.table.get_row_at(0)] == fast
+
+
+def test_newest_seq_is_the_newest_counted_change() -> None:
+    """A rename-away line (seq 0, no row) never hides the newest change."""
+    model = FileActivity()
+    src, dst = f"{ROOT}/files/a.txt", f"{ROOT}/files/b.txt"
+    model.ingest(_items(_fse("FSE_OPEN", src)), now=T0)  # known, no change
+    model.ingest(_items(_fse("FSE_RENAME", src, dst)), now=T0)
+    assert model.paths[src].changes[-1].seq == 0
+    newest = model.paths[dst].changes[-1].seq
+
+    class _P:
+        activity = model
+
+    assert FilesPanel._newest_seq(_P()) == newest
+    model.paths.pop(dst)
+    assert FilesPanel._newest_seq(_P()) == 0
+
+
+async def test_a_same_content_version_still_opens_and_reveal_finds_its_moment(
+    files_changes_view,
+) -> None:
+    """A change whose pull kept a version with the same content opens on
+    it; a change with only a check has none. ``reveal(path, version)``
+    opens the moment holding that version's change, not the newest.
+    """
+    get_forensic_service().add_spotlight_file(PREFS)
+    at = lambda s: T0 + timedelta(seconds=s)  # noqa: E731
+    app = _Harness()
+    async with app.run_test(size=(180, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        await pilot.pause()
+        for second in (0, 10, 20):
+            panel.activity.ingest(
+                _items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=at(second)
+            )
+        same = '<map><int name="a" value="1" /></map>'
+        _keep_version(PREFS, 1, same, at(0))
+        v2 = _keep_version(PREFS, 2, same, at(10))  # bytes only: same content
+        _check(PREFS, at(20))
+        rows = _change_rows(panel)
+        assert panel._change_version(rows[1]) == Path(v2).name
+        assert panel._change_version(rows[2]) is None
+
+    # reveal into the moment of the change that kept the version
+    folder = f"{ROOT}/cache"
+    files = [f"{folder}/img_{i}" for i in range(3)]
+    app = _Harness()
+    async with app.run_test(size=(180, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        await pilot.pause()
+        for second in (0, 10):
+            panel.activity.ingest(
+                _items(*[_fse("FSE_CONTENT_MODIFIED", f) for f in files]),
+                now=at(second),
+            )
+        panel.refresh_rows()
+        moments = [r for r in panel._rows if r.moment]
+        assert len(moments) == 2
+        older = next(m for m in moments[0].members if m.key == files[1])
+        panel._change_version = lambda row: (
+            "v001_10-40-00" if row.rid == older.rid else None
+        )
+        assert panel.reveal(files[1], "v001_10-40-00")
+        await pilot.pause()
+        assert moments[0].moment in panel._expanded
+        assert moments[1].moment not in panel._expanded
+        assert panel.current_row().rid == older.rid

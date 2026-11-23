@@ -170,8 +170,9 @@ deadlock a publisher on a background thread).
 
 from __future__ import annotations
 
-import bisect
 import functools
+import heapq
+import itertools
 import logging
 import re
 from dataclasses import dataclass, field
@@ -1264,8 +1265,10 @@ class FilesPanel(Widget):
         #: per file): ``tui.files_view``; ``t`` switches for the session.
         self._view = files_view_setting()
         #: Changes view: ``(time, seq)`` of the oldest change row kept under
-        #: the row cap (None: all), moved only while following.
+        #: the row cap (None: all), and the view it was set for
+        #: (``_cap_signature``).
         self._cap_from: tuple | None = None
+        self._cap_sig: tuple | None = None
         #: Changes view: the newest change seq when following stopped (the
         #: rows after it are "new below").
         self._seq_at_stop = 0
@@ -1984,33 +1987,110 @@ class FilesPanel(Widget):
         hi = times[seg] if seg < len(times) else None
         return lo, hi
 
-    def _change_rows_of(self, row: _Row) -> list[_Row]:
-        """One row per counted change of ``row``'s file in the viewed
-        segment (a change across a mark is in the segments on either side).
+    def _changes_in_view(self, act: PathActivity | None):
+        """``act``'s counted changes in the viewed mark segment, newest first
+        (a change across a mark is in the segments on either side). Stops
+        at the first change before the segment: changes are kept in time
+        order.
         """
-        act = row.activity
         if act is None or not act.changes:
-            return []
+            return
         lo, hi = self._segment_window()
-        out: list[_Row] = []
-        for change in act.changes:
+        for change in reversed(act.changes):
             if not change.counted:
-                continue
-            if lo is not None and change.end < lo:
                 continue
             if hi is not None and change.start >= hi:
                 continue
-            out.append(
-                _Row(
-                    key=row.key,
-                    watched=row.watched,
-                    activity=act,
-                    stats=row.stats,
-                    change=change,
-                    row_id=f"{row.key}\x1f{change.seq}",
-                )
+            if lo is not None and change.end < lo:
+                break
+            yield change
+
+    @staticmethod
+    def _change_row(row: _Row, change: FileChange) -> _Row:
+        """The Changes view row of ``change`` of ``row``'s file."""
+        return _Row(
+            key=row.key,
+            watched=row.watched,
+            activity=row.activity,
+            stats=row.stats,
+            change=change,
+            row_id=f"{row.key}\x1f{change.seq}",
+        )
+
+    def _cap_signature(self) -> tuple:
+        """What decides which changes the view lists: a change of it lets
+        the row cap's boundary go (``_pick_changes``).
+        """
+        return (
+            self._view,
+            self._segment,
+            self._filter,
+            self._watched_only,
+            self._hl.filter_id(),
+            self.activity.show_all,
+            self.activity.max_paths,
+        )
+
+    def _pick_changes(self, files: dict[str, _Row]) -> tuple[list, int]:
+        """The changes the Changes view builds rows for: ``([(file row,
+        change)] oldest first, how many in the view are left out)``.
+
+        Only the newest ones within the row cap (``tui.monitor_max_lines``,
+        counted in changes) are picked -- a merge of every file's newest
+        changes, so a redraw costs the cap plus the files, not every kept
+        change. While following, past the cap the oldest
+        :data:`CHANGE_CAP_CHUNK` go at once (the top moves now and then);
+        scrolled back the boundary stays (nothing above the viewport goes)
+        up to twice the cap, then the oldest go in chunks too. Any change
+        of the segment or a filter (:meth:`_cap_signature`) lets the
+        boundary go.
+        """
+        cap = self.activity.max_paths
+        chunk = max(1, min(CHANGE_CAP_CHUNK, cap // 5))
+        sig = self._cap_signature()
+        if sig != self._cap_sig:
+            self._cap_sig = sig
+            self._cap_from = None
+        limit = cap if self._follow.live else 2 * cap
+
+        def pick(bound: tuple | None) -> list:
+            def newest_first(row: _Row):
+                for change in self._changes_in_view(row.activity):
+                    at = (change.start, change.seq)
+                    if bound is not None and at < bound:
+                        return
+                    yield at, row, change
+
+            merged = heapq.merge(
+                *(newest_first(row) for row in files.values()),
+                key=lambda item: item[0],
+                reverse=True,
             )
-        return out
+            return list(itertools.islice(merged, limit + 1))
+
+        picked = pick(self._cap_from)
+        if (
+            self._cap_from is not None
+            and self._follow.live
+            and len(picked) < cap - chunk
+        ):
+            self._cap_from = None  # files gone (cap, clear): list up to the cap
+            picked = pick(None)
+        if len(picked) > limit:
+            keep = limit - chunk
+            self._cap_from = picked[keep - 1][0]
+            picked = picked[:keep]
+        if self._segment is None:
+            total = sum(row.activity.change_count for row in files.values())
+        else:
+            total = sum(
+                sum(1 for _c in self._changes_in_view(row.activity))
+                for row in files.values()
+            )
+        picked.reverse()
+        return [(row, change) for _at, row, change in picked], max(
+            0, total - len(picked)
+        )
 
     def _fold_temp_changes(self, files: dict[str, list[_Row]]) -> None:
         """An atomic save's temp file change (written, then renamed onto its
@@ -2134,42 +2214,6 @@ class FilesPanel(Widget):
             out.append(_Row(key="", sep=sep, row_id=rid))
         return out
 
-    def _cap_units(self, units: list[_Row]) -> list[_Row]:
-        """The newest change rows within the row cap
-        (``tui.monitor_max_lines``; a moment is one row). Past the cap the
-        oldest :data:`CHANGE_CAP_CHUNK` go at once; while not following the
-        boundary stays (nothing above the viewport goes) up to twice the cap.
-        """
-        cap = self.activity.max_paths
-        chunk = max(1, min(CHANGE_CAP_CHUNK, cap // 5))
-        keys = [(u.when, u.seq) for u in units]
-        n = len(units)
-        if self._follow.live:
-            if n <= cap:
-                self._cap_from = None
-            else:
-                kept = (
-                    n
-                    if self._cap_from is None
-                    else n - bisect.bisect_left(keys, self._cap_from)
-                )
-                if self._cap_from is None or kept > cap or kept < cap - chunk:
-                    self._cap_from = keys[n - (cap - chunk)]
-        elif (
-            n
-            - (
-                0
-                if self._cap_from is None
-                else bisect.bisect_left(keys, self._cap_from)
-            )
-            > 2 * cap
-        ):
-            # Scrolled back for long under a flood: a hard bound all the same.
-            self._cap_from = keys[n - 2 * cap]
-        if self._cap_from is None:
-            return units
-        return units[bisect.bisect_left(keys, self._cap_from) :]
-
     def _change_rows(self) -> list[_Row]:
         """The Changes view: one row per change (a burst of writes that went
         quiet, :class:`FileChange`) of every shown file, oldest first, with
@@ -2179,26 +2223,28 @@ class FilesPanel(Widget):
         change. Over the row cap a dim top line counts the older changes.
         """
         pinned, plain, grouping = self._shown_files()
-        files: dict[str, list[_Row]] = {}
+        changed: dict[str, _Row] = {}  # files with a change in the view
         idle: list[_Row] = []
         for row in sorted(pinned.values(), key=lambda r: r.key):
             if not self._matches(row):
                 continue
-            rows = [] if row.pattern else self._change_rows_of(row)
-            if rows:
-                files[row.key] = rows
+            if not row.pattern and next(self._changes_in_view(row.activity), None):
+                changed[row.key] = row
             else:
                 row.dim = self._segment is not None
                 idle.append(row)
         file_rows = {r.key: r for r in plain}
         quiet = 0  # shown files with activity but no change (reads, attrs)
         for row in plain:
-            rows = self._change_rows_of(row)
-            if rows:
-                files[row.key] = rows
+            if next(self._changes_in_view(row.activity), None):
+                changed[row.key] = row
             elif not row.pattern:
                 quiet += 1
         self._quiet_files = quiet
+        picked, older = self._pick_changes(changed)
+        files: dict[str, list[_Row]] = {}
+        for row, change in picked:
+            files.setdefault(row.key, []).append(self._change_row(row, change))
         if grouping:
             self._fold_temp_changes(files)
             files = {k: rows for k, rows in files.items() if rows}
@@ -2217,17 +2263,6 @@ class FilesPanel(Widget):
         for folder, rows in by_folder.items():
             units.extend(self._moments(folder, rows, folder in auto))
         units.sort(key=lambda r: (r.when, r.seq))
-        listed = sum(len(u.members) if u.moment else 1 for u in units)
-        units = self._cap_units(units)
-        shown = sum(len(u.members) if u.moment else 1 for u in units)
-        older = listed - shown
-        if self._segment is None:
-            # Only the newest CHANGES_PER_PATH changes of a file are kept.
-            for key in files:
-                act = self.activity.paths.get(key)
-                if act is not None:
-                    kept = sum(1 for c in act.changes if c.counted)
-                    older += max(0, act.change_count - kept)
         seps = self._separator_rows()
         if older and units:
             first = units[0].when
@@ -2756,12 +2791,13 @@ class FilesPanel(Widget):
         out: dict[int, tuple[str, str, str | None]] = {}
         probe = _Row(key=row.key, activity=act, watched=row.watched)
         if act is not None and act.changes and self._unpulled_text(probe) is None:
+            pulls = self._store_pulls(row.key)  # one store read per redraw
             sig = (
                 id(act),
                 act.change_count,
                 act.changes[-1].end,
                 act.changes[-1].writes,
-                self._store_pulls(row.key).signature,
+                pulls.signature,
             )
             hit = self._outcome_cache.get(row.key)
             if hit is not None and hit[0] == sig:
@@ -2769,7 +2805,9 @@ class FilesPanel(Widget):
             else:
                 out = {
                     change.seq: (kind, text, version)
-                    for change, kind, text, version in self._change_outcomes(probe)
+                    for change, kind, text, version in self._change_outcomes(
+                        probe, pulls
+                    )
                     if kind
                 }
                 self._outcome_cache.pop(row.key, None)
@@ -3257,6 +3295,12 @@ class FilesPanel(Widget):
                             index = table.get_row_index(keep)
                         except Exception:
                             index = min(keep_index, len(rows) - 1)
+                        else:
+                            if self.changes_view:
+                                # Rows left (or came) above the cursor row,
+                                # the row cap's oldest: the viewport moves
+                                # with it instead of creeping.
+                                keep_scroll = max(0, keep_scroll - (keep_index - index))
                     index = max(0, min(index, len(rows) - 1))
                     # clear() scrolled to the top: put the viewport back
                     # unless the cursor row moved out of it (one row = one
@@ -3291,26 +3335,31 @@ class FilesPanel(Widget):
 
     @staticmethod
     def _redraw_in_place(row: _Row, touched: set[str]) -> bool:
-        """An already drawn Changes row to redraw: the "older" line, and a
-        written file's newest two changes (the open change grows) or a
-        moment with such a member.
+        """An already drawn Changes row to redraw: the "older" line, the
+        idle ★ rows on top, and a written file's newest two changes (the
+        open change grows) or a moment with such a member.
         """
         if row.sep is not None:
             return row.sep.kind == "older"
         if row.moment is not None:
             return any(m.key in touched for m in row.members)
         change, act = row.change, row.activity
-        if change is None or act is None or row.key not in touched:
+        if change is None:
+            # An idle ★ row (or their fold) on top: its ops may change.
+            return row.watched is not None or row.fold
+        if act is None or row.key not in touched:
             return False
         return any(c is change for c in list(act.changes)[-2:])
 
     def _newest_seq(self) -> int:
         """The newest change's sequence number (0: none yet)."""
+        # A rename-away line (no row of its own) has seq 0: max of the last
+        # two of each file.
         return max(
             (
-                act.changes[-1].seq
+                c.seq
                 for act in self.activity.paths.values()
-                if act.changes
+                for c in list(act.changes)[-2:]
             ),
             default=0,
         )
@@ -3587,15 +3636,23 @@ class FilesPanel(Widget):
         return f"{head} to {end.label()} · {start.when:%H:%M:%S}–{end.when:%H:%M:%S}"
 
     def _set_marks(self, marks: list[Mark], follow: bool = True) -> None:
-        """Adopt the session's marks; ``follow`` jumps to the newest segment."""
+        """Adopt the session's marks; ``follow`` jumps to the newest segment
+        (by file; the Changes view keeps its segment, an open-ended one
+        moves on with the new mark).
+        """
+        old = len(self._marks)
         self._marks = list(marks)
         self.activity.set_marks(m.when for m in self._marks)
         wl = self._watchlist_or_none()
         if wl is not None:
             wl.marks = list(self._marks)  # kept versions record their mark
-        if follow and self._marks and not self.changes_view:
-            # The Changes view keeps its list: the new note is a line in it.
-            self._segment = len(self._marks)
+        if follow and self._marks:
+            if self._view != "changes":
+                self._segment = len(self._marks)
+            elif self._segment is not None and self._segment == old:
+                # The Changes view keeps its list (the new note is a line in
+                # it); an open "since the newest note" stays open.
+                self._segment = len(self._marks)
         elif not self._marks:
             self._segment = None
         self._dirty = True
@@ -3666,16 +3723,27 @@ class FilesPanel(Widget):
         lifted = self._lift_filters_for(path)
         row = self._path_row(path, version)
         if row is None:
-            # The newest group (a cache folder; a moment of the Changes
-            # view) that holds the file.
-            folder = next(
+            # The group holding the file (a cache folder; in the Changes
+            # view the moment of the change that kept ``version``, else the
+            # newest moment with the file).
+            holders = [
+                r
+                for r in reversed(self._rows)
+                if r.group is not None and any(m.key == path for m in r.members)
+            ]
+            hit = next(
                 (
-                    r.group_id
-                    for r in reversed(self._rows)
-                    if r.group is not None and any(m.key == path for m in r.members)
+                    r
+                    for r in holders
+                    if version is not None
+                    and any(
+                        m.key == path and self._change_version(m) == version
+                        for m in r.members
+                    )
                 ),
-                None,
+                holders[0] if holders else None,
             )
+            folder = hit.group_id if hit is not None else None
             if folder is not None and folder not in self._expanded:
                 self._expanded.add(folder)
                 self.refresh_rows()
@@ -3838,10 +3906,13 @@ class FilesPanel(Widget):
         if row.change is None:
             return None
         hit = self._pull_outcomes(row).get(row.change.seq)
-        return hit[2] if hit is not None and hit[0] in ("version", "first") else None
+        # Any kept version ("bytes only, same content" too); a check: None.
+        return hit[2] if hit is not None else None
 
     def _open_on_change(self, row: _Row) -> None:
         """Open the file's Inspector on ``row``'s change (Enter, ``J``)."""
+        # A pull may have landed since the last redraw: read it again.
+        self._per_redraw.pop(("outcomes", row.key), None)
         version = self._change_version(row)
         if version is not None:
             file_inspect.state_for(row.key).selected = version
@@ -3886,7 +3957,13 @@ class FilesPanel(Widget):
             inspected
             if inspected is not None and inspected.group and not inspected.fold
             else next(
-                (r for r in self._rows if r.key == path and r.group and not r.fold),
+                # The inspected moment went (cap, a merge): the folder's
+                # newest one.
+                (
+                    r
+                    for r in reversed(self._rows)
+                    if r.key == path and r.group and not r.fold
+                ),
                 None,
             )
         )
@@ -3958,18 +4035,21 @@ class FilesPanel(Widget):
         row = self.current_row()
         if row is None or row.fold or row.sep is not None:
             return
-        if key[2] == row.key and (row.change is None or row.rid == self._inspected_rid):
-            return  # the same row (a redraw puts the cursor back)
+        if key[2] == row.key and (
+            row.rid == self._inspected_rid
+            or (row.change is None and row.moment is None)
+        ):
+            # The same row (a redraw puts the cursor back); a file / group
+            # row of the by-file view is one per path.
+            return
         self._inspected_rid = row.rid
         if row.group is not None:
             ms.update_inspector(self._group_inspector(row))
             return
-        if key[2] == row.key:
-            # Another change of the same file: its version selected, the
-            # tab kept.
-            version = self._change_version(row)
-            if version is not None:
-                file_inspect.state_for(row.key).selected = version
+        if key[2] == row.key and row.change is not None:
+            # Another change of the same file: its version selected (the
+            # newest when it kept none), the tab kept.
+            file_inspect.state_for(row.key).selected = self._change_version(row)
         ms.update_inspector(self._inspector_for(row))
 
     def _group_inspector(self, row: _Row) -> InspectorContent:
@@ -4657,11 +4737,13 @@ class FilesPanel(Widget):
                 pulls.stamps.append((when, None))
         self._pulls_cache.pop(path, None)
         self._pulls_cache[path] = pulls
-        while len(self._pulls_cache) > 64:
+        while len(self._pulls_cache) > 512:
             self._pulls_cache.pop(next(iter(self._pulls_cache)))
         return pulls
 
-    def _change_outcomes(self, row: _Row) -> list[tuple[Any, str, str, str | None]]:
+    def _change_outcomes(
+        self, row: _Row, pulls: _StorePulls | None = None
+    ) -> list[tuple[Any, str, str, str | None]]:
         """``(change, kind, text, version)`` per kept change, newest first.
 
         ``kind`` (what the auto-pull after the change found): ``"version"``
@@ -4678,11 +4760,8 @@ class FilesPanel(Widget):
         if act is None or not act.changes:
             return []
         changes = list(act.changes)
-        pulls = (
-            None
-            if self._unpulled_text(row) is not None
-            else (self._store_pulls(row.key))
-        )
+        if pulls is None and self._unpulled_text(row) is None:
+            pulls = self._store_pulls(row.key)  # else: read by the caller
         last = changes[-1]
         memo_key = (
             row.key,
@@ -5584,6 +5663,7 @@ class FilesPanel(Widget):
         """List one row per change (``"changes"``) or per file (``"files"``)."""
         if view not in VIEWS or view == self._view:
             return
+        current = self.current_row()
         self._view = view
         self._cap_from = None
         self._shown = []
@@ -5591,6 +5671,27 @@ class FilesPanel(Widget):
         self._dirty = True
         self.refresh_rows()
         self.refresh_bindings()
+        if current is None or current.sep is not None or self.following:
+            return
+        # The same file in the other view: its row (by file), its newest
+        # change row (Changes view), else the group holding it.
+        path = current.key
+        row = self._path_row(path) or next(
+            (
+                r
+                for r in reversed(self._rows)
+                if r.group is not None
+                and (r.key == path or any(m.key == path for m in r.members))
+            ),
+            None,
+        )
+        if row is None:
+            return
+        self._inspected_rid = row.rid
+        try:
+            self.table.move_cursor(row=self.table.get_row_index(row.rid), animate=False)
+        except Exception:
+            pass
 
     def action_toggle_view(self) -> None:
         """``t``: one row per change in time order ↔ one row per file."""
