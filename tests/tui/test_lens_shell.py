@@ -551,6 +551,41 @@ async def test_recording_shows_in_the_pill() -> None:
         assert ms.query_one("#shell-header").pill_text == "LIVE"
 
 
+async def test_header_follows_a_device_change_from_the_app_handler(
+    monkeypatch,
+) -> None:
+    """After the device was stopped and started again from the Devices
+    screen, the header kept saying "no device — D to select": the app's
+    device-change handler refreshes only the status bar, and only MainScreen's
+    own paths redrew the header's breadcrumb.
+    """
+    from types import SimpleNamespace
+
+    from sandroid.core.toolbox import Toolbox
+
+    dm = SimpleNamespace(active_device=None)
+    monkeypatch.setattr(Toolbox, "get_device_manager", staticmethod(lambda: dm))
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        await boot(app, pilot)
+        ms = app.screen
+        header = ms.query_one("#shell-header")
+        app._update_status_bar()
+        await settle(pilot)
+        assert "no device" in header._crumb
+        dm.active_device = SimpleNamespace(
+            short_name="SanDroid_API35_Dev8",
+            is_emulator=True,
+            android_version="15",
+            api_level=35,
+            has_capability=lambda cap: True,
+        )
+        app._update_status_bar()  # what on_device_change runs (UI thread)
+        await settle(pilot)
+        assert "SanDroid_API35_Dev8" in header._crumb
+        assert "no device" not in header._crumb
+
+
 # --------------------------------------------------------------------------
 # b chord, snapshot picker, footer, keymap
 # --------------------------------------------------------------------------

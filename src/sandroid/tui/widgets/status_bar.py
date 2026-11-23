@@ -1,5 +1,6 @@
 """Status bar widget showing application state."""
 
+import logging
 import os
 import threading
 
@@ -19,6 +20,8 @@ from sandroid.services import (
 )
 from sandroid.tui.themes import fixed_color
 from sandroid.tui.utils.ui_thread import UiDispatcher
+
+logger = logging.getLogger(__name__)
 
 
 class StatusBar(Static):
@@ -665,6 +668,34 @@ class StatusBar(Static):
         except Exception:
             self.network_capture_running = False
             self.network_capture_file = ""
+
+        self._push_crumb()
+
+    def _push_crumb(self) -> None:
+        """Repaint the shell header's breadcrumb when it changed.
+
+        The header (device / app) is drawn by the screen from
+        :meth:`breadcrumb_markup`; only MainScreen's own refresh paths redrew
+        it. The app's device-change handler refreshes the status bar alone,
+        so after a reconnect (device stopped, then started again from the
+        Devices screen) the header kept saying "no device — D to select".
+        """
+        try:
+            crumb = self.breadcrumb_markup()
+        except Exception:
+            return
+        if crumb == getattr(self, "_pushed_crumb", None):
+            return
+        self._pushed_crumb = crumb
+        try:
+            update = getattr(self.screen, "_update_header", None)
+        except Exception:
+            update = None
+        if callable(update):
+            try:
+                update()
+            except Exception:
+                logger.debug("header crumb update failed", exc_info=True)
 
     def _read_capture_state(self) -> None:
         """Read mitmproxy + per-app proxy state from the singletons (no ADB).
