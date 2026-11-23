@@ -161,6 +161,7 @@ from sandroid.tui.row_annotations import (
     LENS_FILES,
     AnnotationFeed,
     AnnotationTintMixin,
+    registry,
     row_tint,
 )
 from sandroid.tui.themes import lens_palette
@@ -2854,6 +2855,9 @@ class FilesPanel(Widget):
             "asterisk": lambda tab: self._inspect_base(row, tab),
         }
         click = lambda tab, y: self._inspect_click(row, tab, y)  # noqa: E731
+        marks = self._file_marks(row)
+        marked = {"Content": marks.slot} if marks else {}
+        mark_hint = " · ' next mark" if marks else ""
         if row.review_kind is not None:
             tabs = [
                 ("Summary", self._review_summary(row) + self._hl_sections(row)),
@@ -2870,7 +2874,11 @@ class FilesPanel(Widget):
                     )
                 )
             content = file_inspect.review_content_sections(
-                self._scope, row.key, row.review_kind, self._inspect_notify
+                self._scope,
+                row.key,
+                row.review_kind,
+                self._inspect_notify,
+                marks=marks,
             )
             if content is not None:
                 tabs.append(("Content", content))
@@ -2878,10 +2886,11 @@ class FilesPanel(Widget):
                 title=title,
                 subtitle=row.key,
                 tabs=tabs,
-                footer="z zoom",
+                footer="z zoom" + mark_hint,
                 key=key,
                 keys=keys,
                 click=click,
+                marked_tabs=marked if content is not None else {},
             )
         return InspectorContent(
             title=title,
@@ -2889,15 +2898,54 @@ class FilesPanel(Widget):
             tabs=[
                 ("Summary", self._live_summary(row) + self._hl_sections(row)),
                 ("Versions", self._versions_tab(row)),
-                ("Content", self._content_tab(row)),
+                ("Content", self._content_tab(row, marks)),
                 ("Changes", [("", self._changes_text(row))]),
                 ("Events", [("", self._events_text(row))]),
             ],
-            footer="w watch  u pull  v look  z zoom",
+            footer="w watch  u pull  v look  z zoom" + mark_hint,
             key=key,
             keys=keys,
             click=click,
+            marked_tabs=marked,
         )
+
+    # AI content marks of a row (drawn by file_inspect on the Content tab).
+
+    def _row_marks(self, row: _Row) -> list:
+        """The row's content marks (every annotation source's)."""
+        key = _hl_key(row)
+        if not key:
+            return []
+        try:
+            return list(registry().marks_for(LENS_FILES, key))
+        except Exception:
+            return []
+
+    def _shown_copy(self, row: _Row) -> Any:
+        """The local copy the Content tab shows
+        (:class:`~sandroid.services.content_marks.LocalCopy`; ``None``: none).
+        """
+        from sandroid.services import content_marks as cm
+
+        if row.review_kind is not None:
+            return file_inspect.review_copy(self._scope, row.key, row.review_kind)
+        if self._unpulled_text(row) is not None:
+            return None if row.pattern else cm.quicklook_copy(row.key)
+        version = file_inspect.content_version(row.key)
+        if version is None:
+            return None
+        return cm.local_copy(row.key, version=version.name)
+
+    def _file_marks(self, row: _Row) -> file_inspect.FileMarks | None:
+        """The row's marks against the copy the Content tab shows."""
+        placed = self._row_marks(row)
+        if not placed:
+            return None
+        try:
+            copy = self._shown_copy(row)
+        except Exception:
+            copy = None
+        return file_inspect.FileMarks(placed, copy) or None
 
     # Versions / Content tabs: rendering and state live in file_inspect.
 
@@ -2956,17 +3004,21 @@ class FilesPanel(Widget):
             )
         return file_inspect.versions_sections(row.key, self._inspect_notify, status)
 
-    def _content_tab(self, row: _Row) -> list:
+    def _content_tab(
+        self, row: _Row, marks: file_inspect.FileMarks | None = None
+    ) -> list:
         reason = self._unpulled_text(row)
         if reason is not None and row.pattern:
             return [("", reason)]
         if reason is not None:
-            # Not watched: its quick-look copy (v), or how to take one.
+            # Not watched: its quick-look copy (v, or the AI's read of a
+            # database), or how to take one.
             wl = self._watchlist_or_none()
             return file_inspect.quicklook_sections(
                 row.key,
                 self._inspect_notify,
                 pulling=wl is not None and wl.is_looking(row.key),
+                marks=marks,
             )
         wl = self._watchlist_or_none()
         if (
@@ -2977,7 +3029,7 @@ class FilesPanel(Widget):
             return [
                 ("", Text("Pulling a first version from the device…", style=_c("warn")))
             ]
-        return file_inspect.content_sections(row.key, self._inspect_notify)
+        return file_inspect.content_sections(row.key, self._inspect_notify, marks)
 
     def _content_target(self, row: _Row) -> tuple[str, Path | None, str]:
         """``(state key, local file, label)`` the Content tab shows."""
@@ -3042,13 +3094,44 @@ class FilesPanel(Widget):
                 line -= file_inspect.RECORDINGS_LINES
             done = file_inspect.select_version_row(row.key, line)
         elif tab == "Content":
+            at = self._table_list_line(line)
+            if at is None:
+                return False
             state_key, file, _label = self._content_target(row)
-            done = file_inspect.select_table_row(state_key, file, line)
+            done = file_inspect.select_table_row(state_key, file, at)
         else:
             return False
         if done:
             self._reinspect(row)
         return done
+
+    def _table_list_line(self, line: int) -> int | None:
+        """Body line ``line`` of the open Content tab as a table-list line
+        (the "AI marks" legend can come first); ``None``: not on the list.
+        """
+        ms = self._main_screen()
+        content = getattr(ms, "inspector_content", None) if ms is not None else None
+        sections = dict(getattr(content, "tabs", None) or []).get("Content")
+        if not sections:
+            return line
+        try:
+            inspector = ms.query_one("#inspector")
+            body = inspector.query_one("#inspector-body")
+            width = body.content_region.width or inspector.content_region.width
+            console = self.app.console
+        except Exception:
+            return line
+        options = console.options.update_width(max(20, width or 60))
+
+        def lines_of(above: list) -> int:
+            return len(console.render_lines(inspector._body(above), options))
+
+        at = file_inspect.table_list_line(list(sections), line, lines_of)
+        if at is None and not any(
+            isinstance(b, file_inspect.TableList) for _h, b in sections
+        ):
+            return line
+        return at
 
     def _zoom_inspected(self, row: _Row) -> bool:
         """``z`` on the Versions / Content / (review) Diff tab: the structured
@@ -3070,7 +3153,8 @@ class FilesPanel(Widget):
                 tab = None
         if tab == "Content":
             state_key, file, label = self._content_target(row)
-            browser = file_inspect.zoom_database(state_key, file, label)
+            marks = self._file_marks(row)
+            browser = file_inspect.zoom_database(state_key, file, label, marks)
             if browser is not None:
 
                 def follow(table: str | None) -> None:
@@ -3081,7 +3165,7 @@ class FilesPanel(Widget):
 
                 self.app.push_screen(browser, follow)
                 return True
-            zoom = file_inspect.zoom_content(state_key, file, label)
+            zoom = file_inspect.zoom_content(state_key, file, label, marks)
             if zoom is None:
                 return False
             title, body, wide = zoom

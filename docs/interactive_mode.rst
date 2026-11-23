@@ -488,7 +488,15 @@ by changes first. The exact event counts are in the Inspector.
   ``}`` or a click picks the table), preference keys with their types, a
   JSON tree, the first lines of a text file, image facts, or a hex dump with
   a type guess. Only local copies are read, never the device; a database is
-  read through a temporary copy with its ``-wal`` folded in.
+  read through a temporary copy with its ``-wal`` folded in. Places the AI
+  marked inside the file are drawn on the copy shown: an "AI marks" list
+  comes first (where, the value, the reason; marks not found in this copy;
+  line and text marks made on another copy say "marked on v3 10:42"), the
+  table list says "N marked", a database opens on its first marked table,
+  and marked column headers, rows, cells, JSON fields, preference keys,
+  lines and text take the colour of their highlight set. Marked rows past
+  the rows shown are listed above them ("row 1,234 of 5,000"). ``'`` steps
+  through the marks.
 
   *Changes* lists the file's changes, newest first, one line each: the
   time, how many writes in how many seconds (``3 writes in 1.2 s``), which
@@ -517,8 +525,13 @@ by changes first. The exact event counts are in the Inspector.
   read pragma; writes and ``ATTACH`` are refused, the first 1000 rows are
   kept, a query is stopped after 5 s) and ``Enter`` shows one cell whole
   (long text, a JSON tree, a BLOB as hex with its sha256). It reads a
-  private copy with the ``-wal`` folded in, never the device. ``Esc``
-  closes the field, the schema or the query first; the Content tab then
+  private copy with the ``-wal`` folded in, never the device. When the AI
+  marked places in the database, the marked tables say "N marked", marked
+  column headers, rows (and their row numbers) and cells take the colour of
+  their highlight set, and with no search ``n`` / ``N`` step through the
+  marks ("AI mark 2 of 7" and the reason above the rows). ``Esc``
+  closes the field, the schema or the query first (with AI marks, a search
+  next, back to the marks); the Content tab then
   shows the table the browser ended on. ``/`` filters,
   ``.`` shows full paths, Shift+``O`` sorts by recency / name / count,
   ``Home``/``End`` jump to the first/last row.

@@ -43,14 +43,25 @@ Identity profile values: when the privacy scan found seeded values in the
 selected version, the Versions tab lists them (where, how encoded, the found
 text) and both tabs draw the found text on a warn-coloured background
 (:class:`MatchHighlight`, over what is already drawn; no file is read for it).
+
+AI content marks (:class:`FileMarks`): the places the AI marked inside the
+file, drawn on the copy the Content tab shows. An "AI marks" legend comes
+first (place, value, reason; marks not found in this copy; ``lines`` /
+``text`` marks made on another copy as "marked on v3 10:42"); the table list
+says "N marked", the grid colours marked column headers, rows and cells, and
+marked rows past the shown ones are listed above the grid ("Marked rows");
+JSON fields, preference keys, line ranges and text are coloured where they
+are drawn. Every marked place carries ``meta["ai_mark"]`` (one
+``ai_mark_id`` per mark) so the Inspector's ``'`` steps through them.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -67,12 +78,14 @@ from textual.widgets import Input, Label, Static
 
 from sandroid.core import device_clock
 from sandroid.core import file_inspect as fi
+from sandroid.services import content_marks as cm
 from sandroid.tui.modals.base import ForensicModal, KeyHintFooter
 from sandroid.tui.row_annotations import row_tint
 from sandroid.tui.themes import lens_palette
+from sandroid.tui.widgets.highlight_bar import mark_name_style, mark_style
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
     from rich.console import Console, ConsoleOptions, RenderableType, RenderResult
     from textual.app import ComposeResult
@@ -620,25 +633,55 @@ def _binary_parts(change: fi.BinaryChange, width: int) -> list:
 
 
 class PreviewRenderable:
-    """A :class:`~sandroid.core.file_inspect.Preview`; ``full`` = zoom."""
+    """A :class:`~sandroid.core.file_inspect.Preview`; ``full`` = zoom.
 
-    def __init__(self, preview: fi.Preview, full: bool = False) -> None:
+    ``marks`` (:class:`FileMarks`) colours the marked places; its ``text``
+    marks are drawn over the rendered lines (:class:`MatchHighlight`).
+    """
+
+    def __init__(
+        self,
+        preview: fi.Preview,
+        full: bool = False,
+        marks: FileMarks | None = None,
+    ) -> None:
         self.preview = preview
         self.full = full
+        self.marks = marks
 
     def __rich_console__(
         self, console: Console, options: ConsoleOptions
     ) -> RenderResult:
-        yield from render_preview_body(
-            self.preview, max(30, options.max_width), self.full
+        parts = render_preview_body(
+            self.preview, max(30, options.max_width), self.full, self.marks
         )
+        texts = self.marks.text_marks() if self.marks else []
+        if not texts:
+            yield from parts
+            return
+        body: Any = Group(*parts)
+        for needle, style in texts:
+            body = MatchHighlight(body, [needle], style=style)
+        yield body
 
 
-def table_list(preview: fi.Preview, width: int = 60) -> Table:
-    """One line per SQLite table / view; the shown one highlighted."""
-    grid = Table.grid(padding=(0, 1), expand=True)
+class TableList(Table):
+    """The SQLite table list of the Content tab (a click picks a table)."""
+
+
+def table_list(
+    preview: fi.Preview, width: int = 60, marks: FileMarks | None = None
+) -> TableList:
+    """One line per SQLite table / view; the shown one highlighted.
+
+    A table with AI marks says "N marked" in its first mark's colour; a
+    table-only mark colours the name, and on a table not shown "N marked"
+    is where ``'`` stops for its marks.
+    """
+    grid = TableList.grid(padding=(0, 1), expand=True)
     grid.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
     grid.add_column(no_wrap=True, justify="right")
+    by_table = marks.tables() if marks else {}
     for t in preview.tables:
         selected = t.name == preview.table
         rows = (
@@ -651,23 +694,53 @@ def table_list(preview: fi.Preview, width: int = 60) -> Table:
         if t.kind == "view":
             rows = "view · " + rows
         name_style = f"bold {_c('title')}" if selected else _c("text")
-        grid.add_row(
-            Text(t.name, style=name_style),
-            Text(
-                f"{rows} · {len(t.columns)} cols",
-                style=_c("muted") if selected else _c("dim"),
-            ),
-            style=_sel() if selected else "",
+        name = Text(t.name, style=name_style)
+        detail = Text(
+            f"{rows} · {len(t.columns)} cols",
+            style=_c("muted") if selected else _c("dim"),
         )
+        mine = by_table.get(t.name.casefold(), [])
+        if mine:
+            first, first_style = mine[0]
+            whole = next((st for m, st in mine if set(m.anchor) == {"table"}), None)
+            if whole is not None:
+                name.stylize(whole)
+            words = Style.parse(mark_name_style(first.slot))
+            if not selected:
+                # The table is not drawn: '"N marked"' stands for its marks.
+                words += first_style
+            detail.append(" · ", style=_c("dim"))
+            detail.append(f"{len(mine)} marked", style=words)
+        grid.add_row(name, detail, style=_sel() if selected else "")
     return grid
 
 
+def _cell_text(value: Any, column: str, full: bool) -> Text:
+    if value is None:
+        return Text("NULL", style=f"italic {_c('dim')}")
+    text = Text(fi.format_value(value))
+    hint = fi.timestamp_hint(value, column)
+    if hint and full:
+        text.append(f" ({hint})", style=_c("dim"))
+    return text
+
+
 def _rows_table(
-    columns: list[str], rows: list[tuple], width: int, full: bool
+    columns: list[str],
+    rows: list[tuple],
+    width: int,
+    full: bool,
+    marks: RowMarks | None = None,
+    labels: list[str] | None = None,
 ) -> tuple[Table, int]:
     """Rows of a table as a horizontal table; columns that do not fit the
     width are left out (returned count) unless ``full``.
+
+    ``marks`` colours marked column headers, rows (by index into ``rows``)
+    and cells; ``labels`` adds a first column naming each row
+    (``row 1,234 of 5,000``).
     """
+    marks = marks or RowMarks()
     shown = list(range(len(columns)))
     if not full:
         widths = []
@@ -675,6 +748,8 @@ def _rows_table(
             sample = [len(fi.format_value(r[i])) for r in rows[:50]]
             widths.append(max(min(len(col), 14), min(max(sample, default=4), 22)))
         used, keep = 2, []
+        if labels:
+            used += max(len(label) for label in labels) + 1
         for i, w in enumerate(widths):
             if used + w + 1 > width and keep:
                 break
@@ -690,34 +765,63 @@ def _rows_table(
         pad_edge=False,
         expand=False,
     )
+    if labels:
+        table.add_column("", no_wrap=True)
     for i in shown:
+        header = Text(columns[i])
+        style = marks.columns.get(str(columns[i]).casefold())
+        if style is not None:
+            header.stylize(style)
         table.add_column(
-            columns[i],
+            header,
             no_wrap=True,
             overflow="ellipsis",
             max_width=60 if full else 22,
         )
-    for row in rows:
+    for n, row in enumerate(rows):
         cells = []
+        if labels:
+            label = labels[n] if n < len(labels) else ""
+            row_style = marks.rows.get(n)
+            cells.append(
+                Text(label, style=Style.parse(_c("muted")) + row_style)
+                if row_style is not None
+                else Text(label, style=_c("muted"))
+            )
         for i in shown:
             value = row[i] if i < len(row) else None
-            if value is None:
-                cells.append(Text("NULL", style=f"italic {_c('dim')}"))
-                continue
-            text = Text(fi.format_value(value))
-            hint = fi.timestamp_hint(value, columns[i])
-            if hint and full:
-                text.append(f" ({hint})", style=_c("dim"))
+            text = _cell_text(value, columns[i], full)
+            style = marks.cells.get((n, str(columns[i]).casefold()))
+            if style is None:
+                style = marks.rows.get(n)
+            if style is not None:
+                text.stylize(style)
             cells.append(text)
         table.add_row(*cells)
     return table, len(columns) - len(shown)
 
 
-def _json_tree(data: Any, label: str = "$", budget: list[int] | None = None) -> Tree:
+def _json_tree(
+    data: Any,
+    label: str = "$",
+    budget: list[int] | None = None,
+    marks: list[tuple[tuple, Style]] | None = None,
+) -> Tree:
+    """A JSON value as a tree; ``marks`` (parsed path, style) colour the
+    nodes their path names (a member's name and value, a container's line).
+    """
     budget = budget if budget is not None else [400]
-    tree = Tree(Text(label, style=_c("title")), guide_style=_c("dim"))
+    marks = marks or []
 
-    def add(node: Tree, value: Any) -> None:
+    def marked(path: tuple) -> Style | None:
+        return next((st for pat, st in marks if cm.path_matches(pat, path)), None)
+
+    root = Text(label, style=_c("title"))
+    if (style := marked(())) is not None:
+        root.stylize(style)
+    tree = Tree(root, guide_style=_c("dim"))
+
+    def add(node: Tree, value: Any, path: tuple) -> None:
         items = value.items() if isinstance(value, dict) else enumerate(value)
         for key, child in items:
             if budget[0] <= 0:
@@ -725,18 +829,18 @@ def _json_tree(data: Any, label: str = "$", budget: list[int] | None = None) -> 
                 return
             budget[0] -= 1
             name = f"{key}" if isinstance(value, dict) else f"[{key}]"
+            here = (*path, key)
+            style = marked(here) if marks else None
             if isinstance(child, (dict, list)) and child:
                 kind = (
                     f"{{{len(child)}}}"
                     if isinstance(child, dict)
                     else f"[{len(child)}]"
                 )
-                add(
-                    node.add(
-                        Text.assemble((name, _c("text")), (f" {kind}", _c("dim")))
-                    ),
-                    child,
-                )
+                line = Text.assemble((name, _c("text")), (f" {kind}", _c("dim")))
+                if style is not None:
+                    line.stylize(style)
+                add(node.add(line), child, here)
             else:
                 leaf = Text.assemble((name, _c("text")), (": ", _c("dim")))
                 leaf.append_text(
@@ -744,10 +848,12 @@ def _json_tree(data: Any, label: str = "$", budget: list[int] | None = None) -> 
                         child, str(key), _c("ok") if isinstance(child, str) else ""
                     )
                 )
+                if style is not None:
+                    leaf.stylize(style)
                 node.add(leaf)
 
     if isinstance(data, (dict, list)):
-        add(tree, data)
+        add(tree, data, ())
     else:
         tree.add(value_text(data))
     return tree
@@ -770,7 +876,13 @@ def _hex_dump(head: bytes, width: int) -> Table:
     return grid
 
 
-def render_preview_body(preview: fi.Preview, width: int, full: bool) -> list:
+#: Rows of the shown table drawn in the Inspector (the zoom view: all read).
+SHOWN_ROWS = 60
+
+
+def render_preview_body(
+    preview: fi.Preview, width: int, full: bool, marks: FileMarks | None = None
+) -> list:
     """The content below the facts line (the SQLite table list is separate)."""
     parts: list = []
     if preview.error:
@@ -780,8 +892,9 @@ def render_preview_body(preview: fi.Preview, width: int, full: bool) -> list:
         if preview.table is None:
             parts.append(Text("No tables.", style=_c("dim")))
             return parts
-        rows = preview.rows if full else preview.rows[:60]
-        table, hidden = _rows_table(preview.columns, rows, width, full)
+        rows = preview.rows if full else preview.rows[:SHOWN_ROWS]
+        row_marks = marks.row_marks(preview, len(rows)) if marks else None
+        table, hidden = _rows_table(preview.columns, rows, width, full, row_marks)
         parts.append(table)
         notes = []
         if hidden:
@@ -814,12 +927,15 @@ def render_preview_body(preview: fi.Preview, width: int, full: bool) -> list:
         grid.add_column(
             ratio=1, no_wrap=not full, overflow="fold" if full else "ellipsis"
         )
+        key_marks = marks.key_marks() if marks else {}
         for key, typ, value in keys:
-            grid.add_row(
-                key,
-                typ,
-                value_text(value, key, _c("ok") if typ == "string" else "", full),
-            )
+            name = Text(key, style=_c("text"))
+            shown = value_text(value, key, _c("ok") if typ == "string" else "", full)
+            style = key_marks.get(key)
+            if style is not None:
+                name.stylize(style)
+                shown.stylize(style)
+            grid.add_row(name, typ, shown)
         parts.append(grid)
         if len(keys) < len(preview.keys):
             parts.append(
@@ -827,7 +943,14 @@ def render_preview_body(preview: fi.Preview, width: int, full: bool) -> list:
             )
         return parts
     if kind == "json":
-        parts.append(_json_tree(preview.data, "$", [10_000 if full else 150]))
+        parts.append(
+            _json_tree(
+                preview.data,
+                "$",
+                [10_000 if full else 150],
+                marks.json_marks() if marks else None,
+            )
+        )
         return parts
     if kind == "text":
         lines = preview.lines if full else preview.lines[:120]
@@ -837,8 +960,14 @@ def render_preview_body(preview: fi.Preview, width: int, full: bool) -> list:
         grid.add_column(
             ratio=1, no_wrap=not full, overflow="fold" if full else "ellipsis"
         )
+        spans = marks.line_marks() if marks else []
         for i, line in enumerate(lines, 1):
-            grid.add_row(str(i), Text(line.expandtabs(4), style=_c("text")))
+            num, shown = Text(str(i)), Text(line.expandtabs(4), style=_c("text"))
+            style = next((st for a, b, st in spans if a <= i <= b), None)
+            if style is not None:
+                num.stylize(style)
+                shown.stylize(style)
+            grid.add_row(num, shown)
         parts.append(grid)
         if preview.total_lines > len(lines):
             more = f"{len(lines)} of {preview.total_lines} lines"
@@ -865,6 +994,387 @@ def render_preview_body(preview: fi.Preview, width: int, full: bool) -> list:
     parts.append(Text(f"First {len(preview.head)} bytes", style=f"bold {_c('muted')}"))
     parts.append(_hex_dump(preview.head, width))
     return parts
+
+
+# ---------------------------------------------------------------------------
+# AI content marks
+# ---------------------------------------------------------------------------
+
+#: Lines of the "AI marks" legend before "and N more".
+LEGEND_LINES = 12
+#: Characters of a marked value in the legend.
+LEGEND_VALUE = 120
+#: Marked rows past the shown ones listed in "Marked rows".
+MARKED_ROWS = 20
+
+
+@dataclass
+class RowMarks:
+    """Marked places of a list of rows (:func:`_rows_table`): column
+    headers (by folded name), whole rows and cells (by row index).
+    """
+
+    columns: dict[str, Style] = field(default_factory=dict)
+    rows: dict[int, Style] = field(default_factory=dict)
+    cells: dict[tuple[int, str], Style] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class MarkFound:
+    """One mark resolved on the shown copy (:meth:`FileMarks.status`).
+
+    Attributes:
+        found: Places it matched (0: not found in this copy).
+        value: The marked value in words (``None``: nothing to quote).
+        position: A row's scan position (row and cell marks).
+        total: Rows of the mark's table (table marks).
+    """
+
+    found: int = 0
+    value: str | None = None
+    position: int | None = None
+    total: int | None = None
+
+
+class FileMarks:
+    """The content marks of one Files row, against the copy the Content tab
+    shows (``copy``, :class:`~sandroid.services.content_marks.LocalCopy`).
+
+    ``lines`` / ``text`` marks made on another copy are not drawn; the
+    legend names the copy they were made on. Every drawn mark gets its own
+    ``ai_mark_id`` (:func:`~sandroid.tui.widgets.highlight_bar.mark_style`).
+    """
+
+    def __init__(self, placed: Iterable[Any], copy: cm.LocalCopy | None = None):
+        self.copy = copy
+        info = copy.info() if copy is not None else None
+        here: list[Any] = []
+        self.elsewhere: list[Any] = []
+        for m in placed or ():
+            mark = {"anchor": m.anchor or {}, "copy": getattr(m, "copy", None)}
+            (here if cm.on_copy(mark, info) else self.elsewhere).append(m)
+        self.items: list[tuple[Any, Style]] = [
+            (m, mark_style(m.slot, i)) for i, m in enumerate(here)
+        ]
+
+    def __bool__(self) -> bool:
+        return bool(self.items or self.elsewhere)
+
+    @property
+    def slot(self) -> int:
+        """The colour slot of the first mark (the tab strip's colour)."""
+        first = self.items[0][0] if self.items else self.elsewhere[0]
+        return int(first.slot)
+
+    # -- SQLite ------------------------------------------------------------------
+
+    def tables(self) -> dict[str, list[tuple[Any, Style]]]:
+        """Folded table name -> its marks, in mark order."""
+        out: dict[str, list[tuple[Any, Style]]] = {}
+        for m, st in self.items:
+            if "table" in m.anchor:
+                out.setdefault(str(m.anchor["table"]).casefold(), []).append((m, st))
+        return out
+
+    def first_table(self) -> str | None:
+        """The table of the first table mark (the Content tab's default)."""
+        return next(
+            (str(m.anchor["table"]) for m, _st in self.items if "table" in m.anchor),
+            None,
+        )
+
+    def _of_table(self, table: str | None) -> list[tuple[Any, Style]]:
+        if table is None:
+            return []
+        return self.tables().get(table.casefold(), [])
+
+    def want_rows(self, table: str | None) -> list[Any]:
+        """The marked rows of ``table`` (``preview_file(want_rows=)``)."""
+        return [
+            m.anchor["row"] for m, _st in self._of_table(table) if "row" in m.anchor
+        ]
+
+    def table_marks(self) -> list[Any]:
+        """The marks inside the database (the database browser's)."""
+        return [m for m, _st in self.items if "table" in m.anchor]
+
+    def _row_places(self, table: str | None) -> dict[tuple, list]:
+        """Row identity -> ``(folded column or None, style)`` of its marks."""
+        out: dict[tuple, list] = {}
+        for m, st in self._of_table(table):
+            ident = fi.row_ident(m.anchor.get("row"))
+            if ident is None:
+                continue
+            col = m.anchor.get("column")
+            out.setdefault(ident, []).append(
+                (str(col).casefold() if col is not None else None, st)
+            )
+        return out
+
+    def row_marks(self, preview: fi.Preview, shown: int) -> RowMarks:
+        """The marks of the grid's first ``shown`` rows and its headers."""
+        out = RowMarks()
+        for m, st in self._of_table(preview.table):
+            if "row" not in m.anchor and "column" in m.anchor:
+                out.columns.setdefault(str(m.anchor["column"]).casefold(), st)
+        places = self._row_places(preview.table)
+        for asked, pos, _values in preview.marked_rows:
+            if pos >= shown:
+                continue
+            for col, st in places.get(asked, ()):
+                if col is None:
+                    out.rows.setdefault(pos, st)
+                else:
+                    out.cells.setdefault((pos, col), st)
+        return out
+
+    def marked_rows(
+        self, preview: fi.Preview, shown: int
+    ) -> tuple[list[tuple], list[str], RowMarks, int]:
+        """Marked rows of the shown table past its first ``shown`` rows:
+        ``(rows, labels, marks, left out)``; labels read
+        ``row 1,234 of 5,000`` (at most :data:`MARKED_ROWS` rows).
+        """
+        places = self._row_places(preview.table)
+        total = next((t.rows for t in preview.tables if t.name == preview.table), None)
+        rows: list[tuple] = []
+        labels: list[str] = []
+        marks = RowMarks()
+        seen: set[int] = set()
+        more = 0
+        for asked, pos, values in sorted(preview.marked_rows, key=lambda r: r[1]):
+            if pos < shown or pos in seen or asked not in places:
+                continue
+            seen.add(pos)
+            if len(rows) >= MARKED_ROWS:
+                more += 1
+                continue
+            n = len(rows)
+            rows.append(values)
+            labels.append(f"row {pos + 1:,}" + (f" of {total:,}" if total else ""))
+            for col, st in places[asked]:
+                if col is None:
+                    marks.rows.setdefault(n, st)
+                else:
+                    marks.cells.setdefault((n, col), st)
+        return rows, labels, marks, more
+
+    # -- other kinds -------------------------------------------------------------
+
+    def json_marks(self) -> list[tuple[tuple, Style]]:
+        out = []
+        for m, st in self.items:
+            if "json" in m.anchor:
+                try:
+                    out.append((cm.parse_json_path(m.anchor["json"]), st))
+                except cm.MarkError:
+                    continue
+        return out
+
+    def key_marks(self) -> dict[str, Style]:
+        out: dict[str, Style] = {}
+        for m, st in self.items:
+            if "key" in m.anchor:
+                out.setdefault(str(m.anchor["key"]), st)
+        return out
+
+    def line_marks(self) -> list[tuple[int, int, Style]]:
+        return [
+            (int(m.anchor["lines"][0]), int(m.anchor["lines"][1]), st)
+            for m, st in self.items
+            if "lines" in m.anchor
+        ]
+
+    def text_marks(self) -> list[tuple[str, Style]]:
+        return [
+            (str(m.anchor["text"]), st) for m, st in self.items if "text" in m.anchor
+        ]
+
+    # -- found in this copy, legend ----------------------------------------------
+
+    def status(self, file: Path, notify=None) -> dict[str, MarkFound] | None:
+        """Each drawn mark resolved on ``file`` (by anchor id); ``None``
+        while a large file is still being read (``notify`` redraws).
+        """
+        anchors = {cm.anchor_id(m.anchor): m.anchor for m, _st in self.items}
+        if not anchors:
+            return {}
+        key = ("marks", str(file), _file_stamp(file), tuple(sorted(anchors)))
+        value, pending = _computed(
+            _MARK_STATUS,
+            key,
+            lambda: _resolve_marks(file, anchors),
+            _size_of(file),
+            notify,
+        )
+        return None if pending else value
+
+    def legend(self, status: dict[str, MarkFound] | None) -> Text | None:
+        """The "AI marks" legend: place · value · reason per mark, one line
+        each (never wrapped: a click below it counts its lines).
+        """
+        entries = [(m, True) for m, _st in self.items]
+        entries += [(m, False) for m in self.elsewhere]
+        if not entries:
+            return None
+        pal = lens_palette()
+        text = Text(no_wrap=True, overflow="ellipsis")
+        missing = 0
+        for i, (m, here) in enumerate(entries):
+            hit = (status or {}).get(cm.anchor_id(m.anchor)) if here else None
+            lost = here and status is not None and (hit is None or not hit.found)
+            missing += lost
+            if i >= LEGEND_LINES:
+                continue
+            if i:
+                text.append("\n")
+            text.append(cm.mark_words(m.anchor), style=mark_name_style(m.slot))
+            if not here:
+                made = (getattr(m, "copy", None) or {}).get("label") or "another copy"
+                text.append(" · ", style=pal.dim)
+                text.append(f"marked on {made}", style=pal.muted)
+            elif status is None:
+                text.append(" · ", style=pal.dim)
+                text.append("checking…", style=pal.dim)
+            elif lost:
+                text.append(" · ", style=pal.dim)
+                text.append("not found in this copy", style=pal.dim)
+            elif hit is not None and hit.value is not None:
+                text.append(" · ", style=pal.dim)
+                text.append(_clip(" ".join(hit.value.split()), LEGEND_VALUE), pal.text)
+            if m.reason:
+                text.append(" · ", style=pal.dim)
+                text.append(m.reason, style=pal.muted)
+        if len(entries) > LEGEND_LINES:
+            text.append(f"\nand {len(entries) - LEGEND_LINES} more", style=pal.dim)
+        if missing:
+            text.append(
+                f"\n{_plural(missing, 'mark')} not found in this copy", style=pal.warn
+            )
+        return text
+
+
+def _mark_value(
+    resolver: cm.FileResolver,
+    browser: Any,
+    anchor: dict,
+    res: cm.FileResolution,
+) -> MarkFound:
+    """What a resolved mark points at, in words."""
+    value: str | None = None
+    total: int | None = None
+    if "table" in anchor:
+        place = dict(res.anchor or anchor)
+        info = browser.table(place["table"]) if browser is not None else None
+        total = info.rows if info is not None else None
+        if "row" in place and browser is not None:
+            row = browser.find_row(place["table"], place["row"])
+            if row is not None:
+                _ident, _pos, cols, values = row
+                if "column" in place:
+                    want = str(place["column"]).casefold()
+                    i = next(
+                        (k for k, c in enumerate(cols) if str(c).casefold() == want),
+                        None,
+                    )
+                    if i is not None:
+                        value = fi.format_value(values[i])
+                else:
+                    value = ", ".join(
+                        f"{c}={fi.format_value(v)}"
+                        for c, v in zip(cols, values, strict=False)
+                    )
+        elif "column" not in place and total is not None:
+            value = _plural(total, "row")
+    elif "json" in anchor:
+        text = resolver.text()
+        nodes = cm.json_matches(cm.scan_json(text), cm.parse_json_path(anchor["json"]))
+        value = ", ".join(text[nd.start : nd.end] for nd in nodes[:3]) or None
+    elif "key" in anchor:
+        root = fi._xml_root_from_file(resolver.copy, resolver.kind)
+        entry = fi.flatten_xml(root).get(anchor["key"])
+        if entry is not None:
+            value = fi.format_value(entry[1])
+    elif "lines" in anchor:
+        first, last = anchor["lines"]
+        lines = resolver.text().splitlines()[first - 1 : last]
+        value = " / ".join(line.strip() for line in lines if line.strip())
+    elif "text" in anchor:
+        value = str(anchor["text"])
+    return MarkFound(res.found, value, res.position, total)
+
+
+def _resolve_marks(file: Path, anchors: dict[str, Any]) -> dict[str, MarkFound]:
+    """Resolve marks on one local copy (a database through the shared
+    browser cache of ``query_database``).
+    """
+    out: dict[str, MarkFound] = {}
+    with contextlib.ExitStack() as stack:
+        browser = None
+        if any("table" in a for a in anchors.values()) and (
+            fi.detect_kind(file) == "sqlite"
+        ):
+            try:
+                from sandroid.ai.tools.device_content import database_browser
+
+                browser = stack.enter_context(database_browser(file))
+            except Exception:
+                logger.debug("marks: shared database browser failed", exc_info=True)
+                try:
+                    browser = fi.SqliteBrowser(file)
+                    stack.callback(browser.close)
+                except Exception:
+                    logger.debug("marks: database browser failed", exc_info=True)
+        resolver = stack.enter_context(cm.FileResolver(file, browser=browser))
+        for aid, anchor in anchors.items():
+            try:
+                res = resolver.resolve(anchor)
+                out[aid] = (
+                    _mark_value(resolver, browser, anchor, res)
+                    if res.ok
+                    else MarkFound(0)
+                )
+            except Exception:
+                logger.debug("marks: resolving %s failed", aid, exc_info=True)
+                out[aid] = MarkFound(0)
+    return out
+
+
+def marked_rows_section(
+    preview: fi.Preview, marks: FileMarks | None, width: int, shown: int
+) -> Any:
+    """The "Marked rows" body: marked rows of the shown table past its first
+    ``shown`` rows (``None``: there are none).
+    """
+    if not marks or preview.kind != "sqlite" or preview.table is None:
+        return None
+    rows, labels, row_marks, more = marks.marked_rows(preview, shown)
+    if not rows:
+        return None
+    table, _hidden = _rows_table(
+        preview.columns, rows, width, False, row_marks, labels=labels
+    )
+    if not more:
+        return table
+    return Group(table, Text(f"and {more} more", style=_c("dim")))
+
+
+class MarkedRows:
+    """:func:`marked_rows_section` laid out at the width it is drawn at."""
+
+    def __init__(self, preview: fi.Preview, marks: FileMarks, shown: int) -> None:
+        self.preview = preview
+        self.marks = marks
+        self.shown = shown
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        body = marked_rows_section(
+            self.preview, self.marks, max(30, options.max_width), self.shown
+        )
+        if body is not None:
+            yield body
 
 
 # ---------------------------------------------------------------------------
@@ -924,6 +1434,8 @@ class _LRU:
 _DIFFS = _LRU(48)
 _PREVIEWS = _LRU(32)
 _SUMMARIES = _LRU(512)
+#: AI marks resolved on one local copy (:meth:`FileMarks.status`).
+_MARK_STATUS = _LRU(32)
 _PENDING: set = set()
 _PENDING_LOCK = threading.Lock()
 
@@ -934,6 +1446,7 @@ def clear_caches() -> None:
     _DIFFS.clear()
     _PREVIEWS.clear()
     _SUMMARIES.clear()
+    _MARK_STATUS.clear()
     _STATES.clear()
 
 
@@ -1019,11 +1532,19 @@ def _file_stamp(path: Path) -> tuple:
 
 
 def preview_for(
-    path: Path, table: str | None, notify=None
+    path: Path, table: str | None, notify=None, want_rows: Iterable[Any] = ()
 ) -> tuple[fi.Preview | None, bool]:
-    key = ("preview", str(path), table, _file_stamp(path))
+    """The cached preview of ``path`` (``want_rows``: marked rows to look up
+    anywhere in ``table``, part of the cache key).
+    """
+    want = tuple(dict.fromkeys(i for i in map(fi.row_ident, want_rows) if i))
+    key = ("preview", str(path), table, _file_stamp(path), want)
     return _computed(
-        _PREVIEWS, key, lambda: fi.preview_file(path, table), _size_of(path), notify
+        _PREVIEWS,
+        key,
+        lambda: fi.preview_file(path, table, want_rows=want),
+        _size_of(path),
+        notify,
     )
 
 
@@ -1716,7 +2237,14 @@ def content_sections_for_file(
     label: str,
     notify=None,
     empty_message: str | None = None,
+    marks: FileMarks | None = None,
 ) -> list[Section]:
+    """The Content tab of one local copy.
+
+    ``marks`` (:class:`FileMarks` of the row, against this copy) adds the
+    "AI marks" legend first and colours the marked places; with no table
+    picked yet, a database opens on its first marked table.
+    """
     if file is None or not file.exists():
         return [
             (
@@ -1726,22 +2254,54 @@ def content_sections_for_file(
                 ),
             )
         ]
-    preview, pending = preview_for(file, state.table, notify)
+    table = state.table
+    if marks and table is None:
+        table = marks.first_table()
+    want = marks.want_rows(table) if marks and table else ()
+    preview, pending = preview_for(file, table, notify, want)
     if pending or preview is None:
         return [("", Text("Reading the file…", style=f"italic {_c('muted')}"))]
+    if state.table is None and table is not None and preview.table == table:
+        # The first marked table stays picked ({ } and clicks start there).
+        state.table = table
     sections: list[Section] = []
+    if marks:
+        legend = marks.legend(marks.status(file, notify))
+        if legend is not None:
+            sections.append(("AI marks", legend))
     if preview.kind == "sqlite" and preview.tables:
-        sections.append(("", table_list(preview)))
+        sections.append(("", table_list(preview, marks=marks)))
         sections.append(("", Text(HINT_TABLES, style=_c("dim"))))
         sections.append(("", _facts_line(file, preview, label)))
+        if marks and marks.marked_rows(preview, SHOWN_ROWS)[0]:
+            sections.append(("Marked rows", MarkedRows(preview, marks, SHOWN_ROWS)))
         shown = len(preview.rows)
         total = next((t.rows for t in preview.tables if t.name == preview.table), None)
         heading = f"{preview.table} · {shown if total is None else f'{shown} of {total:,}'} rows"
-        sections.append((heading, PreviewRenderable(preview)))
+        sections.append((heading, PreviewRenderable(preview, marks=marks)))
         return sections
     sections.append(("", _facts_line(file, preview, label)))
-    sections.append(("", PreviewRenderable(preview)))
+    sections.append(("", PreviewRenderable(preview, marks=marks)))
     return sections
+
+
+def table_list_line(sections: list[Section], line: int, lines_of) -> int | None:
+    """Body line ``line`` of a Content tab as a line of its table list
+    (``None``: not on it). ``lines_of(sections)`` gives the rendered height
+    of the sections above the list (the Inspector's width).
+    """
+    index = next(
+        (i for i, (_h, body) in enumerate(sections) if isinstance(body, TableList)),
+        None,
+    )
+    if index is None:
+        return None
+    if index == 0:
+        return line
+    above = lines_of(sections[:index]) + 1  # the blank line between sections
+    if sections[index][0]:
+        above += 1
+    return line - above if line >= above else None
 
 
 def content_label(path: str) -> str:
@@ -1753,7 +2313,17 @@ def content_label(path: str) -> str:
     return f"v{v.number} {_when(v.when)}" + (" (newest)" if v is versions[-1] else "")
 
 
-def content_sections(path: str, notify=None) -> list[Section]:
+def content_version(path: str) -> Version | None:
+    """The live version the Content tab shows (the selected one)."""
+    versions = live_versions(path)
+    if not versions:
+        return None
+    return versions[_selected_index(versions, state_for(path))]
+
+
+def content_sections(
+    path: str, notify=None, marks: FileMarks | None = None
+) -> list[Section]:
     """The Content tab of a watched file: the selected version's copy."""
     versions = live_versions(path)
     if not versions:
@@ -1766,7 +2336,9 @@ def content_sections(path: str, notify=None) -> list[Section]:
         return [("", msg)]
     state = state_for(path)
     v = versions[_selected_index(versions, state)]
-    sections = content_sections_for_file(v.file, state, content_label(path), notify)
+    sections = content_sections_for_file(
+        v.file, state, content_label(path), notify, marks=marks
+    )
     needles = _privacy_needles(path, v.name)
     if not needles:
         return sections
@@ -1976,15 +2548,31 @@ def review_diff_body(
     return None
 
 
-def review_content_sections(
-    scope: str | None, path: str, kind: str, notify=None
-) -> list[Section] | None:
+def review_copy(scope: str | None, path: str, kind: str | None) -> cm.LocalCopy | None:
+    """The run copy a review row's Content tab shows (its *before* copy for
+    a deleted file, else its *after* copy).
+    """
     before, after = run_copies(scope, path)
     file = before if kind == "deleted" else after
     if file is None:
         return None
-    label = "before the run" if file is before else "after the run"
-    return content_sections_for_file(file, state_for(f"{scope}|{path}"), label, notify)
+    role = "before" if file is before else "after"
+    return cm.LocalCopy(file, "run", role, label=f"{role} the run", scope=scope)
+
+
+def review_content_sections(
+    scope: str | None,
+    path: str,
+    kind: str,
+    notify=None,
+    marks: FileMarks | None = None,
+) -> list[Section] | None:
+    copy = review_copy(scope, path, kind)
+    if copy is None:
+        return None
+    return content_sections_for_file(
+        copy.file, state_for(f"{scope}|{path}"), copy.label, notify, marks=marks
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2369,32 +2957,50 @@ def zoom_versions(path: str) -> tuple[str, Any] | None:
 
 
 def zoom_content(
-    key: str, file: Path | None, label: str = ""
+    key: str, file: Path | None, label: str = "", marks: FileMarks | None = None
 ) -> tuple[str, Any, bool] | None:
     if file is None or not file.exists():
         return None
-    preview = fi.preview_file(file, state_for(key).table, row_limit=fi.PREVIEW_ROWS)
+    name = state_for(key).table
+    want = marks.want_rows(name) if marks and name else ()
+    preview = fi.preview_file(file, name, row_limit=fi.PREVIEW_ROWS, want_rows=want)
     if preview.kind == "text":
         preview.lines = preview.lines[: fi.PREVIEW_LINES]
     title = f"{file.name} · {label}" if label else file.name
     if preview.kind == "sqlite" and preview.table:
         title += f" · {preview.table}"
-        table, _hidden = _rows_table(preview.columns, preview.rows, 10_000, True)
+        shown = len(preview.rows)
+        row_marks = marks.row_marks(preview, shown) if marks else None
+        table, _hidden = _rows_table(
+            preview.columns, preview.rows, 10_000, True, row_marks
+        )
+        extra = marked_rows_section(preview, marks, 10_000, shown)
+        if extra is not None:
+            head = Text("Marked rows", style=f"bold {_c('muted')}")
+            return title, Group(head, extra, Text(""), table), True
         return title, table, True
-    return title, PreviewRenderable(preview, full=True), False
+    return title, PreviewRenderable(preview, full=True, marks=marks), False
 
 
-def zoom_database(key: str, file: Path | None, label: str = "") -> Any:
+def zoom_database(
+    key: str, file: Path | None, label: str = "", marks: FileMarks | None = None
+) -> Any:
     """``z`` on the Content tab of an SQLite file: the database browser
-    (a ``DbBrowserModal``; ``None`` for any other file). ``key`` is the Content tab's state key;
-    the browser starts on the table the tab shows.
+    (a ``DbBrowserModal``; ``None`` for any other file). ``key`` is the
+    Content tab's state key; the browser starts on the table the tab shows
+    and gets the row's marks inside the database.
     """
     if file is None or not file.exists() or fi.detect_kind(file) != "sqlite":
         return None
     from sandroid.tui.modals.db_browser_modal import DbBrowserModal
 
     title = f"{file.name} · {label}" if label else file.name
-    return DbBrowserModal(file, title, state_for(key).table)
+    return DbBrowserModal(
+        file,
+        title,
+        state_for(key).table,
+        marks=marks.table_marks() if marks else (),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2410,7 +3016,12 @@ def quicklook_label(path: str) -> str:
     return f"quick look {_when(when)}" if when is not None else "quick look"
 
 
-def quicklook_sections(path: str, notify=None, pulling: bool = False) -> list[Section]:
+def quicklook_sections(
+    path: str,
+    notify=None,
+    pulling: bool = False,
+    marks: FileMarks | None = None,
+) -> list[Section]:
     """The Content tab of a file nobody watches: its quick-look copy."""
     from sandroid.core import watchlist_store
 
@@ -2435,7 +3046,7 @@ def quicklook_sections(path: str, notify=None, pulling: bool = False) -> list[Se
     label = quicklook_label(path)
     return [
         *status,
-        *content_sections_for_file(file, state_for(path), label, notify),
+        *content_sections_for_file(file, state_for(path), label, notify, marks=marks),
         ("", note),
     ]
 
@@ -2623,24 +3234,34 @@ class InspectZoomModal(ForensicModal[None]):
 
 __all__ = [
     "DiffRenderable",
+    "FileMarks",
     "InspectState",
     "InspectZoomModal",
+    "MarkFound",
+    "MarkedRows",
     "PreviewRenderable",
+    "RowMarks",
+    "TableList",
     "Version",
     "change_text",
     "clear_caches",
     "content_file",
     "content_sections",
+    "content_version",
     "load_versions",
+    "marked_rows_section",
     "quicklook_label",
     "quicklook_sections",
     "review_content_sections",
+    "review_copy",
     "review_diff_body",
     "select_table_row",
     "select_version_row",
     "state_for",
     "step_table",
     "step_version",
+    "table_list",
+    "table_list_line",
     "toggle_base",
     "value_text",
     "version_summary",

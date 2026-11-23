@@ -1066,6 +1066,11 @@ def _quicklook_copy(path: str) -> LocalCopy | None:
     )
 
 
+def quicklook_copy(path: str) -> LocalCopy | None:
+    """The quick-look copy of *path* (``None``: none was taken)."""
+    return _quicklook_copy(path)
+
+
 def local_copy(
     path: str, scope: str | None = None, version: str | int | None = None
 ) -> LocalCopy | None:
@@ -1501,6 +1506,7 @@ __all__ = [
     "parse_json_path",
     "path_matches",
     "query_spans",
+    "quicklook_copy",
     "resolve_file",
     "resolve_network",
     "scan_json",

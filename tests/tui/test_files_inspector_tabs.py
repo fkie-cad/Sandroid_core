@@ -15,7 +15,7 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
-from rich.console import Console
+from rich.console import Console, Group
 from rich.text import Text
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "core"))
@@ -1463,3 +1463,384 @@ async def test_back_to_live_refreshes_the_open_inspector(tmp_path, monkeypatch):
         assert "Diff" not in tabs
         text = _sections_text(tabs["Versions"], 90)
         assert text.startswith("In 1 recording: 10:38")
+
+
+# ---------------------------------------------------------------------------
+# AI content marks: Content tab, ' stepping, database browser
+# ---------------------------------------------------------------------------
+
+APPDB = f"/data/data/{PKG}/databases/app.db"
+
+
+def _app_db(path: Path, users: int = 150) -> Path:
+    """``users`` (the largest table, keyed by id) and ``notes`` (rowid)."""
+    import sqlite3
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, name TEXT);"
+        "CREATE TABLE notes (body TEXT);"
+    )
+    con.executemany(
+        "INSERT INTO users VALUES (?, ?, ?)",
+        [(i, f"user{i}@example.com", f"name {i}") for i in range(1, users + 1)],
+    )
+    con.executemany("INSERT INTO notes VALUES (?)", [(f"note {i}",) for i in range(5)])
+    con.commit()
+    con.close()
+    return path
+
+
+def _placed(anchor: dict, reason: str = "", slot: int = 1, copy=None):
+    from sandroid.services.content_marks import PlacedMark
+
+    return PlacedMark(anchor, reason, slot=slot, role=f"highlight_{slot}", copy=copy)
+
+
+def _db_marks() -> list:
+    return [
+        _placed({"table": "notes"}, "notes table"),
+        _placed({"table": "users", "column": "email"}, "emails", slot=2),
+        _placed({"table": "users", "row": {"pk": {"id": 3}}}, "row three"),
+        _placed(
+            {"table": "users", "column": "name", "row": {"pk": {"id": 5}}}, "a name"
+        ),
+        _placed({"table": "users", "row": {"pk": {"id": 120}}}, "far row"),
+        _placed({"table": "users", "row": {"pk": {"id": 999}}}, "gone"),
+    ]
+
+
+def _ai_marked(renderable, width: int = 100) -> list[tuple[str, object]]:
+    """``(text, ai_mark_id)`` of every drawn segment carrying an AI mark."""
+    console = Console(file=StringIO(), width=width)
+    out = []
+    for line in console.render_lines(renderable, console.options, pad=False):
+        for seg in line:
+            meta = seg.style.meta if seg.style is not None else None
+            if meta and "ai_mark" in meta and seg.text.strip():
+                out.append((seg.text.strip(), meta.get("ai_mark_id")))
+    return out
+
+
+def test_content_marks_on_a_database(tmp_path):
+    db = _app_db(tmp_path / "app.db")
+    marks = fins.FileMarks(_db_marks())
+    state = fins.InspectState()
+    sections = fins.content_sections_for_file(db, state, "v1", marks=marks)
+    # No table picked: the first marked table opens (users is the largest).
+    assert state.table == "notes"
+    assert sections[0][0] == "AI marks"
+    legend = sections[0][1].plain
+    assert "table notes · 5 rows · notes table" in legend
+    assert "table users column email · emails" in legend
+    assert (
+        "table users row id=3 · id=3, email=user3@example.com, name=name 3 · row three"
+    ) in legend
+    assert "table users column name row id=5 · name 5 · a name" in legend
+    assert "table users row id=999 · not found in this copy · gone" in legend
+    assert legend.endswith("1 mark not found in this copy")
+    listing = next(b for _h, b in sections if isinstance(b, fins.TableList))
+    lines = _render(listing, 80).splitlines()
+    assert "1 marked" in lines[0]
+    assert lines[0].startswith("notes")
+    assert "5 marked" in lines[1]
+    assert lines[1].startswith("users")
+    texts = dict(_ai_marked(listing))
+    assert texts["notes"] == 0  # the shown table's own mark: its name
+    assert "5 marked" in texts  # a table not shown: its marks start here
+
+    state.table = "users"
+    sections = fins.content_sections_for_file(db, state, "v1", marks=marks)
+    headings = [h for h, _b in sections]
+    assert headings[0] == "AI marks"
+    assert "Marked rows" in headings
+    assert headings.index("Marked rows") < headings.index("users · 150 of 150 rows")
+    extra = dict(sections)["Marked rows"]
+    text = _render(extra, 100)
+    assert "row 120 of 150" in text
+    assert "user120@example.com" in text
+    assert "row 3 " not in text  # shown in the grid already
+    assert {i for _t, i in _ai_marked(extra)} == {4}
+    grid = sections[-1][1]
+    marked = _ai_marked(grid)
+    by_text = dict(marked)
+    assert by_text["email"] == 1  # the column's header
+    assert by_text["user3@example.com"] == by_text["name 3"] == 2  # the row
+    assert by_text["name 5"] == 3  # one cell
+    assert "user5@example.com" not in by_text
+    assert "user120@example.com" not in by_text  # past the shown rows
+
+
+def test_preview_cache_keys_on_the_marked_rows(tmp_path):
+    db = _app_db(tmp_path / "app.db")
+    far, _ = fins.preview_for(db, "users", None, [{"pk": {"id": 120}}])
+    plain, _ = fins.preview_for(db, "users", None, [])
+    assert [p for _i, p, _v in far.marked_rows] == [119]
+    assert plain.marked_rows == []
+    assert far is not plain
+
+
+def test_content_marks_in_json_prefs_and_text(tmp_path):
+    from sandroid.services import content_marks as cm
+
+    js = tmp_path / "state.json"
+    js.write_text(
+        json.dumps({"user": {"email": "a@b.example", "tags": ["x", "y"]}, "n": 1}),
+        encoding="utf-8",
+    )
+    marks = fins.FileMarks(
+        [
+            _placed({"json": "$.user.email"}, "mail"),
+            _placed({"json": "$.user.tags[1]"}, "tag"),
+            _placed({"json": "$.missing"}, "nope"),
+        ]
+    )
+    sections = fins.content_sections_for_file(js, fins.InspectState(), "", marks=marks)
+    legend = sections[0][1].plain
+    assert 'field $.user.email · "a@b.example" · mail' in legend
+    assert "field $.missing · not found in this copy · nope" in legend
+    by_id: dict = {}
+    for text, mark_id in _ai_marked(sections[-1][1]):
+        by_id.setdefault(mark_id, []).append(text)
+    assert "email" in by_id[0]
+    assert "a@b.example" in by_id[0]
+    assert "[1]" in by_id[1]
+    assert "y" in by_id[1]
+    assert 2 not in by_id
+
+    prefs = tmp_path / "prefs.xml"
+    prefs.write_text(PREFS_NEW, encoding="utf-8")
+    marks = fins.FileMarks([_placed({"key": "consent_state"}, "consent")])
+    sections = fins.content_sections_for_file(
+        prefs, fins.InspectState(), "", marks=marks
+    )
+    assert "key consent_state · granted · consent" in sections[0][1].plain
+    assert {t for t, _i in _ai_marked(sections[-1][1])} >= {"consent_state", "granted"}
+
+    txt = tmp_path / "log.txt"
+    txt.write_text(
+        "\n".join(f"line {i} token{i}" for i in range(1, 11)), encoding="utf-8"
+    )
+    copy = cm.LocalCopy(
+        txt, "version", version="v002_10-42-07", pulled_at="x", label="v2 10:42:07"
+    )
+    older = {"source": "version", "version": "v001_10-40-00", "label": "v1 10:40:00"}
+    marks = fins.FileMarks(
+        [
+            _placed({"lines": [2, 3]}, "two lines", copy=copy.info()),
+            _placed({"text": "token7"}, "a token", copy=copy.info()),
+            _placed({"lines": [5, 6]}, "old lines", copy=older),
+        ],
+        copy,
+    )
+    assert len(marks.items) == 2
+    assert len(marks.elsewhere) == 1
+    sections = fins.content_sections_for_file(txt, fins.InspectState(), "", marks=marks)
+    legend = sections[0][1].plain
+    assert "lines 2 to 3 · line 2 token2 / line 3 token3 · two lines" in legend
+    assert "lines 5 to 6 · marked on v1 10:40:00 · old lines" in legend
+    drawn = _ai_marked(sections[-1][1])
+    assert ("line 2 token2", 0) in drawn
+    assert ("line 3 token3", 0) in drawn
+    assert ("token7", 1) in drawn
+    assert not any("line 5" in t for t, _i in drawn)
+
+
+def test_legend_caps_its_lines_and_never_wraps(tmp_path):
+    db = _app_db(tmp_path / "app.db", users=30)
+    marks = fins.FileMarks(
+        [
+            _placed({"table": "users", "row": {"pk": {"id": i}}}, "r" * 200)
+            for i in range(1, 16)
+        ]
+    )
+    legend = marks.legend(marks.status(db))
+    lines = legend.plain.splitlines()
+    assert len(lines) == fins.LEGEND_LINES + 1
+    assert lines[-1] == "and 3 more"
+    # Drawn the way the Inspector draws a section (in a Group): one line each.
+    console = Console(file=StringIO(), width=60)
+    drawn = console.render_lines(Group(legend), console.options, pad=False)
+    assert len(drawn) == len(lines)
+
+
+def test_table_list_line_counts_the_legend_above_it():
+    listing = fins.TableList.grid()
+    sections = [("AI marks", Text("a\nb")), ("", listing), ("", Text("hint"))]
+    # Heading + 2 legend lines = 3 rendered lines, then one blank line.
+    assert fins.table_list_line(sections, 4, lambda above: 3) == 0
+    assert fins.table_list_line(sections, 6, lambda above: 3) == 2
+    assert fins.table_list_line(sections, 2, lambda above: 3) is None
+    assert fins.table_list_line([("", listing)], 2, lambda above: 0) == 2
+    assert fins.table_list_line([("", Text("x"))], 2, lambda above: 0) is None
+
+
+@pytest.fixture
+def mark_store(monkeypatch):
+    from sandroid.ai import results
+    from sandroid.services import row_highlights
+
+    monkeypatch.setattr(results, "session_root", lambda: None)
+    row_highlights.reset_for_tests()
+    yield row_highlights.get_row_highlights()
+    row_highlights.reset_for_tests()
+
+
+async def test_marks_in_the_files_inspector_and_the_database_browser(
+    tmp_path, mark_store
+):
+    from textual.widgets import DataTable, OptionList
+
+    from sandroid.services.content_marks import make_mark
+    from sandroid.tui.app import SandroidTUI
+    from sandroid.tui.modals.db_browser_modal import DbBrowserModal
+    from sandroid.tui.widgets.highlight_bar import canonical_key
+    from sandroid.tui.widgets.lens_shell import Inspector
+
+    db = _app_db(tmp_path / "src" / "app.db")
+    when = _minutes_ago(2)
+    _add_version(APPDB, when, {"app.db": db}, record=_record(db, when, "manual"))
+    key = canonical_key(APPDB)
+    hs = mark_store.create("files", "accounts", reasons={key: "user data"})
+    mark_store.apply_marks(
+        hs.id, {key: [make_mark(p.anchor, p.reason) for p in _db_marks()]}
+    )
+    get_forensic_service().add_spotlight_file(APPDB)
+    app = SandroidTUI()
+    async with app.run_test(size=(160, 45)) as pilot:
+        ms = await boot(app, pilot)
+        await pilot.press("3")
+        await settle(pilot)
+        panel = ms.lens_widget("files")
+        panel.refresh_rows()
+        panel.table.focus()
+        await settle(pilot)
+        assert panel.current_row().key == APPDB
+        await pilot.press("enter")
+        await until(pilot, lambda: ms.inspector_is_open)
+        content = ms.inspector_content
+        assert content.marked_tabs == {"Content": 1}
+        assert "' next mark" in content.footer
+        tabs = dict(content.tabs)
+        summary = _sections_text(tabs["Summary"], 120)
+        assert "marks: table notes, table users column email" in summary
+        assert tabs["Content"][0][0] == "AI marks"
+        inspector = ms.query_one("#inspector", Inspector)
+        assert inspector.tab_name == "Summary"
+        # ' goes to the Content tab's first mark, then mark by mark.
+        await pilot.press("apostrophe")
+        await settle(pilot)
+        assert inspector.tab_name == "Content"
+        assert inspector._mark_pos == 0
+        assert len(inspector.mark_lines()) == 2  # notes: name; users: "5 marked"
+        await pilot.press("apostrophe")
+        await settle(pilot)
+        assert inspector._mark_pos == 1
+        # } to users: the grid's marks join (header, row, cell; Marked rows).
+        await pilot.press("right_curly_bracket")
+        await settle(pilot)
+        assert fins.state_for(APPDB).table == "users"
+        tabs = dict(ms.inspector_content.tabs)
+        assert "Marked rows" in [h for h, _b in tabs["Content"]]
+        assert len(inspector.mark_lines()) >= 5
+        # A click on a table line still picks that table below the legend
+        # (heading, 6 marks, "1 mark not found", a blank line: line 9).
+        row = panel.current_row()
+        assert not panel._inspect_click(row, "Content", 3)  # on the legend
+        assert panel._inspect_click(row, "Content", 9)
+        assert fins.state_for(APPDB).table == "notes"
+        assert panel._inspect_click(row, "Content", 10)
+        assert fins.state_for(APPDB).table == "users"
+
+        # z: the database browser with the marks.
+        await pilot.press("z")
+        await until(pilot, lambda: isinstance(app.screen, DbBrowserModal))
+        browser = app.screen
+        await until(pilot, lambda: browser._browser is not None)
+        assert browser._table == "users"
+        assert len(browser._mark_hits) == 5
+        assert browser._marks_missing == 1
+        head = str(browser.query_one("#dbb-head").content)
+        assert "5 AI marks, n steps through them" in head
+        assert "1 not found" in head
+        prompts = [
+            str(o.prompt) for o in browser.query_one("#dbb-tables", OptionList).options
+        ]
+        assert "1 marked" in prompts[0]
+        assert "4 marked" in prompts[1]
+        cols, rows, cells = browser._table_marks()
+        # One highlight set: every mark takes its slot (1).
+        assert cols == {1: 1}
+        assert rows == {2: 1, 119: 1}
+        assert cells == {(4, 2): 1}
+        grid = browser.query_one("#dbb-grid", DataTable)
+        assert grid.ordered_columns[1].label.style.bgcolor is not None
+        # The row number of a marked row in its colour, others dim.
+        assert str(grid.ordered_rows[2].label.style).startswith("bold")
+        assert not str(grid.ordered_rows[3].label.style).startswith("bold")
+        await pilot.press("n")  # the first mark at or after users
+        await settle(pilot)
+        assert browser._mark_index == 1
+        head = str(browser.query_one("#dbb-head").content)
+        assert "AI mark 2 of 5 · emails" in head
+        await pilot.press("n")
+        await settle(pilot)
+        assert grid.cursor_coordinate.row == 2
+        await pilot.press("n", "n")
+        await settle(pilot)
+        assert browser._mark_index == 4
+        assert browser._offset == 0
+        assert grid.cursor_coordinate.row == 119
+        await pilot.press("n")  # wraps to the notes table
+        await settle(pilot)
+        assert browser._table == "notes"
+        await pilot.press("N")
+        await settle(pilot)
+        assert browser._table == "users"
+        assert browser._mark_index == 4
+
+        # With a search active n / N step the matches; Esc ends the search.
+        browser._start_search("user7@")
+        await until(pilot, lambda: browser._searching is None and browser._hits)
+        await pilot.press("n")
+        await settle(pilot)
+        assert browser._mark_index == 4
+        assert "match" in str(browser.query_one("#dbb-head").content)
+        await pilot.press("escape")
+        await settle(pilot)
+        assert app.screen is browser
+        assert browser._needle == ""
+        await pilot.press("n")
+        await settle(pilot)
+        assert browser._mark_index == 0
+        await pilot.press("escape")
+        await until(pilot, lambda: app.screen is ms)
+
+
+def test_marks_on_the_quick_look_copy(tmp_path):
+    """The AI's read of an unwatched database is its quick-look copy: the
+    Content tab draws the marks there like on any copy.
+    """
+    from sandroid.services import content_marks as cm
+
+    db = _app_db(tmp_path / "src" / "app.db", users=10)
+    staging = store.quicklook_staging(APPDB)
+    shutil.copyfile(db, staging / "app.db")
+    store.keep_quicklook(
+        APPDB, staging, {"pulled_at": _minutes_ago(1).isoformat(), "trigger": "ai"}
+    )
+    copy = cm.quicklook_copy(APPDB)
+    assert copy is not None
+    assert copy.source == "quicklook"
+    assert cm.local_copy(APPDB) == copy  # what the AI resolved its marks on
+    marks = fins.FileMarks(
+        [_placed({"table": "users", "column": "email", "row": {"pk": {"id": 2}}})],
+        copy,
+    )
+    sections = fins.quicklook_sections(APPDB, marks=marks)
+    assert sections[0][0] == "AI marks"
+    assert "table users column email row id=2 · user2@example.com" in (
+        sections[0][1].plain
+    )
+    assert ("user2@example.com", 0) in _ai_marked(sections[-2][1])
