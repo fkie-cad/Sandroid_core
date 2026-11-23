@@ -196,6 +196,29 @@ lens focused:
   Intercept's own *Anti-Analysis Bypass* hook group and the ``b`` categories
   exclude each other: starting one while the other is on is refused.
 
+Below the live state the lens has foldable sections (``z`` folds, ``/``
+filters, ``Enter`` inspects): IDENTITY, PERMISSIONS, EXPOSURE, MANIFEST &
+NETWORK, TRACKERS & SDKs, **PRIVACY (static)**, DATA and SUSPECTED DEFENCES.
+**PRIVACY (static)** is Dexray Insight's draft Data safety label from the last
+static analysis (``a``), grouped by Play category: per data type the *static*
+word says what the app **may** collect (``SDK documents it``: a bundled SDK
+documents collecting it; ``code can access``: the app or an SDK contains code
+that can read it; ``possible``: only a permission points to it; ``off in
+manifest``), *via* names the code (SDK, app, library or ``unattributed``) with
+its call sites and permissions, and *conf.* the confidence that the code or
+SDK can access the type. The *seen* column is the **does** side, from the
+privacy scan in this session: ``sent to <recipient>``, ``sent, first party``,
+``stored on device``, ``not seen``, ``no profile value`` (the identity profile
+seeds nothing of that type) or ``profile off``. A type seen at runtime that
+static analysis did not find is listed as ``not found``. Consent (TCF/GPP
+keys, consent SDKs, consent calls) and the findings come last; permission-only
+types are folded into ``+N``. ``Enter`` shows the call sites, permissions,
+SDK documentation, runtime hits, possible sharing and references. Static
+results never say that data leaves the device. A Dexray Insight without the
+privacy layer, or a run with it switched off, says ``privacy not analysed``
+(never ``0``). The report has a matching section, "What the app may collect
+(static)", and the AI tool ``get_static_privacy`` reads the same summary.
+
 .. warning::
 
    The bypass suite is **EXPERIMENTAL**. SSL unpinning covers Java/Conscrypt/
@@ -940,7 +963,9 @@ pick a hit, ``J`` jumps to it in the Network, Files or Timeline lens) and
 apply. A hit in the privacy scan's own copy of a file reads ``quick look``
 (it is the file's quick-look copy, not a version; ``J`` opens its Content
 tab). In the Network lens ``!`` shows only the flows that carry a profile
-value.
+value. The App lens's PRIVACY (static) section joins these findings with the
+static analysis: its *seen* column says per data type whether a profile value
+of that type was sent or stored by the spotlight app.
 
 The scan runs automatically by default (``identity.scan = "auto"``): every
 flow and every file the monitor sees written (see the Files lens above;
@@ -983,7 +1008,10 @@ Key                 Action
 ``a``               Static analysis of the spotlight APK (Dexray-Insight); the
                     dialog picks the profile (``p``: privacy or generic) and
                     switches trackers (``t``), security analysis (``s``) and
-                    verbose output (``v``); the last choice is remembered
+                    verbose output (``v``); the last choice is remembered.
+                    With a Dexray Insight that has the privacy layer, both
+                    profiles also fill the App lens's PRIVACY (static)
+                    section and write a ``static/insight`` timeline line
 ``m``               Dexray-Intercept malware monitor
 ``d``               Dump memory (Fridump)
 ``b`` / ``O``       Objection shell / resume objection session

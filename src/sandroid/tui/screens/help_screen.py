@@ -380,6 +380,16 @@ _CHAT_PREFIX = "AI chat "
 #: A note in the detail pane under a section's keys (what the view shows,
 #: not keys). Plain words, from the view's owner.
 _SECTION_NOTES: dict[str, str] = {
+    "App lens": (
+        "PRIVACY (static) is the draft Data safety label from the last static "
+        "analysis (a): per data type what the code can access or what a "
+        "bundled SDK documents, the call sites and SDKs, the consent "
+        "mechanisms and findings. The seen column adds what the privacy scan "
+        "observed: sent to a recipient, stored on device, not seen, no "
+        "profile value or profile off. Static words say what the app may "
+        "collect, never what it does. Without the privacy layer in Dexray "
+        "Insight it says privacy not analysed."
+    ),
     "Network lens": (
         "Columns: Time, App (which app sent the flow), Recipient, Request, "
         "Identity, Status (says TLS failed, or plain for a flow sent without "
