@@ -726,6 +726,84 @@ async def test_clicking_a_section_header_band_folds_and_unfolds_it(fake):
         assert not perms.folded
 
 
+def _scroll_slack(ms) -> int:
+    """Rows of the App lens's scroll range beyond its content (should be 0)."""
+    from textual.containers import VerticalScroll
+
+    scroll = ms.query_one("#spotlight-scroll", VerticalScroll)
+    sections = _sections(ms)
+    content = (
+        ms.query_one("#spotlight-body").outer_size.height
+        + sum(s.outer_size.height + s.styles.margin.top for s in sections.sections())
+        + sections.styles.padding.bottom
+    )
+    return scroll.virtual_size.height - content
+
+
+async def _end_gap(ms, pilot) -> int:
+    """Empty rows under the last section once scrolled to the end."""
+    from textual.containers import VerticalScroll
+
+    scroll = ms.query_one("#spotlight-scroll", VerticalScroll)
+    scroll.scroll_end(animate=False)
+    await settle(pilot)
+    last = _sections(ms).sections()[-1]
+    padding = _sections(ms).styles.padding.bottom
+    return scroll.region.bottom - last.region.bottom - padding
+
+
+async def test_folding_shrinks_the_scroll_range_with_a_tall_section_open(fake):
+    """A section capped by its 60vh max-height (many rows) stays open while
+    others fold: the scroll range must end at the last section, not run on
+    by the capped section's uncapped row count (empty rows at the end).
+    """
+    FakeService.extra_ops = [
+        AppOpEntry(f"OP_{i}", mode="allow", last_access="+1m", last_access_ago_s=60)
+        for i in range(30)
+    ]
+    app = _app()
+    async with app.run_test(size=(100, 30)) as pilot:
+        ms = await boot(app, pilot)
+        sections = _sections(ms)
+        await until(pilot, lambda: _loaded(sections))
+        await settle(pilot)
+        perms = sections.section("permissions")
+        assert perms.virtual_size.height > perms.size.height  # capped
+        for section_id in ("identity", "exposure", "manifest"):
+            section = sections.section(section_id)
+            section.focus()
+            await settle(pilot)
+            await pilot.press("z")
+            await settle(pilot)
+            assert section.folded
+            assert _scroll_slack(ms) == 0, section_id
+        assert await _end_gap(ms, pilot) == 0
+        assert perms.outer_size.height == 18  # still capped at 60vh of 30
+        # the capped section keeps its rows and its cursor
+        perms.focus()
+        await settle(pilot)
+        row = perms.cursor_row
+        await pilot.press("down")
+        await settle(pilot)
+        assert perms.cursor_row > row
+        # resizing does not bring the empty rows back
+        for size in ((80, 24), (120, 40), (100, 30)):
+            await pilot.resize_terminal(*size)
+            await settle(pilot)
+            assert _scroll_slack(ms) == 0, size
+            assert await _end_gap(ms, pilot) == 0, size
+        # unfolding grows the range again, still without slack
+        identity = sections.section("identity")
+        identity.focus()
+        await settle(pilot)
+        await pilot.press("z")
+        await settle(pilot)
+        assert not identity.folded
+        assert identity.size.height > 3
+        assert _scroll_slack(ms) == 0
+        assert await _end_gap(ms, pilot) == 0
+
+
 async def test_slash_filters_rows_across_sections_and_esc_clears(fake):
     app = _app()
     async with app.run_test(size=(160, 45)) as pilot:

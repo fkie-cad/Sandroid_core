@@ -2051,6 +2051,23 @@ class LensSection(DataTable):
                 self.move_cursor(row=index, animate=False)
                 break
 
+    def get_content_height(self, container: Any, viewport: Any, width: int) -> int:
+        """The row height, already cut to the ``max-height`` (60vh).
+
+        Textual drops a non-cell ``max-height`` when an auto-height parent
+        measures its children (container height 0), so ``AppLensSections``
+        counted a capped section at its full row count and the lens scrolled
+        on into empty rows after the last section (seen once others folded).
+        """
+        height = super().get_content_height(container, viewport, width)
+        max_height = self.styles.max_height
+        if max_height is None or max_height.is_cells:
+            return height  # cells (folded: 1) are applied by Textual anyway
+        cap = max_height.resolve(container, viewport) - self.styles.gutter.height
+        if self.show_horizontal_scrollbar:
+            cap -= self.styles.scrollbar_size_horizontal
+        return max(0, min(height, int(cap)))
+
     def set_folded(self, folded: bool) -> None:
         self.folded = folded
         self.set_class(folded, "-folded")
