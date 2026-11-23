@@ -1238,6 +1238,8 @@ class Inspector(Vertical):
 _ALNUM = re.compile(r"[0-9A-Za-z]")
 _MARKUP = re.compile(r"\[/?[^\]]*\]")
 _ADB_RAW = re.compile(r"ADB command (?:warning|info) \(.*\):\s*")
+#: The activity log's fold note on a repeated warning (activity_log.py).
+_FOLD_SUFFIX = re.compile(r"\s*\[dim\]\(\+\d+ more like this[^\[]*\)\[/dim\]\s*$")
 
 
 def humanize_log_line(line: str) -> str:
@@ -1250,6 +1252,17 @@ def humanize_log_line(line: str) -> str:
     match = _ADB_RAW.search(line)
     if match is None:
         return line
+    # A repeated warning carries the log's fold note: keep it as markup
+    # outside the escaped, shortened stderr (it was cut and printed as
+    # "[dim](+4 more like this (` log has the command)").
+    fold = _FOLD_SUFFIX.search(line)
+    note = ""
+    if fold is not None:
+        note = " " + fold.group(0).strip()
+        line = line[: fold.start()]
+        match = _ADB_RAW.search(line)
+        if match is None:
+            return line + note
     # The command itself may contain "): " -- the stderr is what follows the
     # last one.
     head = line[: match.start()]
@@ -1260,7 +1273,7 @@ def humanize_log_line(line: str) -> str:
     # ..."): one prefix, not "adb: adb: error:".
     while detail.lower().startswith("adb: "):
         detail = detail[5:].lstrip() or "command failed"
-    return f"{head}adb: {escape(detail)} [dim](` log has the command)[/dim]"
+    return f"{head}adb: {escape(detail)} [dim](` log has the command)[/dim]{note}"
 
 
 def _first_rendered_line(renderable: Any) -> str:

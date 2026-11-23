@@ -1580,6 +1580,30 @@ def test_humanized_adb_line_has_one_adb_prefix() -> None:
     assert "adb: adb:" not in line
 
 
+def test_humanized_adb_line_keeps_the_fold_note_as_markup() -> None:
+    """The ticker showed "No such file or directory [dim](+4 more like this
+    (` log has the command)": the activity log's fold note was cut with the
+    stderr and escaped into literal text.
+    """
+    from rich.text import Text
+
+    from sandroid.tui.widgets.lens_shell import humanize_log_line
+
+    stderr = (
+        "adb: error: failed to stat remote object '/data/data/com.weather."
+        "Weather/shared_prefs/ALCrashTracker.xml.bak': No such file or directory"
+    )
+    line = humanize_log_line(
+        f"ADB command warning (-s emulator-5572 pull /data/x /tmp/x): {stderr}"
+        " [dim](+4 more like this in the last minute)[/dim]"
+    )
+    plain = Text.from_markup(line).plain
+    assert "[dim]" not in plain
+    assert plain.endswith(
+        "(` log has the command) (+4 more like this in the last minute)"
+    )
+
+
 async def test_recurring_errors_are_folded(monkeypatch) -> None:
     """M2: one error per network flow drowned the drawer and the ticker."""
     from sandroid.tui.widgets import ActivityLog
