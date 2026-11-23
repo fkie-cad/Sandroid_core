@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 from pilot_helpers import boot, settle, until
-from privacy_fakes import GLYPHS, file_hit, flow_hit, install
+from privacy_fakes import GLYPHS, contract_v22, file_hit, flow_hit, install
 
 from sandroid.services import static_privacy as sp
 from sandroid.services.app_info_service import (
@@ -2282,12 +2282,13 @@ async def test_privacy_section_says_not_analysed_with_insight_2_1_1(fake):
 
 
 async def test_privacy_section_pilot_real_insight(fake, monkeypatch, tmp_path):
-    """Real Dexray Insight output (exampleapp, trimmed, committed): record it,
-    read it back like the lens, show it, inspect a row.
+    """Real Dexray Insight output (Spin, a React Native app, trimmed and
+    committed): record it, read it back like the lens, show it, inspect the
+    coverage row, a row with bridge entry points and the consent row.
     """
     from sandroid.services import app_info_service as ais
 
-    results = json.loads((_FIXTURES / "privacy_exampleapp_real.json").read_text())
+    results = json.loads((_FIXTURES / "privacy_spin_real.json").read_text())
     monkeypatch.setattr(ais, "default_apk_cache_root", lambda: tmp_path / "cache")
     key = ais.record_insight_result(["a" * 64], results, package=PKG)
     assert key
@@ -2300,8 +2301,9 @@ async def test_privacy_section_pilot_real_insight(fake, monkeypatch, tmp_path):
     )
     static = ais.get_static_overview(PKG, cache=cache, allow_pull=False)
     summary = static.insight["privacy_analysis"]
-    assert summary["counts"]["rows"] == 4
+    assert summary["counts"]["rows"] == 5
     assert summary["truncated"] is False
+    assert summary["coverage"]["reduced_by"] == ["react_native"]
     assert sp.privacy_state(static) == ("analysed", "")
     FakeService.insight = static.insight
     install(monkeypatch, [])
@@ -2313,28 +2315,163 @@ async def test_privacy_section_pilot_real_insight(fake, monkeypatch, tmp_path):
         section = sections.section("privacy")
         band = _band(section)
         assert band.startswith(
-            "PRIVACY (static)   4 data types · 0 seen leaving · consent: no ads, "
-            "attribution or analytics SDK (Insight, cached)"
+            "PRIVACY (static)   5 data types · 1 code can access · coverage "
+            "reduced: React Native (JavaScript) code · 0 seen leaving · consent: "
+            "consent controls in the code, no consent SDK (Insight, cached)"
         )
         texts = _texts(section)
-        assert texts[0].startswith("APP ACTIVITY")
-        assert any("+3 permission-only data types" in t for t in texts)
-        assert not set(GLYPHS) & set("\n".join(texts) + band)
-        row = next(
-            r for r in section.rows_shown if r.key == "ds:actions_in_app.installed_apps"
+        assert texts[0].startswith("COVERAGE")
+        assert " ".join(texts[1].split()).startswith(
+            "coverage reduced React Native (JavaScript) code"
         )
-        assert row.text.startswith("Installed apps possible")
-        problems = [p for t in _inspector_texts(row) for p in _claims(t)]
+        assert any("+2 permission-only data types" in t for t in texts)
+        assert not set(GLYPHS) & set("\n".join(texts) + band)
+        rows = {r.key: r for r in section.rows_shown}
+        coverage = dict(rows["coverage"].evidence)
+        assert coverage["Coverage (static)"].plain == (
+            "React Native (JavaScript) code was not analysed; evidence in it "
+            "can be missing."
+        )
+        phone = rows["ds:personal.phone_number"]
+        problems = [p for t in _inspector_texts(phone) for p in _claims(t)]
+        consent = rows["consent:consent_controls_only"]
+        problems += [p for t in _inspector_texts(consent) for p in _claims(t)]
         assert not problems, problems
         section.focus()
         await settle(pilot)
-        section.move_cursor(row=section.rows_shown.index(row))
+        section.move_cursor(row=section.rows_shown.index(phone))
         await pilot.press("enter")
         await settle(pilot)
         evidence = dict(ms.inspector_content.tabs[0][1])
+        assert evidence["Coverage caveat"].plain == (
+            "Not analysed: React Native (JavaScript) code; evidence for this "
+            "type can be missing."
+        )
+        bridges = evidence["Bridge entry points (static)"].plain.splitlines()
+        assert bridges == [
+            "com.learnium.RNDeviceInfo.RNDeviceModule.getPhoneNumberSync · "
+            "callable from React Native (JavaScript) · the method name is in "
+            "the app's JavaScript bundle",
+            "com.facebook.reactnative.androidsdk.FBAppEventsLoggerModule."
+            "setUserData · callable from React Native (JavaScript) · the method "
+            "name is in the app's JavaScript bundle",
+        ]
+        reasons = evidence["Why these origins (static)"].plain.splitlines()
+        assert reasons[0] == (
+            "Stripe Android SDK (3DS2 + fraud signals): named by the SDK's "
+            "package prefix: package prefix com.stripe.android.stripe3ds2."
+        )
+        found = evidence["How the SDKs were found (static)"].plain
+        assert found.startswith("Stripe Android SDK (3DS2 + fraud signals): found by")
         sites = evidence["Call sites (static)"].plain.splitlines()
-        assert len(sites) == 5
-        assert sites[0].startswith("androidx · androidx.appcompat.widget.")
+        assert any("callable from React Native (JavaScript)" in s for s in sites)
+        section.move_cursor(row=section.rows_shown.index(consent))
+        await pilot.press("enter")
+        await settle(pilot)
+        evidence = dict(ms.inspector_content.tabs[0][1])
+        assert sp.CONSENT_DETAIL["consent_controls_only"] in (
+            evidence["Consent (static)"].plain
+        )
+        assert "FirebaseAnalytics.setAnalyticsCollectionEnabled" in (
+            evidence["Consent controls in the code"].plain
+        )
+
+
+def _v22_summary(**kw) -> dict:
+    section = json.loads((_FIXTURES / "privacy_section.json").read_text())
+    return sp.privacy_summary(contract_v22(section["privacy_analysis"], **kw))
+
+
+def test_privacy_insight_22_additions_in_the_lens() -> None:
+    data = build_privacy(_facts(_v22_summary()))
+    assert data.summary.startswith(
+        "12 data types · 5 SDK-documented · 3 code can access · coverage reduced: "
+        "heavy obfuscation, React Native (JavaScript) code · consent: consent "
+        "controls in the code, no consent SDK (Insight, cached)"
+    )
+    coverage = data.rows[0]
+    assert coverage.key == "coverage"
+    assert coverage.group == "Coverage"
+    assert [c.plain for c in coverage.cells[:2]] == ["coverage", "reduced"]
+    assert coverage.cells[4].plain.startswith("heavy obfuscation, React Native")
+    blocks = dict(coverage.evidence)
+    assert blocks["Coverage (static)"].plain.splitlines()[-1] == (
+        "17 calls that can only read the app's own data (its own accounts, "
+        "intents to itself) were left out."
+    )
+    rows = {r.key: r for r in data.rows}
+    photos = rows["ds:photo_video.photos"]
+    blocks = dict(photos.evidence)
+    headings = [h for h, _b in photos.evidence]
+    assert headings[:3] == ["Status", "Coverage caveat", "Call sites (static)"]
+    assert blocks["Coverage caveat"].plain.startswith("Not analysed: React Native")
+    assert blocks["Bridge entry points (static)"].plain == (
+        "com.imagepicker.ImagePickerModule.launchCamera · callable from Flutter "
+        "(Dart) · the method name was not found in the app's Dart code (libapp.so)"
+    )
+    assert blocks["Why these origins (static)"].plain == (
+        "com.imagepicker: named by its package (not a known SDK): package "
+        "com.imagepicker"
+    )
+    assert blocks["Evidence (static)"].plain.splitlines()[0].startswith(
+        sp.EVIDENCE_WORDS["user_mediated_intent"] + " · low · com.imagepicker"
+    )
+    ids = rows["ds:identifiers.other"]
+    blocks = dict(ids.evidence)
+    reasons = blocks["Why these origins (static)"].plain.splitlines()
+    assert "Adjust: named from the class's source-file name: source file " in (
+        "\n".join(reasons)
+    )
+    assert any(r.startswith("Braze: renamed class named by the SDK's") for r in reasons)
+    assert "Adjust: found by its package prefix" in (
+        blocks["How the SDKs were found (static)"].plain
+    )
+    assert blocks["How the SDKs were found (static)"].plain.count("(Reflection.java)")
+    contacts = dict(rows["ds:contacts.contacts"].evidence)
+    assert contacts["Why these origins (static)"].plain.startswith(
+        "app: renamed class that refers to the app's own classes or resources: "
+        "refers to com.example.scooter.invite.Invite"
+    )
+    consent = dict(rows["consent:consent_controls_only"].evidence)
+    assert sp.CONSENT_DETAIL["consent_controls_only"] in consent["Consent (static)"].plain
+    texts = [t for r in data.rows for t in _inspector_texts(r)]
+    problems = [p for t in texts for p in _claims(t)]
+    assert not problems, problems
+    assert not set(GLYPHS) & set("\n".join(texts) + data.summary)
+
+
+def test_privacy_without_the_additions_shows_no_new_blocks() -> None:
+    data = build_privacy(_facts(_privacy_summary()))
+    assert all(r.key != "coverage" for r in data.rows)
+    assert "coverage" not in data.summary
+    new = {
+        "Coverage caveat",
+        "Why these origins (static)",
+        "Bridge entry points (static)",
+        "How the SDKs were found (static)",
+    }
+    for row in [*data.rows, *data.hidden_rows]:
+        assert not new & {h for h, _b in row.evidence}
+
+
+def test_a_code_less_apk_never_reads_zero() -> None:
+    data = build_privacy(_facts(_v22_summary(no_dex=True)))
+    assert data.summary.startswith(
+        "no code analysed, 4 data types from the manifest only · consent:"
+    )
+    assert "partial" not in data.summary
+    coverage = data.rows[0]
+    assert coverage.key == "coverage"
+    assert coverage.cells[1].plain == "no code analysed"
+    assert dict(coverage.evidence)["Coverage (static)"].plain == (
+        sp.REDUCTION_DETAIL["no_dex"]
+    )
+    empty = build_privacy(_facts(_v22_summary(no_dex=True, rows=False)))
+    assert empty.summary.startswith("no code analysed, none from the manifest")
+    texts = [r.text for r in empty.rows]
+    assert texts[1].startswith("no code analysed: the APK has no DEX code")
+    assert not any("no data types found" in t for t in texts)
+    assert not re.search(r"\b0 data types\b", empty.summary)
 
 
 def test_observed_rows_are_never_folded_away() -> None:

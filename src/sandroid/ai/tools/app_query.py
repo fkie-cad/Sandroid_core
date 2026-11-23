@@ -299,7 +299,10 @@ def _static_for(pkg: str) -> tuple[Any, str]:
         "bundled SDKs document collecting, with call sites, SDKs, consent "
         "mechanisms and findings -- next to what the privacy scan saw at "
         "runtime. Static results say what the app may collect, never what it "
-        "does. Omit package_name to use the analyst's current spotlight app."
+        "does. coverage_caveats name code the analysis could not see "
+        "(JavaScript, Dart, other split parts, heavy obfuscation); "
+        "code_analysed false means only the manifest was analysed. Omit "
+        "package_name to use the analyst's current spotlight app."
     ),
     parameters={
         "type": "object",
@@ -321,9 +324,11 @@ def get_static_privacy(package_name: str | None = None) -> dict[str, Any]:
 
     Returns:
         ``{"analysed": True, "package", "insight_version",
-        "catalogue_version", "rows", "sdks", "consent", "findings",
-        "coverage", "disclaimer", "matched_by"}`` (``rows``: up to 5 call
-        sites each), or ``{"analysed": False, "state", "reason"}``.
+        "catalogue_version", "code_analysed", "coverage_caveats", "rows",
+        "sdks", "consent", "findings", "coverage", "disclaimer",
+        "matched_by"}`` (``rows``: up to 5 call sites each, with the origin
+        reason and the bridge entry in words when Insight gives them), or
+        ``{"analysed": False, "state", "reason"}``.
     """
     from sandroid.services import static_privacy as sp
 
@@ -348,13 +353,20 @@ def get_static_privacy(package_name: str | None = None) -> dict[str, Any]:
     )
     consent = dict(summary.get("consent") or {})
     consent["verdict_words"] = sp.consent_text(summary)
+    detail = sp.CONSENT_DETAIL.get(str(consent.get("verdict")))
+    if detail:
+        consent["verdict_detail"] = detail
     return {
         "analysed": True,
         "package": pkg,
         "insight_version": summary.get("insight_version"),
         "catalogue_version": summary.get("catalogue_version"),
         "status": summary.get("status"),
-        "partial": sp.report_words(words) or None,
+        "partial": (
+            sp.report_words(words) or None if words != sp.NO_CODE_WORDS else None
+        ),
+        "code_analysed": sp.code_analysed(summary),
+        "coverage_caveats": sp.coverage_caveats(summary),
         "rows": sp.report_rows(summary, seen, max_sites=5),
         "sdks": list(summary.get("sdks") or []),
         "consent": consent,

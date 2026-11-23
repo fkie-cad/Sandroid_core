@@ -1738,8 +1738,12 @@ def _privacy_row(
         EVIDENCE_WORDS,
         SHARING_REASONS,
         STATUS_WORDS,
+        bridge_line,
         call_site_line,
+        detection_text,
         origin_display,
+        origin_reason,
+        row_sdks,
         sdk_names,
         seen_words,
         sites_by_id,
@@ -1763,6 +1767,24 @@ def _privacy_row(
     if total > len(site_lines):
         site_lines.append(f"+{total - len(site_lines)} more in the Insight result file")
     perms = list(row.get("permissions") or [])
+    # Why each origin (Insight 2.2.0): one line per origin and reason.
+    reasons: list[str] = []
+    for i in ids:
+        reason = origin_reason(sites[i])
+        if reason is None:
+            continue
+        line = f"{origin_display(sites[i].get('origin'))}: {reason}"
+        if line not in reasons:
+            reasons.append(line)
+    bridges = [b for b in (bridge_line(sites[i]) for i in ids) if b]
+    sdks_by_id = {
+        str(s.get("id")): s for s in summary.get("sdks") or [] if isinstance(s, dict)
+    }
+    found_lines = []
+    for sid in row_sdks(row):
+        how = detection_text(sdks_by_id.get(sid) or {})
+        if how:
+            found_lines.append(f"{names.get(sid, sid)}: found by {how}")
     sdk_lines = []
     for sid in row.get("sdks_collecting") or []:
         sdk = next(
@@ -1807,6 +1829,15 @@ def _privacy_row(
             ),
         ),
         ("Call sites (static)", _lines(site_lines or ["no call site for this type"])),
+    ]
+    caveat = row.get("coverage_caveat")
+    if caveat:
+        blocks.insert(1, ("Coverage caveat", _t(str(caveat), _tone("warn"))))
+    if reasons:
+        blocks.append(("Why these origins (static)", _lines(reasons[:12])))
+    if bridges:
+        blocks.append(("Bridge entry points (static)", _lines(bridges[:12])))
+    blocks += [
         ("Evidence (static)", _lines(evidence_lines)),
         (
             "Permissions",
@@ -1816,8 +1847,10 @@ def _privacy_row(
             "SDKs that document collecting it",
             _lines(sdk_lines or ["none of the detected SDKs documents this type"]),
         ),
-        ("Seen at runtime (privacy scan)", _seen_block(seen, names)),
     ]
+    if found_lines:
+        blocks.append(("How the SDKs were found (static)", _lines(found_lines)))
+    blocks.append(("Seen at runtime (privacy scan)", _seen_block(seen, names)))
     if hint:
         reason = SHARING_REASONS.get(str(hint.get("value")), "")
         who = ", ".join(names.get(s, s) for s in hint.get("sdk_ids") or [])
@@ -1887,8 +1920,70 @@ def _synthetic_privacy_row(dt: str, seen: Any) -> Row:
     )
 
 
+def _coverage_row(summary: dict[str, Any]) -> Row | None:
+    """The coverage caveats of the whole analysis as one row (``None`` when
+    there is none: full coverage, or a summary from before Insight 2.2.0).
+    """
+    from sandroid.services.static_privacy import (
+        code_analysed,
+        coverage_caveats,
+        coverage_short,
+        reductions,
+    )
+
+    caveats = coverage_caveats(summary)
+    if not caveats:
+        return None
+    short = coverage_short(summary)
+    coverage = summary.get("coverage")
+    coverage = coverage if isinstance(coverage, dict) else {}
+    own = coverage.get("own_data_reads_skipped")
+    if code_analysed(summary) is False:
+        state = "no code analysed"
+    elif reductions(summary):
+        state = "reduced"
+    else:
+        state = "own data left out"
+    via = ", ".join(reductions(summary))
+    if type(own) is int and own > 0:
+        via = ", ".join(
+            x for x in (via, f"{own} own-data read" + "s" * (own != 1)) if x
+        )
+    tone = _tone("warn") if short else _tone("dim")
+    notes = [str(n) for n in coverage.get("notes") or [] if n]
+    blocks: list[tuple[str, Any]] = [
+        ("Coverage (static)", _lines(caveats)),
+    ]
+    level = coverage.get("obfuscation_level")
+    facts = []
+    if level:
+        facts.append(f"Obfuscation: {level}")
+    total = coverage.get("classes_total")
+    if isinstance(total, int) and total:
+        facts.append(
+            f"{coverage.get('classes_obfuscated') or 0} of {total} classes renamed"
+        )
+    if facts:
+        blocks.append(("Code", _lines(facts)))
+    if notes:
+        blocks.append(("Notes from the analysis", _lines(notes)))
+    label = _t("coverage")
+    cell = _t(state, tone)
+    return Row(
+        key="coverage",
+        cells=(label, cell, _t(""), _t(""), _t(_cut(via or "—", VIA_WIDTH), tone)),
+        compact=(label, cell, _t("")),
+        title="Coverage of the static analysis",
+        subtitle=short or "the app's own data reads were left out",
+        evidence=blocks,
+        raw=coverage,
+        group="Coverage",
+    )
+
+
 def _consent_rows(summary: dict[str, Any]) -> list[Row]:
     from sandroid.services.static_privacy import (
+        CONSENT_DETAIL,
         CONSENT_WORDS,
         consent_text,
         origin_display,
@@ -1901,6 +1996,8 @@ def _consent_rows(summary: dict[str, Any]) -> list[Row]:
     words = consent_text(summary)
     keys = []
     lines = [word_of(CONSENT_WORDS, consent.get("verdict"))]
+    if verdict in CONSENT_DETAIL:
+        lines.append(CONSENT_DETAIL[verdict])
     for name, label in (
         ("tcf", "IAB TCF"),
         ("gpp", "IAB GPP"),
@@ -2042,8 +2139,11 @@ def build_privacy(f: AppFacts) -> SectionData:
     privacy scan's runtime hits ("may" next to "does").
     """
     from sandroid.services.static_privacy import (
+        NO_CODE_WORDS,
         category_index,
+        code_analysed,
         consent_text,
+        coverage_short,
         join,
         privacy_state,
         synthetic_types,
@@ -2114,18 +2214,37 @@ def build_privacy(f: AppFacts) -> SectionData:
     total = counts.get("rows")
     if not isinstance(total, int):
         total = len(summary.get("rows") or [])
+    no_code = code_analysed(summary) is False
     if total == 0:
         rows.insert(
             0,
             _placeholder(
                 "no-rows",
-                "no data types found by static analysis",
+                (
+                    "no code analysed: the APK has no DEX code, and its "
+                    "manifest names no data type"
+                    if no_code
+                    else "no data types found by static analysis"
+                ),
                 len(PRIVACY_COLUMNS),
+                _tone("warn") if no_code else None,
             ),
         )
+    coverage_row = _coverage_row(summary)
+    if coverage_row is not None:  # a caveat on every row: it comes first
+        rows.insert(0, coverage_row)
     rows += _consent_rows(summary) + _finding_rows(summary)
     leaving = sum(1 for s in seen.values() if s.state == "sent")
-    if total:
+    if no_code:
+        parts = [
+            "no code analysed, "
+            + (
+                f"{total} data type" + "s" * (total != 1) + " from the manifest only"
+                if total
+                else "none from the manifest"
+            )
+        ]
+    elif total:
         parts = [f"{total} data type" + "s" * (total != 1)]
         likely = counts.get("likely_collected") or 0
         may = counts.get("may_be_collected") or 0
@@ -2135,6 +2254,9 @@ def build_privacy(f: AppFacts) -> SectionData:
             parts.append(f"{may} code can access")
     else:
         parts = ["no data types found by static analysis"]
+    short = coverage_short(summary)
+    if short and not no_code:
+        parts.append(short)
     if leaving or f.privacy_active:
         parts.append(f"{leaving} seen leaving")
     parts.append(f"consent: {consent_text(summary)} (Insight, cached)")
@@ -2143,7 +2265,7 @@ def build_privacy(f: AppFacts) -> SectionData:
         parts.append(
             f"{unattributed} unattributed call site" + "s" * (unattributed != 1)
         )
-    if words:  # partial
+    if words and words != NO_CODE_WORDS:  # partial
         parts.append(words)
     return SectionData(
         PRIVACY_COLUMNS,

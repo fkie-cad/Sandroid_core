@@ -2222,7 +2222,14 @@ def build_privacy_static(ctx: ReportContext) -> dict:
     total = counts.get("rows") if isinstance(counts.get("rows"), int) else len(rows)
     leaving = sum(1 for s in seen.values() if s.state == "sent")
     who = package or "the app"
-    if total:
+    no_code = sp.code_analysed(summary) is False
+    if no_code:
+        text = (
+            f"Dexray Insight's static privacy analysis of {who} analysed no "
+            "code: the APK has no DEX code, so only its manifest was analysed "
+            f"({_plural(total, 'data type')} from the manifest)."
+        )
+    elif total:
         parts = [
             f"{counts.get('likely_collected') or 0} that bundled SDKs document",
             f"{counts.get('may_be_collected') or 0} that the code can access",
@@ -2252,9 +2259,12 @@ def build_privacy_static(ctx: ReportContext) -> dict:
     )
     if matched_by == _MATCHED_BY_PACKAGE:
         text += " The static result is matched by package name, not by APK hash."
-    if words:
+    if words and words != sp.NO_CODE_WORDS:
         text += f" The analysis is {sp.report_words(words)}."
     blocks: list[dict] = [_text(text)]
+    caveats = sp.coverage_caveats(summary)
+    if caveats:
+        blocks.append(_text("Coverage: " + " ".join(caveats), "warn"))
     blocks.append(_heading("Draft data safety label", 2))
     blocks.append(
         {
@@ -2269,9 +2279,48 @@ def build_privacy_static(ctx: ReportContext) -> dict:
             "records": rows,
         }
     )  # fmt: skip
+    by_caveat: dict[str, list[str]] = {}
+    for r in rows:
+        if r.get("coverage_caveat"):
+            by_caveat.setdefault(r["coverage_caveat"], []).append(str(r["label"]))
+    if by_caveat:
+        static_rows = sum(1 for r in rows if r.get("status") is not None)
+        blocks.append(_heading("Coverage caveats", 3))
+        blocks.append(
+            {
+                "type": "kv",
+                "rows": _kv_rows(
+                    (
+                        caveat,
+                        f"all {static_rows} data types"
+                        if len(labels) == static_rows and static_rows > 1
+                        else ", ".join(labels),
+                    )
+                    for caveat, labels in by_caveat.items()
+                ),
+            }
+        )
+    bridges: list[tuple[str, str]] = []
+    for r in rows:
+        for site in r.get("call_sites") or []:
+            pair = (str(r["label"]), str(site.get("bridge") or ""))
+            if pair[1] and pair not in bridges:
+                bridges.append(pair)
+    if bridges:
+        blocks.append(_heading("Bridge entry points", 3))
+        blocks.append(
+            _text(
+                "Call sites in methods that JavaScript or Dart code can call "
+                "directly (that JavaScript or Dart code itself is not analysed)."
+            )
+        )
+        blocks.append({"type": "kv", "rows": _kv_rows(bridges[:20])})
     blocks.append(_heading("Consent", 2))
     consent = summary.get("consent") if isinstance(summary.get("consent"), dict) else {}
     pairs = [("Verdict", sp.consent_text(summary))]
+    verdict = str(consent.get("verdict"))
+    if verdict in sp.CONSENT_DETAIL:
+        pairs.append(("What it means", sp.CONSENT_DETAIL[verdict]))
     for name, label in (("tcf", "IAB TCF keys"), ("gpp", "IAB GPP keys"),
                         ("us_privacy", "US privacy keys")):  # fmt: skip
         ch = consent.get(name) if isinstance(consent.get(name), dict) else {}

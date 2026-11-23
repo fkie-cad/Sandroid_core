@@ -574,6 +574,69 @@ def test_static_privacy_by_apk_hash(static_cache, monkeypatch):
     json.dumps(out)  # serialisable
 
 
+def _v22_section(**kw) -> dict:
+    import sys
+
+    tui_tests = str(Path(__file__).resolve().parents[2] / "tui")
+    if tui_tests not in sys.path:
+        sys.path.append(tui_tests)
+    from privacy_fakes import contract_v22
+
+    return contract_v22(_fixture_section(), **kw)
+
+
+def test_static_privacy_old_format_has_no_caveats(static_cache):
+    _record(_fixture_section())
+    out = app_query.get_static_privacy(_PKG)
+    assert out["code_analysed"] is None
+    assert out["coverage_caveats"] == []
+    assert "verdict_detail" not in out["consent"]
+    site = next(r for r in out["rows"] if r["call_sites"])["call_sites"][0]
+    assert "origin_reason" not in site
+    assert "bridge" not in site
+
+
+def test_static_privacy_with_the_insight_22_additions(static_cache):
+    _record(_v22_section())
+    out = app_query.get_static_privacy(_PKG)
+    assert out["code_analysed"] is True
+    assert out["coverage_caveats"][1] == (
+        "React Native (JavaScript) code was not analysed; evidence in it can be "
+        "missing."
+    )
+    assert out["consent"]["verdict_words"] == (
+        "consent controls in the code, no consent SDK"
+    )
+    assert out["consent"]["verdict_detail"] == sp.CONSENT_DETAIL[
+        "consent_controls_only"
+    ]
+    rows = {r["data_type"]: r for r in out["rows"]}
+    assert rows["contacts.contacts"]["coverage_caveat"].startswith("Not analysed")
+    (site,) = rows["photo_video.photos"]["call_sites"]
+    assert site["reachability_words"] == "callable from Flutter (Dart)"
+    assert site["bridge"].endswith("not found in the app's Dart code (libapp.so)")
+    assert site["evidence"] == sp.EVIDENCE_WORDS["user_mediated_intent"]
+    sites = [c for r in out["rows"] for c in r["call_sites"]]
+    assert any(
+        c.get("origin_reason", "").startswith("named from the class's source-file")
+        for c in sites
+    )
+    adjust = next(s for s in out["sdks"] if s["id"] == "adjust")
+    assert adjust["source_files"] == ["Reflection.java"]
+    problems = [p for t in _strings(out) for p in _claims(t)]
+    assert not problems, problems
+    json.dumps(out)
+
+
+def test_static_privacy_of_a_code_less_apk(static_cache):
+    _record(_v22_section(no_dex=True))
+    out = app_query.get_static_privacy(_PKG)
+    assert out["analysed"] is True
+    assert out["code_analysed"] is False
+    assert out["partial"] is None
+    assert out["coverage_caveats"] == [sp.REDUCTION_DETAIL["no_dex"]]
+
+
 def test_static_privacy_falls_back_to_the_package_without_a_device(static_cache):
     _record(_fixture_section())
     # No device: hashing fails, the newest cache entry of the package is used.

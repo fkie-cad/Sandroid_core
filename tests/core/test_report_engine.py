@@ -1268,6 +1268,102 @@ class TestPrivacyStatic:
             "sent to Adjust"
         )
 
+    def _v22(self, **kw) -> dict:
+        if _TUI_TESTS not in sys.path:
+            sys.path.append(_TUI_TESTS)
+        from privacy_fakes import contract_v22
+
+        data = json.loads((_INSIGHT_FIXTURES / "privacy_section.json").read_text())
+        return contract_v22(data["privacy_analysis"], **kw)
+
+    def test_insight_22_caveats_bridges_and_consent(self, session, cache):
+        from sandroid.services import static_privacy as sp
+
+        key = self._record(cache, section=self._v22())
+        self._seed(session, key=key)
+        doc = _build(session, sections=("privacy_static",))
+        section = _section(doc, "privacy_static")
+        blocks = section["blocks"]
+        coverage = blocks[1]
+        assert coverage["level"] == "warn"
+        assert coverage["text"] == "Coverage: " + " ".join(
+            [
+                sp.REDUCTION_DETAIL["heavy_obfuscation"],
+                "React Native (JavaScript) code was not analysed; evidence in it "
+                "can be missing.",
+                "17 calls that can only read the app's own data (its own "
+                "accounts, intents to itself) were left out.",
+            ]
+        )
+        heads = [b["text"] for b in blocks if b["type"] == "heading"]
+        assert heads == [
+            "Draft data safety label",
+            "Coverage caveats",
+            "Bridge entry points",
+            "Consent",
+            "Findings",
+        ]
+        kvs = [b for b in blocks if b["type"] == "kv"]
+        caveats = dict(map(tuple, kvs[0]["rows"]))
+        rn = (
+            "Not analysed: React Native (JavaScript) code; evidence for this "
+            "type can be missing."
+        )
+        # 11 of the 12 rows share it: listed, not "all".
+        assert caveats[rn].startswith("Approximate location, Precise location, ")
+        assert caveats[rn].endswith(", Crash logs, Diagnostics")
+        assert caveats[rn + " 1 of 4 call sites are in obfuscated code that no "
+                       "rule could attribute."] == "Device or other IDs"  # fmt: skip
+        bridges = kvs[1]["rows"]
+        assert ["Photos", "com.imagepicker.ImagePickerModule.launchCamera · callable "
+                "from Flutter (Dart) · the method name was not found in the app's "
+                "Dart code (libapp.so)"] in bridges  # fmt: skip
+        assert any(r[0] == "Approximate location" for r in bridges)
+        consent = dict(map(tuple, kvs[2]["rows"]))
+        assert consent["Verdict"] == "consent controls in the code, no consent SDK"
+        assert consent["What it means"] == sp.CONSENT_DETAIL["consent_controls_only"]
+        table = self._table(section)
+        photos = next(r for r in table["records"] if r["label"] == "Photos")
+        assert photos["call_sites"][0]["evidence"] == (
+            sp.EVIDENCE_WORDS["user_mediated_intent"]
+        )
+        texts = [b.get("text", "") for b in blocks]
+        texts += [str(v) for b in kvs for r in b["rows"] for v in r]
+        problems = [p for t in texts for p in _static_claims(t)]
+        assert not problems, problems
+        md = report_engine.write_report(doc, session.bundle, formats=("md",))
+        text = md["md"].read_text()
+        assert "### Coverage caveats" in text
+        assert "callable from Flutter (Dart)" in text
+
+    def test_a_code_less_apk_says_no_code_analysed(self, session, cache):
+        for rows, tail in ((True, "(4 data types from the manifest)."),
+                           (False, "(0 data types from the manifest).")):  # fmt: skip
+            key = self._record(cache, section=self._v22(no_dex=True, rows=rows))
+            self._seed(session, key=key)
+            section = _section(_build(session), "privacy_static")
+            intro = section["blocks"][0]["text"]
+            assert intro.startswith(
+                "Dexray Insight's static privacy analysis of com.x analysed no "
+                "code: the APK has no DEX code, so only its manifest was analysed "
+                + tail
+            )
+            assert "partial" not in intro
+            assert "no data types found" not in intro
+            assert section["blocks"][1]["text"] == (
+                "Coverage: The APK has no DEX code (for example a configuration "
+                "split); only its manifest was analysed."
+            )
+            kvs = [b for b in section["blocks"] if b["type"] == "kv"]
+            if rows:  # every row shares the caveat
+                assert kvs[0]["rows"] == [
+                    [
+                        "No DEX code was analysed; only the manifest contributes "
+                        "to this row.",
+                        "all 4 data types",
+                    ]
+                ]
+
     def test_not_analysed_and_failed_say_so(self, session, cache):
         from sandroid.services import static_privacy as sp
 

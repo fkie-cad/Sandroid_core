@@ -220,6 +220,23 @@ privacy layer, or a run with it switched off, says ``privacy not analysed``
 follows new privacy hits, identity applies and profile or mode switches. The report has a matching section, "What the app may collect
 (static)", and the AI tool ``get_static_privacy`` reads the same summary.
 
+With Dexray Insight 2.2.0 the section also says what the analysis could not
+see. A **coverage** row comes first when the coverage is reduced (``reduced``:
+React Native or Flutter code, Xamarin, Cordova, Unity, code in assets, other
+parts of a split install, heavy obfuscation) or when calls that can only read
+the app's own data were left out; the band says ``coverage reduced: ...``.
+An APK without DEX code (a configuration split) reads ``no code analysed, N
+data types from the manifest only``, never ``0``. A row's Inspector shows its
+**Coverage caveat**, **Why these origins** (the attribution rule in plain
+words, for example "named from the class's source-file name" or "renamed
+class that refers to the app's own classes or resources"), **Bridge entry
+points** (methods JavaScript or Dart code can call, for example "callable
+from React Native (JavaScript)", and whether the method name is in the
+app's bundle) and **How the SDKs were found**. Camera, photo-picker and
+document intents read "code that can open the camera or a picker"; the
+consent verdict ``consent controls in the code, no consent SDK`` stays a
+question for a runtime check. Values a newer Insight adds read ``other``.
+
 .. warning::
 
    The bypass suite is **EXPERIMENTAL**. SSL unpinning covers Java/Conscrypt/

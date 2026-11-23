@@ -61,6 +61,10 @@ CAPS: dict[str, int] = {
     "row_lists": 20,
     "cmps": 10,
     "string": 500,
+    # Insight 2.2.0 additions: per call site the attribution evidence, per
+    # SDK the source-file names it was found by (a sample, never "truncated").
+    "origin_evidence": 6,
+    "source_files": 4,
 }
 #: The summary written into meta.json (indent 2, nested under
 #: ``insight.summary``) stays at or below this many bytes.
@@ -95,6 +99,7 @@ SHARING_REASONS: dict[str, str] = {
 REACHABILITY_WORDS: dict[str, str] = {
     "app_code": "reached from app code",
     "sdk_entry": "reached from SDK start-up",
+    "bridge_entry": "callable from JavaScript or Dart code",
     "callback": "framework callback",
     "unknown": "caller not found within the search budget",
     "no_caller_found": "no caller found in the code index (it may still run)",
@@ -117,6 +122,17 @@ CONSENT_WORDS: dict[str, str] = {
     "tcf_reader_only": "TCF keys read only",
     "none_detected": "no consent mechanism found",
     "not_applicable": "no ads, attribution or analytics SDK",
+    "consent_controls_only": "consent controls in the code, no consent SDK",
+}
+#: The longer explanation of a verdict (Inspector, report, AI tool).
+CONSENT_DETAIL: dict[str, str] = {
+    "consent_controls_only": (
+        "No consent SDK and no IAB TCF keys were found, but the code can call "
+        "SDK consent controls (listed below), so the app may switch SDK "
+        "collection on or off at runtime. A custom or server-driven consent "
+        "screen is possible; whether consent is asked before the SDKs start "
+        "needs a runtime check."
+    ),
 }
 
 #: Evidence kinds in plain words (Inspector).
@@ -132,7 +148,85 @@ EVIDENCE_WORDS: dict[str, str] = {
     "sdk_configured_off": "switched off in the manifest",
     "sdk_present": "SDK present (no documented automatic collection)",
     "permission_declared": "permission declared",
+    "user_mediated_intent": (
+        "code that can open the camera or a picker; the app can receive what "
+        "the user captures or picks"
+    ),
 }
+
+#: ``call_sites[].origin.rule``: why the code got its origin, in plain words.
+ORIGIN_RULE_WORDS: dict[str, str] = {
+    "sdk_prefix": "named by the SDK's package prefix",
+    "app_namespace": "in the app's own package",
+    "app_reference": (
+        "renamed class that refers to the app's own classes or resources"
+    ),
+    "third_party_package": "named by its package (not a known SDK)",
+    "transparent_library": "a pass-through helper, counted for its callers",
+    "called_only_by_sdk": "renamed code that only the SDK's own code calls",
+    "string_anchor": "renamed code that holds the SDK's own strings",
+    "manifest_anchor": "renamed code in the package of the SDK's manifest entry",
+    "source_file": "named from the class's source-file name",
+    "component_registrar": "renamed class named by the SDK's Firebase registrar",
+    "obfuscated": "renamed code that no rule could attribute",
+}
+
+#: ``call_sites[].bridge.kind``: where JavaScript or Dart code can call from.
+BRIDGE_WORDS: dict[str, str] = {
+    "react_native": "React Native (JavaScript)",
+    "javascript_interface": "a WebView's JavaScript",
+    "capacitor": "Capacitor (JavaScript)",
+    "cordova": "Cordova (JavaScript)",
+    "flutter": "Flutter (Dart)",
+}
+
+#: ``sdks[].detection[].kind``: how an SDK was found, in plain words.
+DETECTION_WORDS: dict[str, str] = {
+    "class_prefix": "its package prefix",
+    "class_anchor": "one of its classes",
+    "manifest_component": "a manifest component",
+    "manifest_meta_data": "manifest meta-data",
+    "string_anchor": "its own strings",
+    "tracker_analysis": "the tracker database",
+    "source_file": "source-file names of renamed classes",
+}
+
+#: ``coverage.reduced_by``: what the analysis did not cover, short words.
+REDUCTION_WORDS: dict[str, str] = {
+    "no_dex": "no DEX code",
+    "split_apk": "other parts of a split install",
+    "heavy_obfuscation": "heavy obfuscation",
+    "flutter": "Flutter (Dart) code",
+    "react_native": "React Native (JavaScript) code",
+    "xamarin": "Xamarin (.NET) code",
+    "cordova": "Cordova or Ionic (JavaScript) code",
+    "unity": "Unity code",
+    "secondary_code": "code in assets",
+}
+
+#: ``coverage.reduced_by``: one plain sentence per reduction.
+REDUCTION_DETAIL: dict[str, str] = {
+    "no_dex": (
+        "The APK has no DEX code (for example a configuration split); only "
+        "its manifest was analysed."
+    ),
+    "split_apk": (
+        "This APK is one part of a split install; code in the other parts "
+        "was not analysed."
+    ),
+    "heavy_obfuscation": (
+        "Most classes are renamed; code that no rule could attribute is shown "
+        "as unattributed."
+    ),
+    "secondary_code": (
+        "Code in the APK's assets was not analysed; evidence in it can be missing."
+    ),
+}
+
+#: The state words of a summary whose APK had no code to analyse.
+NO_CODE_WORDS = (
+    "no code analysed: the APK has no DEX code, only its manifest was analysed"
+)
 
 #: Always shown with static results (the summary carries no disclaimer).
 DISCLAIMER = (
@@ -329,6 +423,9 @@ _COVERAGE_KEEP = (
     "code_outside_dex",
     "provider_reads_unresolved",
 )
+#: Insight 2.2.0 additions, kept only when the section has them (a section
+#: without them gives the same summary as before).
+_COVERAGE_NEW = ("code_analysed", "own_data_reads_skipped")
 
 
 def _section_of(results: Any) -> Any:
@@ -409,6 +506,8 @@ def _summarize(section: dict[str, Any]) -> dict[str, Any] | None:
         return None
     by_id = {c.get("id"): c for c in all_sites}
     small = CAPS["row_lists"]
+    # Insight 2.2.0 (the contract additions): its coverage has ``reduced_by``.
+    new_format = "reduced_by" in section["coverage"]
     out_rows: list[dict[str, Any]] = []
     # Order-preserving lists with a set beside each: linear, not quadratic.
     wanted: list[str] = []
@@ -428,6 +527,8 @@ def _summarize(section: dict[str, Any]) -> dict[str, Any] | None:
                 wanted.append(i)
         hint = r.get("sharing_hint")
         row = {k: r.get(k) for k in _ROW_KEEP}
+        if "coverage_caveat" in r:
+            row["coverage_caveat"] = r.get("coverage_caveat")
         for key in ("permissions", "sdks_collecting", "purpose_hints", "compliance"):
             if isinstance(row[key], list):
                 row[key] = cap(row[key], small)
@@ -478,6 +579,20 @@ def _summarize(section: dict[str, Any]) -> dict[str, Any] | None:
             for c in cap(s.get("collects"), small)
             if isinstance(c, dict)
         ]
+        if new_format:  # Insight 2.2.0: how the SDK was found
+            detection = [d for d in _l(s.get("detection")) if isinstance(d, dict)]
+            kinds: list[str] = []
+            for d in detection:
+                if str(d.get("kind")) not in kinds:
+                    kinds.append(str(d.get("kind")))
+            files = [
+                str(d.get("value"))
+                for d in detection
+                if d.get("kind") == "source_file" and d.get("value")
+            ]
+            out_sdk["detected_by"] = kinds[:small]
+            out_sdk["source_files"] = files[: CAPS["source_files"]]
+            out_sdk["source_file_count"] = len(files)
         return out_sdk
 
     def finding(f: Any) -> dict[str, Any]:
@@ -510,6 +625,9 @@ def _summarize(section: dict[str, Any]) -> dict[str, Any] | None:
     generator = section["generator"]
     app = section["app"]
     coverage = section["coverage"]
+    coverage_new = {k: coverage.get(k) for k in _COVERAGE_NEW if k in coverage}
+    if "reduced_by" in coverage:
+        coverage_new["reduced_by"] = cap(coverage.get("reduced_by"), small)
     out: dict[str, Any] = {
         "summary_version": SUMMARY_VERSION,
         "schema_version": section["schema_version"],
@@ -534,7 +652,7 @@ def _summarize(section: dict[str, Any]) -> dict[str, Any] | None:
             "findings": len(section["findings"]),
         },
         "rows": out_rows,
-        "call_sites": [_compact_site(by_id[i]) for i in wanted if i in kept_sites],
+        "call_sites": [_compact_site(by_id[i], cap) for i in wanted if i in kept_sites],
         "sdks": [
             sdk(s) for s in cap(section["sdks"], CAPS["sdks"]) if isinstance(s, dict)
         ],
@@ -569,6 +687,7 @@ def _summarize(section: dict[str, Any]) -> dict[str, Any] | None:
             "secondary_code": cap(coverage.get("secondary_code"), small),
             "code_outside_dex": cap(coverage.get("code_outside_dex"), small),
             "notes": cap(coverage.get("notes"), CAPS["notes"]),
+            **coverage_new,
         },
     }
     out, clipped = _clip_strings(out)
@@ -617,6 +736,14 @@ def _fit(out: dict[str, Any]) -> dict[str, Any]:
     if meta_bytes(out) <= SIZE_LIMIT:
         return out
     out["truncated"] = True
+    for site in out["call_sites"]:
+        if "origin_evidence" in site:
+            site["origin_evidence"] = []
+    for sdk in out["sdks"]:
+        if "source_files" in sdk:
+            sdk["source_files"] = []
+    if meta_bytes(out) <= SIZE_LIMIT:
+        return out
     out["call_sites"] = []
     for row in out["rows"]:
         row["call_site_ids"] = []
@@ -645,10 +772,10 @@ def _compact_evidence(e: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _compact_site(c: dict[str, Any]) -> dict[str, Any]:
+def _compact_site(c: dict[str, Any], cap: Any) -> dict[str, Any]:
     o = _d(c.get("origin"))
     caller = _d(c.get("caller"))
-    return {
+    out = {
         "id": c.get("id"),
         "api_id": c.get("api_id"),
         "api_label": c.get("api_label"),
@@ -664,6 +791,24 @@ def _compact_site(c: dict[str, Any]) -> dict[str, Any]:
         "confidence": c.get("confidence"),
         "evidence_kind": c.get("evidence_kind"),
     }
+    # Insight 2.2.0 additions, only when the section has them.
+    if "evidence" in o:
+        out["origin_rule"] = o.get("rule")
+        out["origin_evidence"] = [
+            str(e) for e in cap(o.get("evidence"), CAPS["origin_evidence"])
+        ]
+    if "bridge" in c:
+        bridge = c.get("bridge")
+        out["bridge"] = (
+            {
+                "kind": bridge.get("kind"),
+                "entry": java_name(str(bridge.get("entry") or "")),
+                "name_in_bundle": bridge.get("name_in_bundle"),
+            }
+            if isinstance(bridge, dict)
+            else None
+        )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -768,6 +913,8 @@ def state_of_summary(summary: dict[str, Any]) -> tuple[str, str]:
             words = f"privacy section from a newer Dexray Insight (format {schema})"
             return "unsupported", words + "; update Sandroid"
         return "unsupported", "privacy section in an unknown format"
+    if code_analysed(summary) is False:  # never "0 found": nothing was looked at
+        return "analysed", NO_CODE_WORDS
     if summary.get("status") == "partial":
         return "analysed", "partial: " + ("; ".join(errors[:3]) or "some steps failed")
     return "analysed", ""
@@ -870,10 +1017,175 @@ def call_site_line(site: dict[str, Any]) -> str:
             origin_display(site.get("origin")),
             str(site.get("caller") or "?"),
             str(site.get("api_label") or site.get("api_id") or "?"),
-            word_of(REACHABILITY_WORDS, site.get("reachability")),
+            reach_text(site),
             str(site.get("confidence") or "?"),
         ]
     )
+
+
+def reach_text(site: dict[str, Any]) -> str:
+    """A call site's reachability in words; a bridge entry names its bridge
+    (``callable from React Native (JavaScript)``).
+    """
+    bridge = site.get("bridge")
+    if site.get("reachability") == "bridge_entry" and isinstance(bridge, dict):
+        kind = bridge.get("kind")
+        if str(kind) in BRIDGE_WORDS:
+            return f"callable from {BRIDGE_WORDS[str(kind)]}"
+        return f"{REACHABILITY_WORDS['bridge_entry']} ({OTHER} bridge)"
+    return word_of(REACHABILITY_WORDS, site.get("reachability"))
+
+
+def bridge_line(site: dict[str, Any]) -> str | None:
+    """``co.a.RNModule.getUniqueId · callable from React Native (JavaScript)
+    · the method name is in the app's JavaScript bundle`` (``None`` without
+    a bridge).
+    """
+    bridge = site.get("bridge")
+    if not isinstance(bridge, dict):
+        return None
+    parts = [str(bridge.get("entry") or site.get("caller") or "?")]
+    kind = str(bridge.get("kind"))
+    where = BRIDGE_WORDS.get(kind)
+    parts.append(
+        f"callable from {where}"
+        if where
+        else f"{REACHABILITY_WORDS['bridge_entry']} ({OTHER} bridge)"
+    )
+    bundle = "Dart code (libapp.so)" if kind == "flutter" else "JavaScript bundle"
+    found = bridge.get("name_in_bundle")
+    if found is True:
+        parts.append(f"the method name is in the app's {bundle}")
+    elif found is False:
+        parts.append(f"the method name was not found in the app's {bundle}")
+    return " · ".join(parts)
+
+
+_ORIGIN_EVIDENCE_WORDS: dict[str, str] = {
+    "prefix": "package prefix {}",
+    "namespace": "app package {}",
+    "references": "refers to {}",
+    "resources": "uses the app's resources {}",
+    "source_file": "source file {}",
+    "registrar": "registrar {}",
+    "component_package": "manifest entry package {}",
+    "package": "package {}",
+}
+
+
+def origin_evidence_words(item: Any) -> str:
+    """One ``origin.evidence`` string in words (free text stays as it is):
+    ``references:Lio/a/App;`` -> ``refers to io.a.App``.
+    """
+    text = str(item or "")
+    key, sep, value = text.partition(":")
+    if text == "wrapper":
+        return "pass-through helper"
+    if text == "callers:only_sdk":
+        return "only the SDK's code calls it"
+    if key == "string_anchors" and sep:
+        where, _s, n = value.partition(":")
+        count = int(n) if n.isdigit() else None
+        noun = "string" + "s" * (count != 1)
+        place = "class" if where == "class" else "package"
+        return f"{count if count is not None else 'some'} SDK {noun} in the {place}"
+    if sep and key in _ORIGIN_EVIDENCE_WORDS:
+        return _ORIGIN_EVIDENCE_WORDS[key].format(java_name(value))
+    return text
+
+
+def origin_reason(site: dict[str, Any]) -> str | None:
+    """Why a call site has its origin: ``named from the class's source-file
+    name: source file OneSignal.java``. ``None`` for a summary without the
+    rule (Insight before 2.2.0).
+    """
+    if "origin_rule" not in site:
+        return None
+    words = word_of(ORIGIN_RULE_WORDS, site.get("origin_rule"))
+    ev = [origin_evidence_words(e) for e in _l(site.get("origin_evidence")) if e]
+    return f"{words}: {'; '.join(ev)}" if ev else words
+
+
+def detection_text(sdk: dict[str, Any]) -> str | None:
+    """How an SDK was found: ``its package prefix, its own strings,
+    source-file names of renamed classes (Branch.java +3)``. ``None`` for a
+    summary without detection (Insight before 2.2.0).
+    """
+    kinds: list[str] = []
+    for kind in _l(sdk.get("detected_by")):
+        word = DETECTION_WORDS.get(str(kind), OTHER)
+        if word not in kinds:
+            kinds.append(word)
+    if not kinds:
+        return None
+    text = ", ".join(kinds)
+    files = [str(f) for f in _l(sdk.get("source_files")) if f]
+    n = sdk.get("source_file_count")
+    n = n if type(n) is int and n >= len(files) else len(files)
+    if files:
+        more = f" +{n - 1}" if n > 1 else ""
+        text += f" ({files[0]}{more})"
+    return text
+
+
+def code_analysed(summary: dict[str, Any] | None) -> bool | None:
+    """``coverage.code_analysed`` (``None`` when the summary does not say)."""
+    value = _d(_d(summary).get("coverage")).get("code_analysed")
+    return value if isinstance(value, bool) else None
+
+
+def reductions(summary: dict[str, Any] | None) -> list[str]:
+    """``coverage.reduced_by`` in short words (unknown values: "other")."""
+    out: list[str] = []
+    for r in _l(_d(_d(summary).get("coverage")).get("reduced_by")):
+        word = word_of(REDUCTION_WORDS, r)
+        if word not in out:
+            out.append(word)
+    return out
+
+
+def coverage_short(summary: dict[str, Any] | None) -> str | None:
+    """The coverage warning for a section band (``None``: nothing to say):
+    ``coverage reduced: React Native (JavaScript) code``.
+    """
+    words = [w for w in reductions(summary) if w != REDUCTION_WORDS["no_dex"]]
+    if code_analysed(summary) is False:
+        return "no code analysed" + (f", also {', '.join(words)}" if words else "")
+    return f"coverage reduced: {', '.join(words)}" if words else None
+
+
+def coverage_caveats(summary: dict[str, Any] | None) -> list[str]:
+    """The section-wide coverage caveats as plain sentences: the reductions
+    and the left-out reads of the app's own data (``[]``: none).
+    """
+    coverage = _d(_d(summary).get("coverage"))
+    out: list[str] = []
+    if code_analysed(summary) is False and "no_dex" not in _l(
+        coverage.get("reduced_by")
+    ):
+        out.append(REDUCTION_DETAIL["no_dex"])
+    for r in _l(coverage.get("reduced_by")):
+        key = str(r)
+        if key in REDUCTION_DETAIL:
+            sentence = REDUCTION_DETAIL[key]
+        elif key in REDUCTION_WORDS:
+            sentence = (
+                f"{REDUCTION_WORDS[key]} was not analysed; evidence in it can "
+                "be missing."
+            )
+            sentence = sentence[0].upper() + sentence[1:]
+        else:
+            sentence = f"Coverage is reduced ({OTHER}: {key})."
+        if sentence not in out:
+            out.append(sentence)
+    n = coverage.get("own_data_reads_skipped")
+    if type(n) is int and n > 0:
+        out.append(
+            f"{n} call{'s' * (n != 1)} that can only read the app's own data "
+            "(its own accounts, intents to itself) "
+            f"{'were' if n != 1 else 'was'} left out."
+        )
+    return out
 
 
 def consent_text(summary: dict[str, Any]) -> str:
@@ -1189,6 +1501,24 @@ def category_index(category: Any) -> int:
         return len(CATEGORY_ORDER)
 
 
+def _report_site(site: dict[str, Any]) -> dict[str, Any]:
+    """A call site for the report and the AI tool (plain words added)."""
+    out = {
+        k: site.get(k)
+        for k in ("id", "api_label", "caller", "origin", "reachability", "confidence")
+    }
+    out["reachability_words"] = reach_text(site)
+    reason = origin_reason(site)
+    if reason is not None:
+        out["origin_reason"] = reason
+    bridge = bridge_line(site)
+    if bridge is not None:
+        out["bridge"] = bridge
+    if site.get("evidence_kind") == "user_mediated_intent":
+        out["evidence"] = EVIDENCE_WORDS["user_mediated_intent"]
+    return out
+
+
 def report_rows(
     summary: dict[str, Any] | None,
     seen: dict[str, Seen] | None,
@@ -1215,6 +1545,7 @@ def report_rows(
             ids = ids[:max_sites]
         hint = _d(row.get("sharing_hint"))
         s = seen.get(dt)
+        caveat = row.get("coverage_caveat")
         out.append(
             {
                 "data_type": dt,
@@ -1229,20 +1560,8 @@ def report_rows(
                 "sdks": [names.get(i, i) for i in row_sdks(row)],
                 "permissions": list(_l(row.get("permissions"))),
                 "call_site_count": row.get("call_site_count") or 0,
-                "call_sites": [
-                    {
-                        k: sites[i].get(k)
-                        for k in (
-                            "id",
-                            "api_label",
-                            "caller",
-                            "origin",
-                            "reachability",
-                            "confidence",
-                        )
-                    }
-                    for i in ids
-                ],
+                "call_sites": [_report_site(sites[i]) for i in ids],
+                "coverage_caveat": str(caveat) if caveat else None,
                 "sharing": hint.get("value") if hint else None,
                 "seen": words,
                 "seen_state": s.state if s is not None else "not_checked",
@@ -1269,6 +1588,7 @@ def report_rows(
                 "permissions": [],
                 "call_site_count": 0,
                 "call_sites": [],
+                "coverage_caveat": None,
                 "sharing": None,
                 "seen": seen_words(s)[0],
                 "seen_state": s.state,
@@ -1280,16 +1600,23 @@ def report_rows(
 
 
 __all__ = [
+    "BRIDGE_WORDS",
     "CAPS",
     "CATEGORY_ORDER",
     "COLLECTS_STATUS_WORDS",
+    "CONSENT_DETAIL",
     "CONSENT_WORDS",
     "DATA_TYPE_OF_KIND",
+    "DETECTION_WORDS",
     "DISCLAIMER",
     "EVIDENCE_WORDS",
     "LABELS",
     "NOT_FOUND_WORDS",
+    "NO_CODE_WORDS",
+    "ORIGIN_RULE_WORDS",
     "REACHABILITY_WORDS",
+    "REDUCTION_DETAIL",
+    "REDUCTION_WORDS",
     "SECTION_KEY",
     "SHARING_REASONS",
     "SIZE_LIMIT",
@@ -1298,8 +1625,13 @@ __all__ = [
     "SUPPORTED_SCHEMA",
     "RuntimeSnapshot",
     "Seen",
+    "bridge_line",
     "call_site_line",
+    "code_analysed",
     "consent_text",
+    "coverage_caveats",
+    "coverage_short",
+    "detection_text",
     "from_package",
     "insight_has_privacy_layer",
     "java_name",
@@ -1307,8 +1639,12 @@ __all__ = [
     "kind_of_hit",
     "kind_of_marker",
     "observable_types",
+    "origin_evidence_words",
+    "origin_reason",
     "privacy_state",
     "privacy_summary",
+    "reach_text",
+    "reductions",
     "report_rows",
     "reset_privacy_layer_cache",
     "row_sdks",

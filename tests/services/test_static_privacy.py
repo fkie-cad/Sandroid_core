@@ -670,3 +670,211 @@ def test_twenty_thousand_call_sites_are_fast() -> None:
     assert summary["counts"]["call_sites"] == 20_000
     assert len(summary["call_sites"]) == sp.CAPS["row_call_site_ids"]
     assert elapsed < 1.0, f"{elapsed:.2f} s"
+
+
+# ---------------------------------------------------------------------------
+# Insight 2.2.0 contract additions (schema_version 1, additive)
+# ---------------------------------------------------------------------------
+
+
+def _v22(**kw) -> dict:
+    from privacy_fakes import contract_v22
+
+    return contract_v22(_section(), **kw)
+
+
+def test_an_old_format_section_gives_no_new_keys() -> None:
+    summary = sp.privacy_summary(_section())
+    assert summary == _summary()  # the contract summary, unchanged
+    assert "code_analysed" not in summary["coverage"]
+    assert "reduced_by" not in summary["coverage"]
+    assert all("coverage_caveat" not in r for r in summary["rows"])
+    for site in summary["call_sites"]:
+        assert not {"origin_rule", "origin_evidence", "bridge"} & set(site)
+        assert sp.origin_reason(site) is None
+        assert sp.bridge_line(site) is None
+    assert all("detected_by" not in s for s in summary["sdks"])
+    assert sp.detection_text(summary["sdks"][0]) is None
+    assert sp.code_analysed(summary) is None
+    assert sp.coverage_caveats(summary) == []
+    assert sp.coverage_short(summary) is None
+    for helper in (sp.code_analysed, sp.coverage_short, sp.reductions):
+        assert helper(None) in (None, [])
+    assert sp.coverage_caveats(None) == []
+
+
+def test_the_summary_carries_the_additions() -> None:
+    from privacy_fakes import OBF_CAVEAT, RN_CAVEAT
+
+    summary = sp.privacy_summary(_v22())
+    assert summary["truncated"] is False
+    assert summary["coverage"]["code_analysed"] is True
+    assert summary["coverage"]["reduced_by"] == ["heavy_obfuscation", "react_native"]
+    assert summary["coverage"]["own_data_reads_skipped"] == 17
+    rows = {r["data_type"]: r for r in summary["rows"]}
+    assert rows["contacts.contacts"]["coverage_caveat"] == RN_CAVEAT
+    assert rows["identifiers.other"]["coverage_caveat"].endswith(OBF_CAVEAT)
+    sites = sp.sites_by_id(summary)
+    assert sites["cs-0002"]["origin_rule"] == "source_file"
+    assert sites["cs-0002"]["origin_evidence"] == ["source_file:Reflection.java"]
+    assert sites["cs-0006"]["bridge"] == {
+        "kind": "react_native",
+        "entry": "com.example.scooter.ride.LocationRepo.current",
+        "name_in_bundle": True,
+    }
+    assert sites["cs-0002"]["bridge"] is None
+    assert sites["cs-0009"]["evidence_kind"] == "user_mediated_intent"
+    assert "cs-0009" in rows["photo_video.photos"]["call_site_ids"]
+    adjust = next(s for s in summary["sdks"] if s["id"] == "adjust")
+    assert adjust["detected_by"][-1] == "source_file"
+    assert adjust["source_files"] == ["Reflection.java"]
+    assert summary["consent"]["verdict"] == "consent_controls_only"
+    assert ais.scrub_paths(summary) == summary
+    assert _meta_bytes(summary) <= sp.SIZE_LIMIT
+
+
+def test_the_additions_in_words() -> None:
+    summary = sp.privacy_summary(_v22())
+    sites = sp.sites_by_id(summary)
+    assert sp.origin_reason(sites["cs-0002"]) == (
+        "named from the class's source-file name: source file Reflection.java"
+    )
+    assert sp.origin_reason(sites["cs-0007"]) == (
+        "renamed class that refers to the app's own classes or resources: refers "
+        "to com.example.scooter.invite.Invite; uses the app's resources "
+        "com.example.scooter.R$string"
+    )
+    assert sp.origin_reason(sites["cs-0003"]) == (
+        "renamed class named by the SDK's Firebase registrar: registrar "
+        "com.braze.BrazeRegistrar"
+    )
+    assert sp.origin_reason(sites["cs-0004"]) == (
+        "renamed code that no rule could attribute"
+    )
+    assert sp.reach_text(sites["cs-0006"]) == "callable from React Native (JavaScript)"
+    assert "· callable from React Native (JavaScript) ·" in sp.call_site_line(
+        sites["cs-0006"]
+    )
+    assert sp.bridge_line(sites["cs-0006"]) == (
+        "com.example.scooter.ride.LocationRepo.current · callable from React "
+        "Native (JavaScript) · the method name is in the app's JavaScript bundle"
+    )
+    assert sp.bridge_line(sites["cs-0009"]) == (
+        "com.imagepicker.ImagePickerModule.launchCamera · callable from Flutter "
+        "(Dart) · the method name was not found in the app's Dart code (libapp.so)"
+    )
+    adjust = next(s for s in summary["sdks"] if s["id"] == "adjust")
+    assert sp.detection_text(adjust).endswith(
+        "source-file names of renamed classes (Reflection.java)"
+    )
+    assert sp.consent_text(summary) == "consent controls in the code, no consent SDK"
+    assert sp.coverage_short(summary) == (
+        "coverage reduced: heavy obfuscation, React Native (JavaScript) code"
+    )
+    assert sp.coverage_caveats(summary) == [
+        sp.REDUCTION_DETAIL["heavy_obfuscation"],
+        "React Native (JavaScript) code was not analysed; evidence in it can be "
+        "missing.",
+        "17 calls that can only read the app's own data (its own accounts, "
+        "intents to itself) were left out.",
+    ]
+    rows = {r["data_type"]: r for r in sp.report_rows(summary, {})}
+    photos = rows["photo_video.photos"]
+    assert photos["coverage_caveat"].startswith("Not analysed: React Native")
+    (site,) = photos["call_sites"]
+    assert site["evidence"] == sp.EVIDENCE_WORDS["user_mediated_intent"]
+    assert site["reachability_words"] == "callable from Flutter (Dart)"
+    assert site["origin_reason"].startswith("named by its package")
+    assert site["bridge"].startswith("com.imagepicker.ImagePickerModule.launchCamera")
+    evidence = summary["rows"][3]["evidence"]
+    assert evidence[0]["kind"] == "user_mediated_intent"
+
+
+def test_the_new_words_pass_the_vocabulary_rule() -> None:
+    summary = sp.privacy_summary(_v22())
+    texts = [
+        *sp.ORIGIN_RULE_WORDS.values(),
+        *sp.BRIDGE_WORDS.values(),
+        *sp.DETECTION_WORDS.values(),
+        *sp.REDUCTION_WORDS.values(),
+        *sp.REDUCTION_DETAIL.values(),
+        *sp.CONSENT_DETAIL.values(),
+        sp.NO_CODE_WORDS,
+        *sp.coverage_caveats(summary),
+        *(sp.origin_reason(c) or "" for c in summary["call_sites"]),
+        *(sp.bridge_line(c) or "" for c in summary["call_sites"]),
+        *(sp.detection_text(s) or "" for s in summary["sdks"]),
+        *(r["coverage_caveat"] for r in summary["rows"]),
+    ]
+    problems = [p for t in texts for p in claims(t)]
+    assert not problems, problems
+
+
+def test_unknown_new_values_are_shown_as_other() -> None:
+    summary = sp.privacy_summary(_v22())
+    site = dict(sp.sites_by_id(summary)["cs-0006"])
+    site["bridge"] = {**site["bridge"], "kind": "kotlin_multiplatform"}
+    assert sp.reach_text(site) == "callable from JavaScript or Dart code (other bridge)"
+    assert "(other bridge)" in sp.bridge_line(site)
+    site["origin_rule"] = "telepathy"
+    site["origin_evidence"] = ["hunch:strong"]
+    assert sp.origin_reason(site) == "other: hunch:strong"
+    sdk = {"detected_by": ["vibes", "class_prefix"]}
+    assert sp.detection_text(sdk) == "other, its package prefix"
+    summary["coverage"]["reduced_by"] = ["react_native", "quantum"]
+    assert sp.reductions(summary) == ["React Native (JavaScript) code", "other"]
+    assert "Coverage is reduced (other: quantum)." in sp.coverage_caveats(summary)
+    summary["consent"]["verdict"] = "consent_by_carrier_pigeon"
+    assert sp.consent_text(summary) == "other"
+    site["evidence_kind"] = "osmosis"
+    assert sp.word_of(sp.EVIDENCE_WORDS, site["evidence_kind"]) == "other"
+
+
+def test_a_code_less_apk_is_partial_and_never_zero() -> None:
+    summary = sp.privacy_summary(_v22(no_dex=True))
+    assert summary["status"] == "partial"
+    assert summary["coverage"]["code_analysed"] is False
+    assert sp.privacy_state(_static(summary)) == ("analysed", sp.NO_CODE_WORDS)
+    assert sp.coverage_short(summary) == "no code analysed"
+    assert sp.coverage_caveats(summary) == [sp.REDUCTION_DETAIL["no_dex"]]
+    empty = sp.privacy_summary(_v22(no_dex=True, rows=False))
+    state, words = sp.privacy_state(_static(empty))
+    assert (state, words) == ("analysed", sp.NO_CODE_WORDS)
+    assert "0" not in words
+    # Without reduced_by the flag alone still says so.
+    empty["coverage"].pop("reduced_by")
+    assert sp.coverage_caveats(empty) == [sp.REDUCTION_DETAIL["no_dex"]]
+
+
+def test_the_size_guard_drops_the_origin_evidence_first() -> None:
+    summary = sp.privacy_summary(_v22())
+    summary["call_sites"] = [
+        {**summary["call_sites"][0], "origin_evidence": ["e" * 450] * 6}
+    ] * 120
+    summary["sdks"] = [{**summary["sdks"][3], "source_files": ["f" * 400] * 4}] * 40
+    assert _meta_bytes(summary) > sp.SIZE_LIMIT
+    fitted = sp._fit(copy.deepcopy(summary))
+    assert _meta_bytes(fitted) <= sp.SIZE_LIMIT
+    assert fitted["truncated"] is True
+    assert len(fitted["call_sites"]) == 120  # the sites themselves stay
+    assert all(c["origin_evidence"] == [] for c in fitted["call_sites"])
+    assert all(s["source_files"] == [] for s in fitted["sdks"])
+
+
+def test_a_new_format_worst_case_stays_under_the_size_limit() -> None:
+    from privacy_fakes import contract_v22
+
+    section = contract_v22(_section())
+    worst = _worst_case()
+    for c in worst["call_sites"]:
+        c["origin"]["evidence"] = [f"references:L{'x' * 200};"] * 12
+        c["bridge"] = {"kind": "react_native", "entry": "L" + "y" * 400 + ";->m"}
+    for r in worst["data_safety"]["rows"]:
+        r["coverage_caveat"] = "c" * 2_000
+    for s in worst["sdks"]:
+        s["detection"] = [{"kind": "source_file", "value": "z" * 300}] * 50
+    worst["coverage"] = section["coverage"]
+    summary = sp.privacy_summary(worst)
+    assert summary["truncated"] is True
+    assert _meta_bytes(summary) <= sp.SIZE_LIMIT
+    assert summary["status"] == "success"

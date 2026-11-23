@@ -1,0 +1,1462 @@
+{
+ "_note": "Trimmed real Dexray Insight output (feature/static-privacy-layer f63de38) for the Spin Electric Scooters APK v2.21.0 (React Native): general_info and the privacy_analysis section, cut to the rows personal.phone_number, actions_in_app.user_generated_content, audio.music_files, audio.other, financial.purchase_history with all their call sites, the consent control's call site, and the SDKs, findings, flags and references they name.",
+ "apk_overview": {
+  "general_info": {
+   "package_name": "pm.spin",
+   "android_version_name": "2.21.0",
+   "android_version_code": "13186"
+  }
+ },
+ "privacy_analysis": {
+  "schema_version": 1,
+  "status": "success",
+  "errors": [],
+  "generator": {
+   "module": "privacy_analysis",
+   "insight_version": "2.1.1",
+   "catalogue_version": "2026.11.0",
+   "catalogue_digest": "7ad7e21f3e16af45",
+   "android_reference_api": 35,
+   "execution_time": 1.083
+  },
+  "app": {
+   "package": "pm.spin",
+   "min_sdk": 21,
+   "target_sdk": 28,
+   "app_namespaces": [
+    "pm.spin"
+   ],
+   "application_class": "pm.spin.MainApplication"
+  },
+  "disclaimer": "Draft from static analysis. It shows what the code can access and what bundled SDKs document that they collect. It does not show that data leaves the device; that needs runtime evidence.",
+  "coverage": {
+   "dex_files": 3,
+   "classes_total": 22691,
+   "classes_obfuscated": 2,
+   "obfuscation_level": "none",
+   "secondary_code": [],
+   "code_outside_dex": [
+    "react_native"
+   ],
+   "provider_reads_unresolved": 54,
+   "limits_hit": [
+    "reachability_budget:37"
+   ],
+   "notes": [
+    "3 provider reads have URI evidence only outside the reading method; they are not typed",
+    "4 catalogued SDK APIs were not found by name (removed or renamed by R8, or not bundled): consent.appsflyer.consent_data, consent.firebase.consent_mode, ids.firebase.fcm_token, sink.appsflyer.log_event_v6",
+    "Code loaded at runtime (from assets or downloads) and native code are not analysed.",
+    "SDK attribution covers the curated SDK list only; other third-party code is shown by package name."
+   ],
+   "code_analysed": true,
+   "reduced_by": [
+    "react_native"
+   ],
+   "own_data_reads_skipped": 0
+  },
+  "data_safety": {
+   "rows": [
+    {
+     "data_type": "personal.phone_number",
+     "category": "personal",
+     "label": "Phone number",
+     "category_label": "Personal info",
+     "status": "may_be_collected",
+     "confidence": "medium",
+     "hidden_by_default": false,
+     "origins": [
+      {
+       "type": "sdk",
+       "sdk_id": "stripe_3ds2",
+       "name": "Stripe Android SDK (3DS2 + fraud signals)",
+       "call_site_count": 1
+      },
+      {
+       "type": "library",
+       "sdk_id": null,
+       "name": "com.facebook.reactnative",
+       "call_site_count": 1
+      },
+      {
+       "type": "library",
+       "sdk_id": null,
+       "name": "com.learnium.RNDeviceInfo",
+       "call_site_count": 1
+      }
+     ],
+     "permissions": [],
+     "sdks_collecting": [],
+     "sharing_hint": {
+      "value": "service_provider_likely",
+      "confidence": "low",
+      "sdk_ids": [
+       "meta_app_events"
+      ],
+      "reason": "Only analytics, crash or engagement SDKs can handle this type. They usually act as service providers, which Google exempts from sharing."
+     },
+     "purpose_hints": [
+      "analytics"
+     ],
+     "call_site_count": 3,
+     "evidence": [
+      {
+       "kind": "api_call_site",
+       "confidence": "low",
+       "source": "catalogue:tel.line1_number",
+       "api_id": "tel.line1_number",
+       "origin": {
+        "type": "sdk",
+        "sdk_id": "stripe_3ds2",
+        "name": "Stripe Android SDK (3DS2 + fraud signals)"
+       },
+       "count": 1,
+       "call_site_ids": [
+        "cs-0137"
+       ]
+      },
+      {
+       "kind": "api_call_site",
+       "confidence": "low",
+       "source": "catalogue:tel.line1_number",
+       "api_id": "tel.line1_number",
+       "origin": {
+        "type": "library",
+        "sdk_id": null,
+        "name": "com.learnium.RNDeviceInfo"
+       },
+       "count": 1,
+       "call_site_ids": [
+        "cs-0136"
+       ]
+      },
+      {
+       "kind": "sdk_sink_call",
+       "confidence": "medium",
+       "source": "catalogue:sink.facebook.set_user_data",
+       "api_id": "sink.facebook.set_user_data",
+       "origin": {
+        "type": "library",
+        "sdk_id": null,
+        "name": "com.facebook.reactnative"
+       },
+       "count": 1,
+       "call_site_ids": [
+        "cs-0130"
+       ],
+       "sdk_id": "meta_app_events"
+      }
+     ],
+     "compliance": [
+      "MASWE-0073",
+      "GDPR-13",
+      "BSI-O.Purp_1",
+      "MASTG-TEST-0318"
+     ],
+     "coverage_caveat": "Not analysed: React Native (JavaScript) code; evidence for this type can be missing."
+    },
+    {
+     "data_type": "financial.purchase_history",
+     "category": "financial",
+     "label": "Purchase history",
+     "category_label": "Financial info",
+     "status": "possible",
+     "confidence": "low",
+     "hidden_by_default": true,
+     "origins": [],
+     "permissions": [],
+     "sdks_collecting": [
+      "firebase_analytics",
+      "meta_app_events"
+     ],
+     "sharing_hint": {
+      "value": "service_provider_likely",
+      "confidence": "low",
+      "sdk_ids": [
+       "firebase_analytics",
+       "meta_app_events"
+      ],
+      "reason": "Only analytics, crash or engagement SDKs can handle this type. They usually act as service providers, which Google exempts from sharing."
+     },
+     "purpose_hints": [
+      "analytics"
+     ],
+     "call_site_count": 0,
+     "evidence": [
+      {
+       "kind": "sdk_present",
+       "confidence": "low",
+       "source": "vendor:google-analytics-data-disclosure",
+       "sdk_id": "firebase_analytics",
+       "mode": "depends_on_usage",
+       "collects_status": "runtime_controlled",
+       "item": "in_app_purchases",
+       "note": "Automatic only for Google Play in-app purchases."
+      },
+      {
+       "kind": "sdk_present",
+       "confidence": "low",
+       "source": "vendor:vendor-meta-getstarted",
+       "sdk_id": "meta_app_events",
+       "mode": "depends_on_usage",
+       "collects_status": "active",
+       "item": "google_play_iap_events",
+       "note": "Completed Google Play in-app purchases are auto-logged as events."
+      }
+     ],
+     "compliance": [
+      "MASWE-0073",
+      "GDPR-13",
+      "BSI-O.Purp_1",
+      "MASTG-TEST-0318"
+     ],
+     "coverage_caveat": "Not analysed: React Native (JavaScript) code; evidence for this type can be missing."
+    },
+    {
+     "data_type": "audio.music_files",
+     "category": "audio",
+     "label": "Music files",
+     "category_label": "Audio files",
+     "status": "possible",
+     "confidence": "low",
+     "hidden_by_default": false,
+     "origins": [
+      {
+       "type": "library",
+       "sdk_id": null,
+       "name": "com.imagepicker.utils",
+       "call_site_count": 1
+      }
+     ],
+     "permissions": [
+      "android.permission.READ_EXTERNAL_STORAGE",
+      "android.permission.WRITE_EXTERNAL_STORAGE"
+     ],
+     "sdks_collecting": [],
+     "sharing_hint": null,
+     "purpose_hints": [],
+     "call_site_count": 1,
+     "evidence": [
+      {
+       "kind": "content_uri",
+       "confidence": "low",
+       "source": "catalogue:prov.media_audio",
+       "api_id": "prov.media_audio",
+       "origin": {
+        "type": "library",
+        "sdk_id": null,
+        "name": "com.imagepicker.utils"
+       },
+       "count": 1,
+       "call_site_ids": [
+        "cs-0125"
+       ]
+      },
+      {
+       "kind": "permission_declared",
+       "confidence": "low",
+       "source": "permissions:declare-data-use",
+       "permission": "android.permission.READ_EXTERNAL_STORAGE"
+      },
+      {
+       "kind": "permission_declared",
+       "confidence": "low",
+       "source": "permissions:declare-data-use",
+       "permission": "android.permission.WRITE_EXTERNAL_STORAGE"
+      }
+     ],
+     "compliance": [
+      "MASWE-0073",
+      "GDPR-13",
+      "BSI-O.Purp_1",
+      "MASTG-TEST-0318"
+     ],
+     "coverage_caveat": "Not analysed: React Native (JavaScript) code; evidence for this type can be missing."
+    },
+    {
+     "data_type": "audio.other",
+     "category": "audio",
+     "label": "Other audio files",
+     "category_label": "Audio files",
+     "status": "possible",
+     "confidence": "low",
+     "hidden_by_default": true,
+     "origins": [],
+     "permissions": [
+      "android.permission.READ_EXTERNAL_STORAGE",
+      "android.permission.WRITE_EXTERNAL_STORAGE"
+     ],
+     "sdks_collecting": [],
+     "sharing_hint": null,
+     "purpose_hints": [],
+     "call_site_count": 0,
+     "evidence": [
+      {
+       "kind": "permission_declared",
+       "confidence": "low",
+       "source": "permissions:declare-data-use",
+       "permission": "android.permission.READ_EXTERNAL_STORAGE"
+      },
+      {
+       "kind": "permission_declared",
+       "confidence": "low",
+       "source": "permissions:declare-data-use",
+       "permission": "android.permission.WRITE_EXTERNAL_STORAGE"
+      }
+     ],
+     "compliance": [
+      "MASWE-0073",
+      "GDPR-13",
+      "BSI-O.Purp_1"
+     ],
+     "coverage_caveat": "Not analysed: React Native (JavaScript) code; evidence for this type can be missing."
+    },
+    {
+     "data_type": "actions_in_app.user_generated_content",
+     "category": "actions_in_app",
+     "label": "Other user-generated content",
+     "category_label": "App activity",
+     "status": "possible",
+     "confidence": "low",
+     "hidden_by_default": false,
+     "origins": [
+      {
+       "type": "library",
+       "sdk_id": null,
+       "name": "com.facebook.react",
+       "call_site_count": 2
+      }
+     ],
+     "permissions": [],
+     "sdks_collecting": [],
+     "sharing_hint": null,
+     "purpose_hints": [],
+     "call_site_count": 2,
+     "evidence": [
+      {
+       "kind": "api_call_site",
+       "confidence": "low",
+       "source": "catalogue:clip.primary_clip",
+       "api_id": "clip.primary_clip",
+       "origin": {
+        "type": "library",
+        "sdk_id": null,
+        "name": "com.facebook.react"
+       },
+       "count": 2,
+       "call_site_ids": [
+        "cs-0025",
+        "cs-0026"
+       ]
+      }
+     ],
+     "compliance": [
+      "MASWE-0073",
+      "GDPR-13",
+      "BSI-O.Purp_1",
+      "MASTG-TEST-0318"
+     ],
+     "coverage_caveat": "Not analysed: React Native (JavaScript) code; evidence for this type can be missing."
+    }
+   ]
+  },
+  "call_sites": [
+   {
+    "id": "cs-0025",
+    "api_id": "clip.primary_clip",
+    "api_label": "ClipboardManager.getPrimaryClip",
+    "api": "Landroid/content/ClipboardManager;->getPrimaryClip()Landroid/content/ClipData;",
+    "match": "method_call",
+    "role": "source",
+    "data_types": [
+     "actions_in_app.user_generated_content"
+    ],
+    "caller": {
+     "class": "Lcom/facebook/react/modules/clipboard/ClipboardModule;",
+     "method": "getString",
+     "descriptor": "(Lcom/facebook/react/bridge/Promise;)V",
+     "offset": 8
+    },
+    "origin": {
+     "type": "library",
+     "sdk_id": null,
+     "name": "com.facebook.react",
+     "confidence": "medium",
+     "rule": "third_party_package",
+     "via": [],
+     "evidence": [
+      "package:com.facebook.react"
+     ]
+    },
+    "reachability": "bridge_entry",
+    "chain": [
+     "Lcom/facebook/react/modules/clipboard/ClipboardModule;->getString"
+    ],
+    "uri_evidence": null,
+    "permission": {
+     "required": null,
+     "declared": [],
+     "satisfied": null
+    },
+    "api_level": {
+     "since": 11,
+     "deprecated": null,
+     "removed": null,
+     "effective_until": null,
+     "effective_for_app": true
+    },
+    "evidence_kind": "api_call_site",
+    "confidence": "low",
+    "bridge": {
+     "kind": "react_native",
+     "entry": "Lcom/facebook/react/modules/clipboard/ClipboardModule;->getString",
+     "name_in_bundle": true
+    }
+   },
+   {
+    "id": "cs-0026",
+    "api_id": "clip.primary_clip",
+    "api_label": "ClipboardManager.getPrimaryClip",
+    "api": "Landroid/content/ClipboardManager;->getPrimaryClip()Landroid/content/ClipData;",
+    "match": "method_call",
+    "role": "source",
+    "data_types": [
+     "actions_in_app.user_generated_content"
+    ],
+    "caller": {
+     "class": "Lcom/facebook/react/modules/clipboard/ClipboardModule;",
+     "method": "getString",
+     "descriptor": "(Lcom/facebook/react/bridge/Promise;)V",
+     "offset": 38
+    },
+    "origin": {
+     "type": "library",
+     "sdk_id": null,
+     "name": "com.facebook.react",
+     "confidence": "medium",
+     "rule": "third_party_package",
+     "via": [],
+     "evidence": [
+      "package:com.facebook.react"
+     ]
+    },
+    "reachability": "bridge_entry",
+    "chain": [
+     "Lcom/facebook/react/modules/clipboard/ClipboardModule;->getString"
+    ],
+    "uri_evidence": null,
+    "permission": {
+     "required": null,
+     "declared": [],
+     "satisfied": null
+    },
+    "api_level": {
+     "since": 11,
+     "deprecated": null,
+     "removed": null,
+     "effective_until": null,
+     "effective_for_app": true
+    },
+    "evidence_kind": "api_call_site",
+    "confidence": "low",
+    "bridge": {
+     "kind": "react_native",
+     "entry": "Lcom/facebook/react/modules/clipboard/ClipboardModule;->getString",
+     "name_in_bundle": true
+    }
+   },
+   {
+    "id": "cs-0027",
+    "api_id": "consent.firebase.analytics_collection",
+    "api_label": "FirebaseAnalytics.setAnalyticsCollectionEnabled",
+    "api": "Lcom/google/firebase/analytics/FirebaseAnalytics;->setAnalyticsCollectionEnabled(Z)V",
+    "match": "method_call",
+    "role": "consent_control",
+    "data_types": [],
+    "caller": {
+     "class": "Lio/invertase/firebase/analytics/RNFirebaseAnalytics;",
+     "method": "setAnalyticsCollectionEnabled",
+     "descriptor": "(Ljava/lang/Boolean;)V",
+     "offset": 24
+    },
+    "origin": {
+     "type": "library",
+     "sdk_id": null,
+     "name": "io.invertase.firebase",
+     "confidence": "medium",
+     "rule": "third_party_package",
+     "via": [],
+     "evidence": [
+      "package:io.invertase.firebase"
+     ]
+    },
+    "reachability": "bridge_entry",
+    "chain": [
+     "Lio/invertase/firebase/analytics/RNFirebaseAnalytics;->setAnalyticsCollectionEnabled"
+    ],
+    "uri_evidence": null,
+    "permission": {
+     "required": null,
+     "declared": [],
+     "satisfied": null
+    },
+    "api_level": {
+     "since": null,
+     "deprecated": null,
+     "removed": null,
+     "effective_until": null,
+     "effective_for_app": true
+    },
+    "evidence_kind": null,
+    "confidence": "medium",
+    "bridge": {
+     "kind": "react_native",
+     "entry": "Lio/invertase/firebase/analytics/RNFirebaseAnalytics;->setAnalyticsCollectionEnabled",
+     "name_in_bundle": true
+    }
+   },
+   {
+    "id": "cs-0125",
+    "api_id": "prov.media_audio",
+    "api_label": "MediaStore audio read",
+    "api": "Landroid/content/ContentResolver;->query(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;",
+    "match": "provider_read",
+    "role": "source",
+    "data_types": [
+     "audio.music_files",
+     "audio.sound_recordings"
+    ],
+    "caller": {
+     "class": "Lcom/imagepicker/utils/RealPathUtil;",
+     "method": "getRealPathFromURI",
+     "descriptor": "(Landroid/content/Context;Landroid/net/Uri;)Ljava/lang/String;",
+     "offset": 324
+    },
+    "origin": {
+     "type": "library",
+     "sdk_id": null,
+     "name": "com.imagepicker.utils",
+     "confidence": "medium",
+     "rule": "third_party_package",
+     "via": [
+      "Lcom/imagepicker/utils/RealPathUtil;->getDataColumn"
+     ],
+     "evidence": [
+      "package:com.imagepicker.utils"
+     ]
+    },
+    "reachability": "unknown",
+    "chain": [
+     "Lcom/imagepicker/utils/RealPathUtil;->getRealPathFromURI"
+    ],
+    "uri_evidence": {
+     "kind": "static_field",
+     "value": "Landroid/provider/MediaStore$Audio$Media;->EXTERNAL_CONTENT_URI:Landroid/net/Uri;",
+     "where": "caller"
+    },
+    "permission": {
+     "required": {
+      "any_of": [
+       "android.permission.READ_MEDIA_AUDIO",
+       "android.permission.READ_EXTERNAL_STORAGE"
+      ]
+     },
+     "declared": [
+      "android.permission.READ_EXTERNAL_STORAGE"
+     ],
+     "satisfied": true
+    },
+    "api_level": {
+     "since": 1,
+     "deprecated": null,
+     "removed": null,
+     "effective_until": null,
+     "effective_for_app": true
+    },
+    "evidence_kind": "content_uri",
+    "confidence": "low",
+    "bridge": null
+   },
+   {
+    "id": "cs-0130",
+    "api_id": "sink.facebook.set_user_data",
+    "api_label": "AppEventsLogger.setUserData",
+    "api": "Lcom/facebook/appevents/AppEventsLogger;->setUserData(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+    "match": "method_call",
+    "role": "sink",
+    "data_types": [
+     "personal.email_address",
+     "personal.name",
+     "personal.phone_number",
+     "personal.physical_address"
+    ],
+    "caller": {
+     "class": "Lcom/facebook/reactnative/androidsdk/FBAppEventsLoggerModule;",
+     "method": "setUserData",
+     "descriptor": "(Lcom/facebook/react/bridge/ReadableMap;)V",
+     "offset": 120
+    },
+    "origin": {
+     "type": "library",
+     "sdk_id": null,
+     "name": "com.facebook.reactnative",
+     "confidence": "medium",
+     "rule": "third_party_package",
+     "via": [],
+     "evidence": [
+      "package:com.facebook.reactnative"
+     ]
+    },
+    "reachability": "bridge_entry",
+    "chain": [
+     "Lcom/facebook/reactnative/androidsdk/FBAppEventsLoggerModule;->setUserData"
+    ],
+    "uri_evidence": null,
+    "permission": {
+     "required": null,
+     "declared": [],
+     "satisfied": null
+    },
+    "api_level": {
+     "since": null,
+     "deprecated": null,
+     "removed": null,
+     "effective_until": null,
+     "effective_for_app": true
+    },
+    "evidence_kind": "sdk_sink_call",
+    "confidence": "medium",
+    "bridge": {
+     "kind": "react_native",
+     "entry": "Lcom/facebook/reactnative/androidsdk/FBAppEventsLoggerModule;->setUserData",
+     "name_in_bundle": true
+    }
+   },
+   {
+    "id": "cs-0136",
+    "api_id": "tel.line1_number",
+    "api_label": "TelephonyManager.getLine1Number",
+    "api": "Landroid/telephony/TelephonyManager;->getLine1Number()Ljava/lang/String;",
+    "match": "method_call",
+    "role": "source",
+    "data_types": [
+     "personal.phone_number"
+    ],
+    "caller": {
+     "class": "Lcom/learnium/RNDeviceInfo/RNDeviceModule;",
+     "method": "getPhoneNumberSync",
+     "descriptor": "()Ljava/lang/String;",
+     "offset": 136
+    },
+    "origin": {
+     "type": "library",
+     "sdk_id": null,
+     "name": "com.learnium.RNDeviceInfo",
+     "confidence": "medium",
+     "rule": "third_party_package",
+     "via": [],
+     "evidence": [
+      "package:com.learnium.RNDeviceInfo"
+     ]
+    },
+    "reachability": "bridge_entry",
+    "chain": [
+     "Lcom/learnium/RNDeviceInfo/RNDeviceModule;->getPhoneNumberSync"
+    ],
+    "uri_evidence": null,
+    "permission": {
+     "required": {
+      "any_of": [
+       "android.permission.READ_PHONE_NUMBERS",
+       "android.permission.READ_PHONE_STATE",
+       "android.permission.READ_SMS"
+      ]
+     },
+     "declared": [],
+     "satisfied": false
+    },
+    "api_level": {
+     "since": 1,
+     "deprecated": 33,
+     "removed": null,
+     "effective_until": null,
+     "effective_for_app": true
+    },
+    "evidence_kind": "api_call_site",
+    "confidence": "low",
+    "bridge": {
+     "kind": "react_native",
+     "entry": "Lcom/learnium/RNDeviceInfo/RNDeviceModule;->getPhoneNumberSync",
+     "name_in_bundle": true
+    }
+   },
+   {
+    "id": "cs-0137",
+    "api_id": "tel.line1_number",
+    "api_label": "TelephonyManager.getLine1Number",
+    "api": "Landroid/telephony/TelephonyManager;->getLine1Number()Ljava/lang/String;",
+    "match": "method_call",
+    "role": "source",
+    "data_types": [
+     "personal.phone_number"
+    ],
+    "caller": {
+     "class": "Lcom/stripe/android/stripe3ds2/init/b;",
+     "method": "a",
+     "descriptor": "()Ljava/util/Map;",
+     "offset": 776
+    },
+    "origin": {
+     "type": "sdk",
+     "sdk_id": "stripe_3ds2",
+     "name": "Stripe Android SDK (3DS2 + fraud signals)",
+     "confidence": "high",
+     "rule": "sdk_prefix",
+     "via": [],
+     "evidence": [
+      "prefix:com.stripe.android.stripe3ds2."
+     ]
+    },
+    "reachability": "unknown",
+    "chain": [
+     "Lcom/stripe/android/stripe3ds2/init/b;->a"
+    ],
+    "uri_evidence": null,
+    "permission": {
+     "required": {
+      "any_of": [
+       "android.permission.READ_PHONE_NUMBERS",
+       "android.permission.READ_PHONE_STATE",
+       "android.permission.READ_SMS"
+      ]
+     },
+     "declared": [],
+     "satisfied": false
+    },
+    "api_level": {
+     "since": 1,
+     "deprecated": 33,
+     "removed": null,
+     "effective_until": null,
+     "effective_for_app": true
+    },
+    "evidence_kind": "api_call_site",
+    "confidence": "low",
+    "bridge": null
+   }
+  ],
+  "sdks": [
+   {
+    "id": "firebase_analytics",
+    "name": "Google Analytics for Firebase",
+    "role": "analytics",
+    "confidence": "high",
+    "detection": [
+     {
+      "kind": "class_prefix",
+      "value": "com.google.android.gms.measurement.",
+      "count": 307
+     },
+     {
+      "kind": "class_prefix",
+      "value": "com.google.firebase.analytics.",
+      "count": 23
+     },
+     {
+      "kind": "class_anchor",
+      "value": "com.google.firebase.analytics.FirebaseAnalytics"
+     },
+     {
+      "kind": "manifest_component",
+      "value": "com.google.android.gms.measurement.AppMeasurementReceiver"
+     },
+     {
+      "kind": "manifest_component",
+      "value": "com.google.android.gms.measurement.AppMeasurementService"
+     },
+     {
+      "kind": "manifest_meta_data",
+      "value": "com.google.firebase.components:com.google.firebase.analytics.connector.internal.AnalyticsConnectorRegistrar"
+     },
+     {
+      "kind": "string_anchor",
+      "value": "app-measurement.com"
+     },
+     {
+      "kind": "string_anchor",
+      "value": "firebase_analytics_collection_deactivated"
+     },
+     {
+      "kind": "string_anchor",
+      "value": "firebase_analytics_collection_enabled"
+     },
+     {
+      "kind": "string_anchor",
+      "value": "google_analytics_adid_collection_enabled"
+     },
+     {
+      "kind": "string_anchor",
+      "value": "google_analytics_default_allow_ad_personalization_signals"
+     },
+     {
+      "kind": "tracker_analysis",
+      "value": "google_firebase_analytics"
+     }
+    ],
+    "recipient_labels": [
+     "Google Analytics"
+    ],
+    "tracker_db_ids": [
+     "google_firebase_analytics"
+    ],
+    "collects": [
+     {
+      "data_type": "identifiers.other",
+      "item": "app_instance_id",
+      "mode": "auto",
+      "status": "runtime_controlled",
+      "source": "vendor:google-analytics-data-disclosure"
+     },
+     {
+      "data_type": "identifiers.other",
+      "item": "advertising_id",
+      "mode": "auto",
+      "status": "runtime_controlled",
+      "source": "vendor:google-analytics-data-disclosure"
+     },
+     {
+      "data_type": "location.approx_location",
+      "item": "masked_ip_address",
+      "mode": "auto",
+      "status": "runtime_controlled",
+      "source": "vendor:google-analytics-data-disclosure"
+     },
+     {
+      "data_type": "financial.purchase_history",
+      "item": "in_app_purchases",
+      "mode": "depends_on_usage",
+      "status": "runtime_controlled",
+      "source": "vendor:google-analytics-data-disclosure"
+     },
+     {
+      "data_type": "actions_in_app.user_interaction",
+      "item": "app_lifecycle_events",
+      "mode": "auto",
+      "status": "runtime_controlled",
+      "source": "vendor:google-analytics-data-disclosure"
+     },
+     {
+      "data_type": "personal.personal_identifiers",
+      "item": "user_id",
+      "mode": "depends_on_usage",
+      "status": "runtime_controlled",
+      "source": "vendor:google-analytics-data-disclosure"
+     }
+    ],
+    "flags": [
+     "firebase_analytics_collection_deactivated",
+     "firebase_analytics_collection_enabled",
+     "google_analytics_adid_collection_enabled",
+     "google_analytics_default_allow_ad_personalization_signals",
+     "google_analytics_default_allow_ad_storage",
+     "google_analytics_default_allow_ad_user_data",
+     "google_analytics_default_allow_analytics_storage"
+    ],
+    "call_site_count": 7,
+    "sharing_hint": "service_provider_likely",
+    "references": {
+     "vendor_disclosure": "https://support.google.com/analytics/answer/11582702",
+     "play_sdk_index": null
+    },
+    "prefix_sources": [
+     "vendor-firebase-analytics-ref",
+     "vendor-gms-measurement-ref"
+    ]
+   },
+   {
+    "id": "meta_app_events",
+    "name": "Meta App Events (Facebook SDK)",
+    "role": "analytics",
+    "confidence": "high",
+    "detection": [
+     {
+      "kind": "class_prefix",
+      "value": "com.facebook.appevents.",
+      "count": 140
+     },
+     {
+      "kind": "class_anchor",
+      "value": "com.facebook.appevents.AppEventsLogger"
+     },
+     {
+      "kind": "manifest_meta_data",
+      "value": "com.facebook.sdk.ApplicationId"
+     },
+     {
+      "kind": "tracker_analysis",
+      "value": "facebook_analytics"
+     },
+     {
+      "kind": "tracker_analysis",
+      "value": "facebook_sdk"
+     }
+    ],
+    "recipient_labels": [
+     "Meta"
+    ],
+    "tracker_db_ids": [
+     "facebook_sdk",
+     "facebook_analytics"
+    ],
+    "collects": [
+     {
+      "data_type": "actions_in_app.user_interaction",
+      "item": "install_launch_events",
+      "mode": "auto",
+      "status": "active",
+      "source": "vendor:vendor-meta-getstarted"
+     },
+     {
+      "data_type": "financial.purchase_history",
+      "item": "google_play_iap_events",
+      "mode": "depends_on_usage",
+      "status": "active",
+      "source": "vendor:vendor-meta-getstarted"
+     },
+     {
+      "data_type": "identifiers.other",
+      "item": "advertiser_id",
+      "mode": "auto",
+      "status": "active",
+      "source": "vendor:vendor-meta-getstarted"
+     },
+     {
+      "data_type": "app_performance.crash_logs",
+      "item": "sdk_crash_report",
+      "mode": "depends_on_usage",
+      "status": "active",
+      "source": "vendor:vendor-meta-autolog"
+     }
+    ],
+    "flags": [
+     "com.facebook.sdk.AdvertiserIDCollectionEnabled",
+     "com.facebook.sdk.AutoInitEnabled",
+     "com.facebook.sdk.AutoLogAppEventsEnabled",
+     "com.facebook.sdk.AutoLogMetaDataEnabled",
+     "com.facebook.sdk.AutoLogProductImprovementEnabled"
+    ],
+    "call_site_count": 0,
+    "sharing_hint": "possible_sharing",
+    "references": {
+     "vendor_disclosure": "https://developers.facebook.com/docs/app-events/getting-started-app-events-android",
+     "play_sdk_index": null
+    },
+    "prefix_sources": [
+     "vendor-meta-sdk-core-src"
+    ]
+   },
+   {
+    "id": "appsflyer",
+    "name": "AppsFlyer",
+    "role": "attribution",
+    "confidence": "high",
+    "detection": [
+     {
+      "kind": "class_prefix",
+      "value": "com.appsflyer.",
+      "count": 179
+     },
+     {
+      "kind": "class_anchor",
+      "value": "com.appsflyer.AppsFlyerLib"
+     }
+    ],
+    "recipient_labels": [
+     "AppsFlyer"
+    ],
+    "tracker_db_ids": [
+     "appsflyer"
+    ],
+    "collects": [
+     {
+      "data_type": "identifiers.other",
+      "item": "advertising_ids",
+      "mode": "auto",
+      "status": "active",
+      "source": "vendor:vendor-appsflyer-ref"
+     },
+     {
+      "data_type": "identifiers.other",
+      "item": "oaid",
+      "mode": "depends_on_usage",
+      "status": "active",
+      "source": "vendor:vendor-appsflyer-ref"
+     },
+     {
+      "data_type": "identifiers.other",
+      "item": "android_id_imei",
+      "mode": "depends_on_usage",
+      "status": "active",
+      "source": "vendor:vendor-appsflyer-ref"
+     },
+     {
+      "data_type": "personal.personal_identifiers",
+      "item": "customer_user_id",
+      "mode": "depends_on_usage",
+      "status": "active",
+      "source": "vendor:vendor-appsflyer-ref"
+     }
+    ],
+    "flags": [],
+    "call_site_count": 8,
+    "sharing_hint": "possible_sharing",
+    "references": {
+     "vendor_disclosure": "https://support.appsflyer.com/hc/en-us/articles/4417197430289",
+     "play_sdk_index": null
+    },
+    "prefix_sources": [
+     "vendor-appsflyer-integrate"
+    ]
+   },
+   {
+    "id": "stripe_3ds2",
+    "name": "Stripe Android SDK (3DS2 + fraud signals)",
+    "role": "other",
+    "confidence": "high",
+    "detection": [
+     {
+      "kind": "class_prefix",
+      "value": "com.stripe.android.",
+      "count": 747
+     },
+     {
+      "kind": "class_prefix",
+      "value": "com.stripe.android.stripe3ds2.",
+      "count": 231
+     },
+     {
+      "kind": "class_anchor",
+      "value": "com.stripe.android.PaymentConfiguration"
+     },
+     {
+      "kind": "manifest_component",
+      "value": "com.stripe.android.stripe3ds2.views.ChallengeActivity"
+     },
+     {
+      "kind": "string_anchor",
+      "value": "api.stripe.com"
+     },
+     {
+      "kind": "string_anchor",
+      "value": "https://q.stripe.com"
+     },
+     {
+      "kind": "string_anchor",
+      "value": "m.stripe.com"
+     },
+     {
+      "kind": "string_anchor",
+      "value": "q.stripe.com"
+     }
+    ],
+    "recipient_labels": [],
+    "tracker_db_ids": [],
+    "collects": [
+     {
+      "data_type": "identifiers.other",
+      "item": "android_id_device_model_os_locale_screen_for_3ds",
+      "mode": "depends_on_usage",
+      "status": "active",
+      "source": "vendor:vendor-stripe-3ds2"
+     },
+     {
+      "data_type": "identifiers.other",
+      "item": "advanced_fraud_detection_risk_factors_muid_sid_d",
+      "mode": "auto",
+      "status": "active",
+      "source": "vendor:vendor-stripe-afd"
+     }
+    ],
+    "flags": [],
+    "call_site_count": 24,
+    "sharing_hint": "service_provider_likely",
+    "references": {
+     "vendor_disclosure": "https://support.stripe.com/questions/3d-secure-2-device-information",
+     "play_sdk_index": null
+    },
+    "prefix_sources": [
+     "vendor-stripe-gh"
+    ]
+   }
+  ],
+  "permissions": [
+   {
+    "permission": "android.permission.READ_EXTERNAL_STORAGE",
+    "max_sdk_version": null,
+    "data_types": [
+     "audio.music_files",
+     "audio.other",
+     "audio.sound_recordings",
+     "photo_video.photos",
+     "photo_video.videos",
+     "storage.files_docs"
+    ],
+    "strength": "low",
+    "dangerous": true,
+    "call_site_count": 4,
+    "source": "permissions:declare-data-use"
+   },
+   {
+    "permission": "android.permission.WRITE_EXTERNAL_STORAGE",
+    "max_sdk_version": null,
+    "data_types": [
+     "audio.music_files",
+     "audio.other",
+     "audio.sound_recordings",
+     "photo_video.photos",
+     "photo_video.videos",
+     "storage.files_docs"
+    ],
+    "strength": "low",
+    "dangerous": true,
+    "call_site_count": 0,
+    "source": "permissions:declare-data-use"
+   }
+  ],
+  "manifest_flags": [
+   {
+    "key": "firebase_analytics_collection_enabled",
+    "sdk_id": "firebase_analytics",
+    "value": null,
+    "resolved": true,
+    "scope": "application",
+    "state": "default",
+    "effect": "collection_suspended_until_enabled",
+    "default_when_absent": "on",
+    "data_types": [
+     "*"
+    ],
+    "items": null,
+    "source": "docs:firebase-configure-data-collection"
+   },
+   {
+    "key": "firebase_analytics_collection_deactivated",
+    "sdk_id": "firebase_analytics",
+    "value": null,
+    "resolved": true,
+    "scope": "application",
+    "state": "default",
+    "effect": "collection_off_permanently",
+    "default_when_absent": "on",
+    "data_types": [
+     "*"
+    ],
+    "items": null,
+    "source": "docs:firebase-configure-data-collection"
+   },
+   {
+    "key": "google_analytics_adid_collection_enabled",
+    "sdk_id": "firebase_analytics",
+    "value": null,
+    "resolved": true,
+    "scope": "application",
+    "state": "default",
+    "effect": "adid_collection_off",
+    "default_when_absent": "on",
+    "data_types": [
+     "identifiers.other"
+    ],
+    "items": [
+     "advertising_id"
+    ],
+    "source": "docs:firebase-configure-data-collection"
+   },
+   {
+    "key": "google_analytics_default_allow_analytics_storage",
+    "sdk_id": "firebase_analytics",
+    "value": null,
+    "resolved": true,
+    "scope": "application",
+    "state": "default",
+    "effect": "storage_denied_by_default",
+    "default_when_absent": null,
+    "data_types": [
+     "identifiers.other"
+    ],
+    "items": [
+     "app_instance_id"
+    ],
+    "source": "docs:google-consent-mode-app"
+   },
+   {
+    "key": "google_analytics_default_allow_ad_storage",
+    "sdk_id": "firebase_analytics",
+    "value": null,
+    "resolved": true,
+    "scope": "application",
+    "state": "default",
+    "effect": "storage_denied_by_default",
+    "default_when_absent": null,
+    "data_types": [
+     "identifiers.other"
+    ],
+    "items": [
+     "advertising_id"
+    ],
+    "source": "docs:google-consent-mode-app"
+   },
+   {
+    "key": "google_analytics_default_allow_ad_user_data",
+    "sdk_id": "firebase_analytics",
+    "value": null,
+    "resolved": true,
+    "scope": "application",
+    "state": "default",
+    "effect": "ad_personalization_off",
+    "default_when_absent": null,
+    "data_types": [],
+    "items": null,
+    "source": "docs:google-consent-mode-app"
+   },
+   {
+    "key": "google_analytics_default_allow_ad_personalization_signals",
+    "sdk_id": "firebase_analytics",
+    "value": null,
+    "resolved": true,
+    "scope": "application",
+    "state": "default",
+    "effect": "ad_personalization_off",
+    "default_when_absent": null,
+    "data_types": [],
+    "items": null,
+    "source": "docs:firebase-configure-data-collection"
+   },
+   {
+    "key": "com.facebook.sdk.AutoInitEnabled",
+    "sdk_id": "meta_app_events",
+    "value": null,
+    "resolved": true,
+    "scope": "application",
+    "state": "default",
+    "effect": "auto_init_off",
+    "default_when_absent": "on",
+    "data_types": [
+     "*"
+    ],
+    "items": null,
+    "source": "docs:meta-app-events-android"
+   },
+   {
+    "key": "com.facebook.sdk.AutoLogAppEventsEnabled",
+    "sdk_id": "meta_app_events",
+    "value": null,
+    "resolved": true,
+    "scope": "application",
+    "state": "default",
+    "effect": "auto_events_off",
+    "default_when_absent": "on",
+    "data_types": [
+     "*"
+    ],
+    "items": null,
+    "source": "docs:meta-app-events-android"
+   },
+   {
+    "key": "com.facebook.sdk.AdvertiserIDCollectionEnabled",
+    "sdk_id": "meta_app_events",
+    "value": null,
+    "resolved": true,
+    "scope": "application",
+    "state": "default",
+    "effect": "adid_collection_off",
+    "default_when_absent": "on",
+    "data_types": [
+     "identifiers.other"
+    ],
+    "items": [
+     "advertising_id"
+    ],
+    "source": "docs:meta-app-events-android"
+   },
+   {
+    "key": "com.facebook.sdk.AutoLogMetaDataEnabled",
+    "sdk_id": "meta_app_events",
+    "value": null,
+    "resolved": true,
+    "scope": "application",
+    "state": "default",
+    "effect": "metadata_off",
+    "default_when_absent": "on",
+    "data_types": [],
+    "items": null,
+    "source": "docs:meta-app-events-android"
+   },
+   {
+    "key": "com.facebook.sdk.AutoLogProductImprovementEnabled",
+    "sdk_id": "meta_app_events",
+    "value": null,
+    "resolved": true,
+    "scope": "application",
+    "state": "default",
+    "effect": "product_improvement_off",
+    "default_when_absent": "on",
+    "data_types": [],
+    "items": null,
+    "source": "docs:meta-app-events-android"
+   }
+  ],
+  "consent": {
+   "verdict": "consent_controls_only",
+   "cmps": [],
+   "tcf": {
+    "keys": [],
+    "reads": false,
+    "writes": false,
+    "readers": [],
+    "writers": []
+   },
+   "gpp": {
+    "keys": [],
+    "reads": false,
+    "writes": false,
+    "readers": [],
+    "writers": []
+   },
+   "us_privacy": {
+    "keys": [],
+    "reads": false,
+    "writes": false,
+    "readers": [],
+    "writers": []
+   },
+   "google_additional_consent": false,
+   "controls": [
+    {
+     "api_id": "consent.firebase.analytics_collection",
+     "label": "FirebaseAnalytics.setAnalyticsCollectionEnabled",
+     "origin": {
+      "type": "library",
+      "sdk_id": null,
+      "name": "io.invertase.firebase"
+     },
+     "call_site_ids": [
+      "cs-0027"
+     ]
+    }
+   ]
+  },
+  "findings": [
+   {
+    "id": "no_consent_mechanism",
+    "title": "Advertising or attribution SDKs, but no consent mechanism found",
+    "severity": "medium",
+    "confidence": "medium",
+    "summary": "AppsFlyer is present. No consent SDK (CMP), no code that writes IAB TCF consent keys and no app call to their consent controls was found. A custom or server-driven consent screen is possible; whether consent is obtained before this code runs needs a runtime check (TDDDG §25).",
+    "evidence": {
+     "call_site_ids": [],
+     "sdk_ids": [
+      "appsflyer"
+     ],
+     "permissions": [],
+     "data_types": []
+    },
+    "compliance": [
+     "MASWE-0078",
+     "GDPR-6(1)(a)",
+     "GDPR-7",
+     "TDDDG-25",
+     "BSI-O.Purp_3"
+    ]
+   },
+   {
+    "id": "broad_media_access",
+    "title": "Broad media permission without the photo picker",
+    "severity": "low",
+    "confidence": "low",
+    "summary": "READ_EXTERNAL_STORAGE is declared and no use of the Android photo picker was found. Google Play limits broad photo and video access to apps that need it.",
+    "evidence": {
+     "call_site_ids": [],
+     "sdk_ids": [],
+     "permissions": [
+      "android.permission.READ_EXTERNAL_STORAGE"
+     ],
+     "data_types": [
+      "audio.music_files",
+      "audio.other"
+     ]
+    },
+    "compliance": [
+     "MASWE-0069",
+     "GDPR-5(1)(c)"
+    ]
+   }
+  ],
+  "compliance_refs": {
+   "BSI-O.Purp_1": {
+    "framework": "BSI-TR-03161",
+    "display": "BSI TR-03161 O.Purp_1",
+    "title": "Disclose purposes and processing before installation",
+    "url": "https://www.bsi.bund.de/SharedDocs/Downloads/EN/BSI/Publications/TechGuidelines/TR03161/TR-03161-1.pdf"
+   },
+   "BSI-O.Purp_3": {
+    "framework": "BSI-TR-03161",
+    "display": "BSI TR-03161 O.Purp_3",
+    "title": "Obtain active consent before collecting personal data",
+    "url": "https://www.bsi.bund.de/SharedDocs/Downloads/EN/BSI/Publications/TechGuidelines/TR03161/TR-03161-1.pdf"
+   },
+   "GDPR-13": {
+    "framework": "GDPR",
+    "display": "GDPR Art. 13",
+    "title": "Information to be provided where personal data are collected from the data subject",
+    "url": "https://gdpr-info.eu/art-13-gdpr/"
+   },
+   "GDPR-5(1)(c)": {
+    "framework": "GDPR",
+    "display": "GDPR Art. 5(1)(c)",
+    "title": "Principles relating to processing of personal data: data minimisation",
+    "url": "https://gdpr-info.eu/art-5-gdpr/"
+   },
+   "GDPR-6(1)(a)": {
+    "framework": "GDPR",
+    "display": "GDPR Art. 6(1)(a)",
+    "title": "Lawfulness of processing: consent",
+    "url": "https://gdpr-info.eu/art-6-gdpr/"
+   },
+   "GDPR-7": {
+    "framework": "GDPR",
+    "display": "GDPR Art. 7",
+    "title": "Conditions for consent",
+    "url": "https://gdpr-info.eu/art-7-gdpr/"
+   },
+   "MASTG-TEST-0318": {
+    "framework": "MASTG",
+    "display": "MASTG-TEST-0318",
+    "title": "References to SDK APIs Known to Handle Sensitive User Data",
+    "url": "https://mas.owasp.org/MASTG/tests/android/MASVS-PRIVACY/MASTG-TEST-0318/"
+   },
+   "MASWE-0069": {
+    "framework": "MASWE",
+    "display": "MASWE-0069",
+    "title": "Usage of Non-Privacy-Preserving Functionality",
+    "url": "https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0069/"
+   },
+   "MASWE-0073": {
+    "framework": "MASWE",
+    "display": "MASWE-0073",
+    "title": "Inadequate Data Collection Declarations",
+    "url": "https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0073/"
+   },
+   "MASWE-0078": {
+    "framework": "MASWE",
+    "display": "MASWE-0078",
+    "title": "Inadequate or Ambiguous User Consent Mechanisms",
+    "url": "https://mas.owasp.org/MASWE/MASVS-PRIVACY/MASWE-0078/"
+   },
+   "TDDDG-25": {
+    "framework": "TDDDG",
+    "display": "TDDDG §25",
+    "title": "Consent for storing or reading information on the end device",
+    "url": "https://www.gesetze-im-internet.de/ttdsg/__25.html"
+   }
+  }
+ }
+}
