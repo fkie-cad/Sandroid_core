@@ -223,6 +223,9 @@ def env(monkeypatch, tmp_path, log_dir):
     monkeypatch.setattr(emu, "_STARTING_AVDS", set())
     monkeypatch.setattr(emu, "_UNFINISHED", [])
     monkeypatch.setattr(emu, "_HOOKS", {"pre_launch": [], "post_stop": []})
+    store = tmp_path / "cache" / emu.LAUNCH_STORE_NAME
+    monkeypatch.setattr(emu, "_launch_store_path", lambda: store)
+    state["store"] = store
     monkeypatch.setattr(
         emu,
         "avd_lock_files",
@@ -1906,6 +1909,70 @@ def test_each_launch_has_its_own_record(env):
     record = emu.launch_record("emulator-5560")
     assert (record["boot_id"], record["first_uptime"]) == ("boot-1", 12.5)
     assert emu.launch_record("emulator-5562") is None
+
+
+class _Qemu:
+    """psutil.Process double of the qemu behind a serial."""
+
+    def __init__(self, avd, created, pid=777):
+        self.pid = pid
+        self._avd = avd
+        self._created = created
+
+    def create_time(self):
+        return self._created
+
+    def cmdline(self):
+        return ["qemu-system-aarch64", "-avd", self._avd, "-port", "5560"]
+
+
+def _restart_sandroid(monkeypatch, qemu):
+    """A new Sandroid process: no launches in memory; the host shows ``qemu``."""
+    from sandroid.core import emulator_guard
+
+    monkeypatch.setattr(emu, "_LAUNCHES", {})
+    monkeypatch.setattr(emulator_guard, "find_emulator_process", lambda s: qemu)
+
+
+def test_launch_records_survive_a_restart_for_the_same_emulator(env, monkeypatch):
+    launch = emu.launch_avd(
+        "Pixel", AvdLaunchOptions(headless=True), port=5560, meta={"persona_id": "p7"}
+    )
+    emu.note_boot(launch.serial, "boot-1", 12.5)
+    stored = json.loads(env["store"].read_text())["emulator-5560"]
+    assert stored["launch_id"] == launch.launch_id
+    assert stored["boot_id"] == "boot-1"
+    assert stored["pid"] == 4242
+    # This process's own launch: launch_record's, not a restored one.
+    assert emu.restored_launch_record(launch.serial) is None
+    monkeypatch.setattr(emu, "_pid_alive", lambda pid: False)  # writer exited
+    _restart_sandroid(monkeypatch, _Qemu("Pixel", launch.started_wall + 2))
+    record = emu.restored_launch_record("emulator-5560")
+    assert record["restored"] is True
+    assert record["launch_id"] == launch.launch_id
+    assert emu.options_from_record(record) == AvdLaunchOptions(headless=True)
+    # SIM / persona / device preparation never see a restored record.
+    assert emu.launch_record("emulator-5560") is None
+
+
+@pytest.mark.parametrize(
+    ("avd", "offset", "writer_alive", "why"),
+    [
+        (None, 1.0, False, "the emulator exited"),
+        ("Pixel", 3600.0, False, "a later emulator on the same port"),
+        ("Other", 1.0, False, "another AVD on the port"),
+        ("Pixel", 1.0, True, "the Sandroid that wrote it still runs"),
+    ],
+)
+def test_a_stale_launch_record_is_not_restored(
+    env, monkeypatch, avd, offset, writer_alive, why
+):
+    launch = emu.launch_avd("Pixel", port=5560, meta={"persona_id": "p7"})
+    qemu = None if avd is None else _Qemu(avd, launch.started_wall + offset)
+    monkeypatch.setattr(emu, "_pid_alive", lambda pid: writer_alive)
+    monkeypatch.setattr(emu.os, "getpid", lambda: 1)  # a new process
+    _restart_sandroid(monkeypatch, qemu)
+    assert emu.restored_launch_record("emulator-5560") is None, why
 
 
 def test_a_restart_is_a_new_launch_with_the_same_meta(env):

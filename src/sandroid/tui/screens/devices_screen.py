@@ -185,6 +185,9 @@ class DeviceRow:
         screen: An emulator with a live gRPC discovery file (its phone can
             be shown in Sandroid); ``None``: not looked up (not an
             emulator, or a launch adb does not list yet).
+        restored: ``launch_options`` (and ``persona``) come from an earlier
+            Sandroid run's launch record of this very emulator
+            (:func:`~sandroid.core.emulator.restored_launch_record`).
     """
 
     serial: str
@@ -205,6 +208,7 @@ class DeviceRow:
     snapshot_warnings: tuple[tuple[str, str], ...] = ()
     unprobed: bool = False
     screen: bool | None = None
+    restored: bool = False
 
     @property
     def key(self) -> str:
@@ -359,6 +363,7 @@ def build_snapshot(
     snapshot_warnings: dict[str, dict[str, str]] | None = None,
     personas: dict[str, str] | None = None,
     screens: Collection[str] | None = None,
+    restored: dict[str, dict[str, Any]] | None = None,
 ) -> HubSnapshot:
     """Combine adb, probes, the AVD catalogue and our launches (pure).
 
@@ -390,6 +395,10 @@ def build_snapshot(
         screens: Serials of the emulators that advertise a gRPC endpoint
             (:func:`screen_serials`); ``None``: not looked up, every row's
             ``screen`` stays ``None``.
+        restored: Launch records of an earlier Sandroid run by serial,
+            checked against the running emulator
+            (:func:`~sandroid.core.emulator.restored_launch_record`): such a
+            row is "started by Sandroid" with the recorded options.
 
     Returns:
         The snapshot. Our launch not yet listed (or still offline) shows as
@@ -397,11 +406,16 @@ def build_snapshot(
         booting shows as booting; running AVDs are not offered as available;
         a launch whose process died during boot becomes a note naming its log.
     """
-    from sandroid.core.emulator import options_from_prefs, serial_port
+    from sandroid.core.emulator import (
+        options_from_prefs,
+        options_from_record,
+        serial_port,
+    )
 
     known = known or {}
     warnings = snapshot_warnings or {}
     personas = personas or {}
+    restored = restored or {}
 
     def warned(avd: str) -> tuple[tuple[str, str], ...]:
         return tuple(sorted((warnings.get(avd) or {}).items())) if avd else ()
@@ -416,7 +430,13 @@ def build_snapshot(
         booting = _launch_booting(launch, now)
         probe = probes.get(serial)
         device = known.get(serial)
-        avd_name = avd_names.get(serial) or (launch.avd if launch else "")
+        earlier = restored.get(serial) if launch is None else None
+        earlier_options = options_from_record(earlier) if earlier else None
+        avd_name = (
+            avd_names.get(serial)
+            or (launch.avd if launch else "")
+            or (str(earlier.get("avd") or "") if earlier else "")
+        )
         api = (probe.api if probe else None) or (
             getattr(device, "api_level", 0) or None
         )
@@ -441,16 +461,21 @@ def build_snapshot(
             active=serial == active_serial,
             ours=launch is not None,
             log_path=str(launch.log_path or "") if launch else "",
-            launch_options=launch.options if launch else None,
+            launch_options=launch.options if launch else earlier_options,
             saved_options=(
                 options_from_prefs(prefs, avd_name)
                 if is_emulator and avd_name
                 else None
             ),
-            persona=_persona_of(launch) or personas.get(serial, ""),
+            persona=(
+                _persona_of(launch)
+                or _record_persona(earlier)
+                or personas.get(serial, "")
+            ),
             snapshot_warnings=warned(avd_name),
             unprobed=serial in unprobed and launch is None,
             screen=(serial in screens) if is_emulator and screens is not None else None,
+            restored=earlier_options is not None,
         )
 
     for serial, launch in by_serial.items():
@@ -533,6 +558,13 @@ def _nearest_own_row(rows: Sequence[DeviceRow | AvdRow], index: int) -> int:
 def _persona_of(launch: Any) -> str:
     """The persona a launch of ours started as (``""``: none)."""
     meta = getattr(launch, "meta", None) if launch is not None else None
+    value = meta.get("persona_id") if isinstance(meta, dict) else None
+    return value if isinstance(value, str) else ""
+
+
+def _record_persona(record: dict[str, Any] | None) -> str:
+    """The persona of a (restored) launch record (``""``: none)."""
+    meta = (record or {}).get("meta")
     value = meta.get("persona_id") if isinstance(meta, dict) else None
     return value if isinstance(value, str) else ""
 
@@ -701,6 +733,9 @@ class HubCollector:
         self._lock = threading.Lock()
         self._probes: dict[str, SerialProbe] = {}
         self._avd_names: dict[str, str] = {}
+        #: Checked launch records of an earlier Sandroid run by serial (None:
+        #: none), kept while the serial is listed.
+        self._restored: dict[str, dict[str, Any] | None] = {}
         self._avds: list[Any] | None = None
         self._avds_at = 0.0
         self._pin_notes: list[str] = []
@@ -872,10 +907,13 @@ class HubCollector:
         with self._lock:
             # Per-serial caches end with the serial: a later emulator on the
             # same port may run another AVD.
-            for serial in set(self._probes) | set(self._avd_names):
+            for serial in (
+                set(self._probes) | set(self._avd_names) | set(self._restored)
+            ):
                 if serial not in listed:
                     self._probes.pop(serial, None)
                     self._avd_names.pop(serial, None)
+                    self._restored.pop(serial, None)
         # Emulators that are not ours, named from the host (their qemu
         # command line): never asked anything, but their row carries the
         # AVD name, so the AVD is not listed a second time as "running
@@ -973,6 +1011,7 @@ class HubCollector:
             probes = dict(self._probes)
             avd_names = {k: v for k, v in self._avd_names.items() if v}
         personas = self._personas(entries, unprobed)
+        restored = self._restored_records(entries, ours)
         screens = screen_serials(entry.serial for entry in entries)
         return build_snapshot(
             entries,
@@ -991,7 +1030,37 @@ class HubCollector:
             snapshot_warnings=warnings,
             personas=personas,
             screens=screens,
+            restored=restored,
         )
+
+    def _restored_records(
+        self, entries: Iterable[Any], ours: Collection[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Launch records of an earlier Sandroid run for the listed
+        emulators this session did not launch (worker thread: one ``ps``
+        per new serial, then cached while it is listed).
+        """
+        from sandroid.core import emulator
+
+        out: dict[str, dict[str, Any]] = {}
+        for entry in entries:
+            serial = entry.serial
+            if serial in ours or emulator.serial_port(serial) is None:
+                continue
+            with self._lock:
+                known = serial in self._restored
+                record = self._restored.get(serial)
+            if not known:
+                try:
+                    record = emulator.restored_launch_record(serial)
+                except Exception:
+                    logger.debug("restored launch of %s", serial, exc_info=True)
+                    record = None
+                with self._lock:
+                    self._restored[serial] = record
+            if record is not None:
+                out[serial] = record
+        return out
 
     @staticmethod
     def _personas(entries: Iterable[Any], unprobed: Collection[str]) -> dict[str, str]:
@@ -2140,9 +2209,10 @@ class DevicesScreen(ModalScreen[str | None]):
                 style=_c("text"),
             )
         if row.launch_options is not None:
+            who = "an earlier Sandroid run" if row.restored else "Sandroid"
             text.append(
-                "\nStarted by Sandroid with these options; Shift+R restarts with them "
-                "(never wipes).",
+                f"\nStarted by {who} with these options; Shift+R restarts with "
+                "them (never wipes).",
                 style=_c("dim"),
             )
         elif row.saved_options is not None:

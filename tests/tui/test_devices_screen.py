@@ -122,6 +122,38 @@ def test_build_snapshot_classifies_and_marks_active() -> None:
     assert [r.serial for r in snap.devices] == sorted(rows)
 
 
+def test_an_earlier_runs_launch_record_names_options_and_persona() -> None:
+    """After a Sandroid restart an emulator Sandroid started said "Started
+    outside Sandroid": the launch records lived in memory only.
+    """
+    entries = _entries("emulator-5572\tdevice\nemulator-5574\tdevice\n")
+    record = {
+        "launch_id": "abc",
+        "avd": "Demo8G",
+        "options": {"headless": True, "boot": "snapshot", "snapshot": "base"},
+        "meta": {"persona_id": "mara-de"},
+        "restored": True,
+    }
+    snap = build_snapshot(
+        entries, {}, {}, [], {}, [], None, 100.0, restored={"emulator-5572": record}
+    )
+    rows = {row.serial: row for row in snap.devices}
+    earlier = rows["emulator-5572"]
+    assert earlier.restored
+    assert earlier.avd_name == "Demo8G"
+    assert earlier.launch_options == AvdLaunchOptions(
+        headless=True, boot="snapshot", snapshot="base"
+    )
+    assert earlier.persona == "mara-de"
+    assert not earlier.ours  # not this session's launch
+    other = rows["emulator-5574"]
+    assert (other.restored, other.launch_options) == (False, None)
+    fake = SimpleNamespace(_failed={}, _warning_lines=DevicesScreen._warning_lines)
+    note = str(DevicesScreen._note_text(fake, earlier))
+    assert "Started by an earlier Sandroid run with these options" in note
+    assert "outside Sandroid" not in note
+
+
 def test_our_launch_not_listed_yet_is_booting_with_elapsed() -> None:
     launch = _Launch("Pixel_7", "emulator-5560", started_at=58.0)
     snap = build_snapshot([], {}, {}, [], {}, [launch], None, 100.0)

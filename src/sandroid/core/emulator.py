@@ -1760,6 +1760,7 @@ def _spawn_launch(
             if displaced is not None:  # pragma: no cover - port is reserved
                 _forget_launch(serial)  # still finished by a later reap
             _LAUNCHES[serial] = launch
+        _store_launch(launch)
         return launch
     except BaseException:
         # Whatever failed after the pre-launch hooks: no process of ours
@@ -1871,6 +1872,144 @@ def note_boot(serial: str, boot_id: str | None, uptime: float | None) -> None:
         launch.boot_noted = True
         launch.boot_id = boot_id
         launch.first_uptime = uptime
+    _store_launch(launch)
+
+
+# -- launch records across Sandroid restarts -------------------------------
+#
+# The records above live in this process. An emulator Sandroid started keeps
+# running after Sandroid exits, so the records are also written to
+# ``<cache>/emulator_launches.json`` (by serial), and the Devices screen of a
+# later Sandroid reads them back with :func:`restored_launch_record` -- only
+# after checking that the emulator now on that serial is the same process
+# (its AVD, and its qemu process started with the launch) and that the
+# Sandroid that wrote it is gone (else it is that session's). They never feed
+# :func:`launch_record`: identity SIM, persona and device preparation keep
+# trusting only this process's launches (no post-stop hooks, no fresh-boot
+# persona stage for an emulator a restored record names).
+
+#: File of the persisted launch records, below the user cache directory.
+LAUNCH_STORE_NAME = "emulator_launches.json"
+#: Persisted records older than this are dropped on the next write.
+LAUNCH_STORE_MAX_AGE = 30 * 24 * 3600.0
+#: The emulator's qemu process must have started this many seconds before
+#: (clock skew) to after (boot of the launcher) the recorded launch.
+LAUNCH_MATCH_WINDOW = (-5.0, 120.0)
+_STORE_LOCK = threading.Lock()
+
+
+def _launch_store_path() -> Path:
+    """``<paths.cache_path or ~/.cache/sandroid>/emulator_launches.json``."""
+    root: Any = None
+    try:
+        from sandroid.config import get_config
+
+        root = getattr(get_config().paths, "cache_path", None)
+    except Exception:
+        logger.debug("launch store: no configured cache path", exc_info=True)
+    return Path(root or "~/.cache/sandroid").expanduser() / LAUNCH_STORE_NAME
+
+
+def _read_launch_store() -> dict[str, Any]:
+    try:
+        data = json.loads(_launch_store_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _store_launch(launch: EmulatorLaunch) -> None:
+    """Write *launch*'s record (plus its pid) to the launch store; drop
+    expired records. Never raises.
+    """
+    try:
+        record = _record_dict(launch)
+        record["pid"] = getattr(launch.process, "pid", None)
+        record["owner_pid"] = os.getpid()
+        now = time.time()
+        with _STORE_LOCK:
+            data = {
+                serial: rec
+                for serial, rec in _read_launch_store().items()
+                if isinstance(rec, dict)
+                and now - float(rec.get("started") or 0) < LAUNCH_STORE_MAX_AGE
+            }
+            data[launch.serial] = record
+            path = _launch_store_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+            tmp.replace(path)
+    except Exception:
+        logger.debug("launch store: write failed", exc_info=True)
+
+
+def restored_launch_record(serial: str) -> dict[str, Any] | None:
+    """The record of an earlier Sandroid's launch of *serial* whose emulator
+    still runs (``"restored": True`` added), else ``None``.
+
+    Only when the emulator now on *serial* is that launch: the qemu process
+    behind the serial runs the recorded AVD and started with the recorded
+    launch (:data:`LAUNCH_MATCH_WINDOW`), so a record of an emulator that
+    exited, or of an earlier emulator on the same port, is never returned;
+    nor one a Sandroid that still runs wrote (that session's launch).
+    This process's own launches are :func:`launch_record`'s (``None`` here).
+    Blocking (one ``ps``): call it off the UI thread.
+    """
+    if not serial or get_launch(serial) is not None:
+        return None
+    record = _read_launch_store().get(serial)
+    if not isinstance(record, dict) or not record.get("launch_id"):
+        return None
+    owner = record.get("owner_pid")
+    if isinstance(owner, int) and owner != os.getpid() and _pid_alive(owner):
+        return None  # another running Sandroid's launch, not an earlier run's
+    try:
+        from sandroid.core.emulator_guard import find_emulator_process
+
+        proc = find_emulator_process(serial)
+        if proc is None:
+            return None
+        created = float(proc.create_time())
+        avd = avd_from_cmdline([str(a) for a in (proc.cmdline() or [])])
+        started = float(record.get("started") or 0)
+    except Exception:
+        logger.debug("launch store: %s not checked", serial, exc_info=True)
+        return None
+    low, high = LAUNCH_MATCH_WINDOW
+    if not avd or avd != record.get("avd") or not low <= created - started <= high:
+        return None
+    return {**record, "restored": True}
+
+
+def _pid_alive(pid: int) -> bool:
+    """A process with *pid* runs (``kill(pid, 0)``; no permission: runs)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def options_from_record(record: Mapping[str, Any]) -> AvdLaunchOptions | None:
+    """The launch options of a launch record (``record["options"]``)."""
+    opts = record.get("options")
+    if not isinstance(opts, Mapping):
+        return None
+    try:
+        return AvdLaunchOptions(
+            headless=bool(opts.get("headless")),
+            software_gpu=bool(opts.get("software_gpu")),
+            boot=str(opts.get("boot") or "normal"),
+            snapshot=opts.get("snapshot") or None,
+            save_on_exit=bool(opts.get("save_on_exit")),
+            extra_args=tuple(str(a) for a in opts.get("extra_args") or ()),
+        )
+    except Exception:
+        logger.debug("launch record options unreadable", exc_info=True)
+        return None
 
 
 def _launch_line(launch: EmulatorLaunch) -> None:
@@ -2701,6 +2840,7 @@ __all__ = [
     "note_boot",
     "options_from_cmdline",
     "options_from_prefs",
+    "options_from_record",
     "pinned_serial",
     "preferred_console_port",
     "reap_exited_launches",
@@ -2712,6 +2852,7 @@ __all__ = [
     "remembered_port",
     "rename_avd",
     "restart_emulator",
+    "restored_launch_record",
     "running_options",
     "sdk_root",
     "serial_port",
