@@ -645,6 +645,20 @@ TUI (``[tui]``)
    # /vendor/ /product/ /data/dalvik-cache/ /data/misc/ /data/system/
    # /data/app/; group cache and code_cache folders.
    # files_noise_rules = [ ... ]
+   # Network lens flow rules (edited live with R in the Network lens; Z hides
+   # flows like the selected one): {action = "hide"|"show", kind =
+   # "app"|"host"|"glob", pattern, enabled}. app = the app package exactly,
+   # host = the host or a subdomain, glob = fnmatch on host/path (query left
+   # out). The last matching rule wins, so "show" takes a hide back. Only
+   # your changes to the defaults are saved. Default: OS background traffic
+   # (connectivity checks, Play services, Google's *-pa.googleapis.com APIs,
+   # mitm.it); the spotlight app's flows skip the defaults.
+   # network_noise_rules = [
+   #   { action = "hide", kind = "host", pattern = "doubleclick.net" },
+   # ]
+   # Network lens: hide the flows the rules flag (N toggles and saves it).
+   # Off (default): every flow is shown, rule matches dimmed.
+   network_hide_noise = false
 
    # Override keys: maps a binding id (the MenuController action name) to a key
    # string, e.g. {'proxy': 'ctrl+y'}. Edited by the in-app ? keybinding editor

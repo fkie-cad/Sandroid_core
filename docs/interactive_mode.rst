@@ -220,10 +220,21 @@ End = live``, then the capture state in words (``Mitmproxy on :8080 ·
 device routed · CA installed · friTap on``).
 ``/`` filters by host, path, app or status (``/404``, ``/tls``, ``/error``
 for every errored flow; ``Esc`` clears the filter), ``T`` shows only the
-spotlight (target) app's flows, ``N`` shows OS background traffic
-(connectivity checks, Play services and Google's ``*-pa.googleapis.com``
-APIs, Sandroid's own ``mitm.it`` probe), hidden by default; the caption
-says how many flows it hides (``N: 163 OS noise hidden``). ``Home`` /
+spotlight (target) app's flows. Every flow is shown by default; flows that
+match the **flow rules** (``tui.network_noise_rules``; the defaults name OS
+background traffic: connectivity checks, Play services, Google's
+``*-pa.googleapis.com`` APIs, Sandroid's own ``mitm.it`` probe) are drawn
+dimmed, and the caption counts them (``163 match the rules, N hides
+them``). ``N`` hides them (``N: 163 hidden by rules, R lists them``) and
+remembers the choice (``tui.network_hide_noise``). ``R`` opens the rule
+editor: every hide / show rule (kinds ``app``, ``host``, ``glob`` on
+``host/path``; the last matching rule wins) with how many flows it matches;
+toggle, delete, undo, add or reset to the defaults, saved at once. ``Z``
+hides flows like the selected one: this host, its domain or this app, each
+with the number of flows it would hide; ``Enter`` for this session, ``a``
+always (saved). The spotlight app's flows skip the default rules (your own
+rules apply to them too); flows that carry an identity-profile value or are
+in the active AI filter are never hidden nor dimmed. ``Home`` /
 ``End`` jump to the first / newest flow (``End``: live again). Compressed bodies (gzip, br,
 deflate, zstd) are shown decoded; the Inspector notes the encoding. TLS
 failures are kept in the flow log too, so a later session or a reviewed run

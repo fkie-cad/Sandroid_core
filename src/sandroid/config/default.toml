@@ -248,6 +248,21 @@ show_theme_indicator = false
 #   { action = "hide", kind = "prefix", pattern = "/proc/", enabled = true },
 #   { action = "group", kind = "segment", pattern = "cache", enabled = true },
 # ]
+# Network lens flow rules (edited live in the Network lens with R; Z hides
+# flows like the selected one): "hide" flags matching flows, "show" takes an
+# earlier hide back; the last matching rule wins. kind = app (the app package
+# exactly) | host (the host or a subdomain) | glob (fnmatch on host/path, the
+# query left out). Only your changes to the defaults are saved; the defaults
+# name OS background traffic (connectivity checks, Play services, Google's
+# *-pa.googleapis.com APIs, mitm.it). The spotlight app's flows skip the
+# defaults; flows with profile values are never hidden.
+# network_noise_rules = [
+#   { action = "hide", kind = "host", pattern = "doubleclick.net", enabled = true },
+#   { action = "show", kind = "host", pattern = "mtalk.google.com", enabled = true },
+# ]
+# Network lens: hide the flows the rules flag (N toggles and saves this).
+# Off: every flow is shown and rule matches are dimmed.
+# network_hide_noise = false
 
 # Device Paths - Android device filesystem paths
 # Override these to match non-standard device setups

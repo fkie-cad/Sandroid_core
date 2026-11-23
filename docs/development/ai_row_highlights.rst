@@ -129,16 +129,19 @@ from the device*), reads the device and asks for approval.
 
    get_rows(lens, keys?[<=20], cursor?, limit?<=50, include_content?=true,
             max_bytes?=2000, scope?="shown")                       deferred, 120 s
-     -> {lens, source, scope, total, rows[{key, shown, row, digest?,
-         content?, highlights?}], next_cursor, hidden_by_lens_filters,
+     -> {lens, source, scope, total, rows[{key, shown, noise?, row,
+         digest?, content?, highlights?}], next_cursor, hidden_by_lens_filters,
          hidden_hint?, hidden_keys?, unknown_keys?, shown_basis?,
          not_in_flow_log_yet?, not_in_flow_log?}
 
 **Scope.** ``find_rows``, ``classify_rows`` and ``get_rows`` see exactly
 the rows the lens's own filters let through by default
 (``scope="shown"``): TLS failures included, rows hidden by the lens's
-filters (OS noise such as Sandroid's own ``mitm.it`` probe, app only,
-``/``, review phases; Files: hide rules, ``/``, the app filter) left out.
+filters (Network: the flow rules while ``N`` hides their matches -- by
+default every flow is shown --, app only, ``/``, review phases; Files: hide
+rules, ``/``, the app filter) left out. Network rows carry ``noise``: the
+lens's flow rules flag the row (dimmed, or hidden while ``N`` hides rule
+matches; profile-value and AI-filter rows are never flagged).
 **The AI filter is not one of them**: the snapshot's ``shown`` is computed
 like the bar's counts (``_passes(r, ai=False)`` / ``_hl_live_items``), so a
 new query under an active AI filter sees every row (never an intersection
@@ -264,11 +267,16 @@ lens never polled (it was mounted but never shown: its snapshot returns
 log (``mitmproxy_flow_log.query_flows``, the newest 2000) and Files rows
 from the monitor's event history (``get_recent_events``, one row per
 canonical path with its op letters, count, first three processes and
-first/last time). There ``shown`` follows the lens's noise rule only:
-``network_panel.is_noise`` (with the spotlight app) for Network,
-``NoiseRules.from_config().hidden_by`` for Files, rows of the active AI
-filter set exempt as in the lens. Such results carry
-``shown_basis: "noise rule only (lens not open)"``.
+first/last time). There ``shown`` follows the lens's saved rules only:
+for Network the saved flow rules (``NetworkRules.from_config()``, the
+spotlight app skipping the defaults) and the saved ``N`` choice
+(``tui.network_hide_noise``; off by default, so nothing is hidden and
+``noise`` only flags the matches), for Files
+``NoiseRules.from_config().hidden_by``; rows of the active AI filter set
+are exempt as in the lens. Rules added this session (``Z``, ``M``) live in
+the lens only, so the fallback cannot see them: such results carry
+``shown_basis`` (``SHOWN_BASIS_FALLBACK`` for Network, which says so;
+``"hide rules only (lens not open)"`` for Files).
 
 A lens that was shown and then hidden does not poll either. Its snapshot
 is a ``RowSnapshot`` (a list of rows) that also says how far the lens has
