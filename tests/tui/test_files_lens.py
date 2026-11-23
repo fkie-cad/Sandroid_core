@@ -4533,7 +4533,8 @@ def test_change_words_say_deleted_and_renamed_in_plain_words() -> None:
     _write_at(model, _fse("FSE_CREATE_FILE", old), 0)
     _write_at(model, _fse("FSE_RENAME", old, new), 5)
     assert _words(model, new) == "renamed from a.txt"
-    assert _words(model, old) == "1 write"  # the rename away came later
+    # The rename away came after the write went quiet: noted on it.
+    assert _words(model, old) == "1 write, then renamed to b.txt"
     _write_at(model, _fse("FSE_CONTENT_MODIFIED", PREFS), 0)
     _write_at(model, _fse("FSE_CONTENT_MODIFIED", PREFS), 0.2)
     _write_at(model, _fse("FSE_DELETE", PREFS), 0.5)
@@ -4851,3 +4852,124 @@ def test_a_plain_journal_file_is_no_companion() -> None:
     assert model.paths[f"{ROOT}/files/History"].ops.get("delete-journal") == 1
     _write_at(model, _fse("FSE_DELETE", f"{ROOT}/files/cache.sqlite-wal"), 30)
     assert model.paths[f"{ROOT}/files/cache.sqlite"].ops == {"delete-wal": 1}
+
+
+# -- on-device E2E round 2: read-only WAL opens, late renames -----------------
+
+
+def test_a_read_only_open_of_a_wal_database_is_no_change() -> None:
+    """A SELECT creates -wal / -shm and deletes them at close: no change.
+    A write transaction (the -wal written) is one.
+    """
+    model = FileActivity()
+    for second, kind, suffix in (
+        (0, "FSE_CREATE_FILE", "-wal"),
+        (0.01, "FSE_CREATE_FILE", "-shm"),
+        (0.2, "FSE_DELETE", "-wal"),
+        (0.21, "FSE_DELETE", "-shm"),
+    ):
+        _write_at(model, _fse(kind, DB + suffix), second)
+    act = model.paths[DB]
+    assert (act.change_count, len(act.changes)) == (0, 0)
+    assert act.stats(None).changes == 0
+    for second, kind, suffix in (
+        (10, "FSE_CREATE_FILE", "-wal"),
+        (10.01, "FSE_CREATE_FILE", "-shm"),
+        (10.05, "FSE_CONTENT_MODIFIED", "-wal"),
+        (10.1, "FSE_CREATE_FILE", "-wal"),  # joins the open change
+        (10.3, "FSE_DELETE", "-wal"),
+    ):
+        _write_at(model, _fse(kind, DB + suffix), second)
+    assert act.change_count == 1
+    (change,) = act.changes
+    assert change.members == {"-wal"}
+    assert change.writes == 2
+    # A rollback journal created right before the file's write: one change.
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", DB), 20)
+    _write_at(model, _fse("FSE_CREATE_FILE", DB + "-journal"), 20.1)
+    assert act.change_count == 2
+    assert act.changes[-1].members == {"", "-journal"}
+
+
+def test_a_late_rename_away_is_noted_on_the_files_last_change() -> None:
+    from sandroid.tui.widgets.files_panel import change_words
+
+    model = FileActivity()
+    a, b = f"{ROOT}/files/a.txt", f"{ROOT}/files/b.txt"
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", a), 0)
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", a), 0.5)
+    _write_at(model, _fse("FSE_RENAME", a, b), 5)  # the burst went quiet
+    act = model.paths[a]
+    assert act.change_count == 1  # never a change of its own
+    (change,) = act.changes
+    assert change_words(change).plain == "2 writes in 0.5 s, then renamed to b.txt"
+    # No change before: a line of its own, not counted.
+    c, d = f"{ROOT}/files/c.txt", f"{ROOT}/files/d.txt"
+    model.ingest(_items(_fse("FSE_OPEN", c)), now=T0)
+    _write_at(model, _fse("FSE_RENAME", c, d), 3)
+    act = model.paths[c]
+    assert act.change_count == 0
+    (line,) = act.changes
+    assert not line.counted
+    assert change_words(line).plain == "renamed to d.txt"
+    assert act.stats(None).changes == 0
+    # A write right after it starts a change; the line takes no writes.
+    _write_at(model, _fse("FSE_CREATE_FILE", c), 3.2)
+    assert act.change_count == 1
+    assert [x.counted for x in act.changes] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_the_changes_tab_shows_a_late_rename_away(monkeypatch) -> None:
+    monkeypatch.setattr(FilesPanel, "_selected_package", staticmethod(lambda: PKG))
+    a, b = f"{ROOT}/files/a.txt", f"{ROOT}/files/b.txt"
+    c, d = f"{ROOT}/files/c.txt", f"{ROOT}/files/d.txt"
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.activity.show_all = True
+        for second, line in (
+            (0, _fse("FSE_CONTENT_MODIFIED", a)),
+            (0.5, _fse("FSE_CONTENT_MODIFIED", a)),
+            (5, _fse("FSE_RENAME", a, b)),
+            (0, _fse("FSE_OPEN", c)),
+            (6, _fse("FSE_RENAME", c, d)),
+        ):
+            panel.ingest(_items(line), now=T0 + timedelta(seconds=second))
+        _keys(panel)
+
+        def lines(key: str) -> list[str]:
+            text = _plain(_tab(panel._inspector_for(_row(panel, key)), "Changes"))
+            return [ln.rstrip() for ln in text.splitlines() if ln]
+
+        assert lines(a) == ["10:40:00  2 writes in 0.5 s, then renamed to b.txt"]
+        assert lines(c) == ["10:40:06  renamed to d.txt"]
+        assert str(panel._cells(_row(panel, c))[3]) == ""  # nothing counted
+        await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_atomic_save_still_reads_saved_via_temp_file(monkeypatch) -> None:
+    """The temp's rename comes after its writes went quiet: it folds, counts
+    one change and its line names the temp file.
+    """
+    monkeypatch.setattr(FilesPanel, "_selected_package", staticmethod(lambda: PKG))
+    tmp, final = f"{ROOT}/files/x.0.tmp", f"{ROOT}/files/x.0"
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.ingest(_items(_fse("FSE_CREATE_FILE", tmp)), now=T0)
+        panel.ingest(
+            _items(_fse("FSE_CONTENT_MODIFIED", tmp)), now=T0 + timedelta(seconds=0.2)
+        )
+        panel.ingest(
+            _items(_fse("FSE_RENAME", tmp, final)), now=T0 + timedelta(seconds=3)
+        )
+        assert tmp not in _keys(panel)
+        row = _row(panel, final)
+        assert str(panel._cells(row)[3]) == "1×"
+        text = _plain(_tab(panel._inspector_for(row), "Changes"))
+        assert [ln.rstrip() for ln in text.splitlines() if ln] == [
+            "10:40:00  2 writes in 3.0 s, saved via temp file x.0.tmp"
+        ]
+        await pilot.pause()

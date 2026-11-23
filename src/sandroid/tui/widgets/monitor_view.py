@@ -501,6 +501,8 @@ class FileChange:
     #: The deleted directory that took the file with it (``deleted`` by a
     #: directory delete, not the file's own).
     folder: str | None = None
+    #: False for a rename-away with no change before it: shown, not counted.
+    counted: bool = True
 
     @property
     def seconds(self) -> float:
@@ -822,9 +824,15 @@ class PathActivity:
 
         The "moved away" event a rename leaves on its source (``source ==
         "renamed"``) is the rename's own: it joins an open change but never
-        starts one (the rename is counted on its destination). A
-        companion's delete (``-wal`` / ``-journal`` / ``-shm``, at the
-        database's close) is no change of the database.
+        starts one (the rename is counted on its destination). After the
+        file's last change went quiet it is noted on that change ("2 writes,
+        then renamed to b.txt"), or with no change before, on a line of its
+        own that is not counted (``counted`` False). A companion's delete
+        (``-wal`` / ``-journal`` / ``-shm``, at the database's close) is no
+        change of the database, and a companion's create never starts one:
+        a read-only ``SELECT`` on a WAL database creates and deletes
+        ``-wal`` / ``-shm``; a real transaction writes the ``-wal`` or the
+        file.
         """
         if (
             event.category not in CHANGE_CATEGORIES
@@ -835,6 +843,8 @@ class PathActivity:
             return None
         gone = event.category == "delete" and not event.via
         last = self.changes[-1] if self.changes else None
+        if last is not None and not last.counted:
+            last = None  # a rename-away's own line: nothing joins it
         if (
             last is not None
             and (event.when - last.end).total_seconds() <= CHANGE_QUIET_S
@@ -848,7 +858,15 @@ class PathActivity:
             last.note(event)
             return last
         if event.source == "renamed":
+            if last is not None:
+                last.note(event)  # "..., then renamed to b.txt"
+            else:
+                line = FileChange(event.when, event.when, 1, set(), counted=False)
+                line.note(event)
+                self.changes.append(line)
             return None
+        if event.via and event.category == "create":
+            return None  # a companion's create joins a change, never starts one
         change = FileChange(event.when, event.when, 1, {event.via}, gone)
         change.note(event)
         self.changes.append(change)

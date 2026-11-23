@@ -3727,7 +3727,7 @@ class FilesPanel(Widget):
             fits = [
                 i
                 for i, change in enumerate(changes)
-                if change.start - slack <= when <= change.end + slack
+                if change.counted and change.start - slack <= when <= change.end + slack
             ]
             if not fits:
                 continue
@@ -3812,7 +3812,7 @@ class FilesPanel(Widget):
                 style=_c("dim"),
             )
         out = Text()
-        kept = len(act.changes)
+        kept = sum(1 for c in act.changes if c.counted)
         if act.change_count > kept:
             out.append(
                 f"last {kept} of {act.change_count:,} changes\n", style=_c("dim")

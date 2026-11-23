@@ -374,7 +374,9 @@ Chromium's ``.org.chromium.Chromium.XXXXXX`` / Chrome's
 ``.com.google.Chrome.XXXXXX``; the temp file folds into the file's row
 once the rename onto it was seen; a rename from another name, such as
 ``backup.prefs.xml`` onto ``prefs.xml``, stays a row of its own). A companion deleted at
-the database's close is no change. A group row adds up its files' changes; Shift+``O`` sorts
+the database's close is no change, and neither is its creation alone (a
+read-only ``SELECT`` on a WAL database creates and deletes ``-wal`` /
+``-shm``); a write to the ``-wal`` or the file is. A group row adds up its files' changes; Shift+``O`` sorts
 by changes first. The exact event counts are in the Inspector.
 
 - ``w`` watches/unwatches the row (Spotlight Files); watched files are
@@ -528,8 +530,11 @@ by changes first. The exact event counts are in the Inspector.
   time, what the change did in plain words -- how many writes in how many
   seconds (``3 writes in 1.2 s``), ``deleted`` (``1 write, then deleted``;
   ``deleted with its folder`` when a folder delete took it), ``renamed
-  from a.tmp`` / ``renamed to b.json``, ``4 writes in 0.3 s, saved via
-  temp file x.tmp`` for an atomic save (the temp file's writes included)
+  from a.tmp`` / ``renamed to b.json`` (a rename away after the last
+  change went quiet is added to that change, ``2 writes, then renamed to
+  b.txt``; with no change before it is a line of its own, not counted),
+  ``4 writes in 0.3 s, saved via temp file x.tmp`` for an atomic save (the
+  temp file's writes included)
   -- and which companions wrote with the file (``with -journal -wal``).
   For a watched file a line
   shows the version or check the change led to, when there is one:
