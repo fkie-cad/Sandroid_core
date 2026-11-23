@@ -1393,6 +1393,11 @@ class SpotlightPanel(Widget):
         package = self._current_package()
         if not package:
             return
+        if not self._device_attached():
+            # No device (stopped, or between a stop and a restart): every
+            # tick's pidof / ps fallback only logged "device not found"
+            # warnings. The device-change handler repaints on reconnect.
+            return
         if not self._is_active_child():
             # Hidden: still notice an app that died or was restarted outside
             # Sandroid (the header shows this PID), at a lower rate.
@@ -1410,6 +1415,23 @@ class SpotlightPanel(Widget):
             exclusive=False,
             thread=True,
         )
+
+    @staticmethod
+    def _device_attached() -> bool:
+        """The session has an active device (in-memory read, no adb).
+
+        True when it cannot be told (no device manager, an error), so the
+        poll runs as before.
+        """
+        try:
+            from sandroid.core.toolbox import Toolbox
+
+            dm = Toolbox.get_device_manager()
+        except Exception:
+            return True
+        if dm is None:
+            return True
+        return getattr(dm, "active_device", True) is not None
 
     def _poll_worker(self, package: str, epoch: int | None = None) -> None:
         """Worker-thread body of the poll. Writes PID; refreshes on change.

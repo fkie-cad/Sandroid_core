@@ -514,6 +514,7 @@ def test_spotlight_pid_poll_keeps_running_while_tab_is_hidden(
     panel = SpotlightPanel(id="spotlight-panel")
     monkeypatch.setattr(panel, "_current_package", lambda: "org.wikipedia")
     monkeypatch.setattr(panel, "_is_active_child", lambda: shown)
+    monkeypatch.setattr(panel, "_device_attached", lambda: True)
     polls: list[str] = []
 
     def run_worker(work, name=None, **kw):
@@ -526,6 +527,34 @@ def test_spotlight_pid_poll_keeps_running_while_tab_is_hidden(
         panel._poll_running_state()
 
     assert polls == ["spotlight_pid_poll"] * expected_polls
+
+
+def test_spotlight_pid_poll_rests_while_no_device_is_attached(monkeypatch) -> None:
+    """With the device stopped, every 8 s tick's pidof / ps fallback logged
+    "device 'emulator-5572' not found" warnings until it came back.
+    """
+    from types import SimpleNamespace
+
+    from sandroid.core.toolbox import Toolbox
+    from sandroid.tui.widgets.spotlight_panel import SpotlightPanel
+
+    dm = SimpleNamespace(active_device=None)
+    monkeypatch.setattr(Toolbox, "get_device_manager", staticmethod(lambda: dm))
+    panel = SpotlightPanel(id="spotlight-panel")
+    monkeypatch.setattr(panel, "_current_package", lambda: "com.weather.Weather")
+    monkeypatch.setattr(panel, "_is_active_child", lambda: True)
+    polls: list[str] = []
+
+    def run_worker(work, name=None, **kw):
+        polls.append(name)
+        panel._poll_inflight = False
+
+    monkeypatch.setattr(panel, "run_worker", run_worker)
+    panel._poll_running_state()
+    assert polls == []
+    dm.active_device = SimpleNamespace(serial="emulator-5572")
+    panel._poll_running_state()
+    assert polls == ["spotlight_pid_poll"]
 
 
 # ---------------------------------------------------------------------------
