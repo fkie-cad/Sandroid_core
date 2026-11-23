@@ -53,11 +53,9 @@ from __future__ import annotations
 
 import fnmatch
 import functools
-import hashlib
 import logging
 import os
 import re
-import shlex
 import threading
 from dataclasses import dataclass
 from datetime import datetime
@@ -67,12 +65,25 @@ from typing import TYPE_CHECKING
 from textual.message import Message
 from textual.widget import Widget
 
-from sandroid.core import file_diff, file_inspect, watchlist_store
+from sandroid.core import file_diff, file_inspect, watch_pull, watchlist_store
 from sandroid.core.adb_utils import (
     canonical_device_path,
     device_glob_arg,
-    device_shell_command,
     watch_path_problem,
+)
+
+# Moved to the UI-free pull core (``core/watch_pull.py``); re-exported here
+# for the existing imports.
+from sandroid.core.watch_pull import (
+    _file_facts,
+    _pull_serial,
+    _says_missing,
+    _set_summary,
+    _timeline_rel,
+    device_set_of,
+    parse_device_facts,
+    timeline_check,
+    timeline_pull,
 )
 from sandroid.services import get_file_extraction_service, get_forensic_service
 from sandroid.services.file_extraction_service import is_sqlite_file
@@ -130,207 +141,6 @@ class _RowInfo:
 SQLITE_COMPANIONS = watchlist_store.SQLITE_COMPANIONS
 
 
-def device_set_of(
-    path: str, basename: str, device: dict[str, dict]
-) -> dict[str, str] | None:
-    """``{file name: sha256}`` of the file and the companions present on the
-    device, from ``_device_facts``; ``None`` when a hash is missing (no
-    comparison with the newest version is possible then).
-    """
-    out: dict[str, str] = {}
-    for suffix in ("", *SQLITE_COMPANIONS):
-        entry = device.get(path + suffix)
-        if entry is None:
-            if not suffix:
-                return None  # the file itself must be there
-            continue
-        sha = entry.get("sha256")
-        if not sha:
-            return None
-        out[basename + suffix] = sha
-    return out
-
-
-def _set_summary(
-    path: str,
-    basename: str,
-    device: dict[str, dict],
-    main_local: dict,
-    companions: list[dict],
-) -> dict:
-    """The ``set`` block of an acquisition record (file + -wal/-journal)."""
-    local = {
-        e["file"]: e["sha256"]
-        for e in [main_local, *(c["local"] for c in companions)]
-        if e.get("sha256")
-    }
-    device_members = device_set_of(path, basename, device)
-    mismatched = sorted(
-        name
-        for name, sha in local.items()
-        if device_members and device_members.get(name) not in (None, sha)
-    )
-    missing = sorted(set(device_members or {}) - set(local))
-    newest_member, newest = None, None
-    for suffix in ("", *SQLITE_COMPANIONS):
-        mtime = (device.get(path + suffix) or {}).get("mtime")
-        if isinstance(mtime, int) and (newest is None or mtime > newest):
-            newest_member, newest = basename + suffix, mtime
-    sizes = [main_local.get("size"), *(c["local"].get("size") for c in companions)]
-    return {
-        "hash": "sha256 over the sorted '<file name> <sha256>' lines of the members",
-        "members": sorted(local),
-        "device": device_members or {},
-        "local": local,
-        "device_sha256": (
-            watchlist_store.set_sha256(device_members) if device_members else None
-        ),
-        "local_sha256": watchlist_store.set_sha256(local) if local else None,
-        "match": None if not device_members else not (mismatched or missing),
-        "mismatched": mismatched,
-        "missing_locally": missing,
-        "size": sum(s for s in sizes if isinstance(s, int)),
-        "newest_member": newest_member,
-        "newest_mtime": newest,
-        "newest_mtime_iso": watchlist_store.iso_tz(newest) if newest else None,
-    }
-
-
-def _timeline_rel(target: Path) -> str:
-    """``target`` relative to the session timeline's folder."""
-    from sandroid.core.timeline import timeline_folder
-
-    try:
-        return os.path.relpath(target, timeline_folder())
-    except ValueError:  # another drive (Windows)
-        return str(target)
-
-
-def _pull_serial() -> str | None:
-    """The device a pull on this thread talks to (the adb target, pinned
-    per thread by ``Adb.targeting``): the ``dev`` of its timeline line.
-    """
-    try:
-        from sandroid.core.adb import Adb
-
-        return Adb.get_target_device()
-    except Exception:
-        return None
-
-
-def _says_missing(error: str) -> bool:
-    """An adb pull error that means the file is not there."""
-    text = (error or "").lower()
-    # "File not found on device" is detect_adb_pull_error's word for adb's
-    # "failed to stat remote object"; "device 'x' not found" is not a file.
-    return any(w in text for w in ("no such file", "does not exist", "file not found"))
-
-
-def timeline_pull(
-    path: str,
-    trigger: str,
-    *,
-    ok: bool,
-    version: Path | None = None,
-    file_set: dict | None = None,
-    changed: bool | None = None,
-    error: str | None = None,
-) -> int | None:
-    """A ``files/pull`` session-timeline line (never raises).
-
-    ``ref`` points to the version's ``diff.json`` (``acquisition.json`` for
-    the first version) with its sha256; the diff itself is never copied.
-    """
-    try:
-        from sandroid.core.timeline import get_timeline
-
-        _owner, rel = watchlist_store.owner_and_relative(path)
-        basename = os.path.basename(path.rstrip("/")) or "pulled_file"
-        file_set = file_set or {}
-        look = trigger == "quicklook"
-        data: dict = {
-            "path": path,
-            "version": version.name if version is not None and not look else None,
-            "size": file_set.get("size"),
-            "sha256": (file_set.get("local") or {}).get(basename),
-            "set_sha256": file_set.get("local_sha256"),
-            "changed": changed,
-            "trigger": trigger,
-            "ok": ok,
-        }
-        ref = None
-        # A quick-look copy is replaced by the next look: no ref (its sha256
-        # would read as a mismatch later); ``data`` keeps the hashes.
-        if version is not None and not look:
-            doc = version / "diff.json"
-            if not doc.is_file():
-                doc = version / "acquisition.json"
-            ref = {"path": _timeline_rel(doc), "lens": "files"}
-            sha = watchlist_store.sha256_file(doc) if doc.is_file() else None
-            if sha:
-                ref["sha256"] = sha
-        if ok and look:
-            summary = f"quick look {rel} (one copy, not a version)"
-        elif ok and version is not None:
-            short = version.name.split("_", 1)[0]
-            if changed is None:
-                state = "first version"
-            else:
-                state = "changed" if changed else "no content change"
-            summary = f"pulled {short} {rel} ({state})"
-        else:
-            data["error"] = (error or "pull failed")[:500]
-            summary = f"pull failed · {rel}"
-        return get_timeline().emit(
-            "files",
-            "pull",
-            summary=summary,
-            actor="user" if trigger in ("manual", "quicklook") else "sandroid",
-            data=data,
-            ref=ref,
-            pkg=watchlist_store.package_of(path),
-            level="info" if ok else "warn",
-            dev=_pull_serial(),
-        )
-    except Exception:
-        logger.debug("timeline: files/pull line failed", exc_info=True)
-        return None
-
-
-def timeline_check(path: str, trigger: str, same_as: str, note: str) -> int | None:
-    """A ``files/check`` session-timeline line: a pull found no change."""
-    try:
-        from sandroid.core.timeline import get_timeline
-
-        _owner, rel = watchlist_store.owner_and_relative(path)
-        checks = watchlist_store.row_dir(path) / "checks.jsonl"
-        return get_timeline().emit(
-            "files",
-            "check",
-            summary=f"{rel} unchanged (same as {same_as})",
-            actor="user" if trigger == "manual" else "sandroid",
-            data={"path": path, "same_as": same_as, "trigger": trigger, "note": note},
-            ref={"path": _timeline_rel(checks), "lens": "files"},
-            pkg=watchlist_store.package_of(path),
-            dev=_pull_serial(),
-        )
-    except Exception:
-        logger.debug("timeline: files/check line failed", exc_info=True)
-        return None
-
-
-def _file_facts(path: Path) -> tuple[int | None, str | None]:
-    """``(size, sha256)`` of a pulled file, ``(None, None)`` if unreadable."""
-    try:
-        digest = hashlib.sha256()
-        with open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 16), b""):
-                digest.update(chunk)
-        return path.stat().st_size, digest.hexdigest()
-    except OSError:
-        return None, None
-
-
 def _compute_diff(previous_main: Path, current_main: Path) -> tuple[str, bool]:
     """Diff *current_main* against *previous_main*.
 
@@ -340,31 +150,6 @@ def _compute_diff(previous_main: Path, current_main: Path) -> tuple[str, bool]:
     a staging folder that is reused). Returns ``(diff_text, changed)``.
     """
     return file_diff.diff_files(previous_main, current_main, is_sqlite_file)
-
-
-def parse_device_facts(stdout: str) -> dict[str, dict]:
-    """Parse ``stat -c '%Y %s %n'`` + ``sha256sum`` output per path.
-
-    Returns ``{path: {"mtime": int, "size": int, "sha256": str}}`` with the
-    keys that were found (a missing companion simply has no entry).
-    """
-    facts: dict[str, dict] = {}
-    for raw in (stdout or "").splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        head, _sep, rest = line.partition(" ")
-        if len(head) == 64 and all(c in "0123456789abcdef" for c in head.lower()):
-            name = rest.lstrip(" *")
-            if name:
-                facts.setdefault(name, {})["sha256"] = head.lower()
-            continue
-        parts = line.split(None, 2)
-        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
-            entry = facts.setdefault(parts[2], {})
-            entry["mtime"] = int(parts[0])
-            entry["size"] = int(parts[1])
-    return facts
 
 
 class WatchlistView(Widget):
@@ -868,15 +653,7 @@ class WatchlistView(Widget):
         return True
 
     def _quick_look_worker(self, path: str, done) -> None:
-        error: str | None = None
-        try:
-            with watchlist_store.pull_lock(f"quicklook:{path}"):
-                error = self._pull_quicklook_one(path)
-        except Exception as exc:
-            logger.warning(f"Quick look failed for {path}: {exc}")
-            watchlist_store.discard_quicklook_staging(path)
-            timeline_pull(path, "quicklook", ok=False, error=str(exc))
-            error = str(exc)
+        error = self._pull_quicklook_one(path)
         self._post(self._quick_look_done, path, error, done)
 
     def _quick_look_done(self, path: str, error: str | None, done) -> None:
@@ -886,47 +663,16 @@ class WatchlistView(Widget):
             done(path, error)
 
     def _pull_quicklook_one(self, path: str) -> str | None:
-        """Pull ``path`` (+ ``-wal``/``-journal``) into its quick-look folder.
+        """Pull ``path`` (+ ``-wal``/``-journal``) into its quick-look folder
+        (:func:`sandroid.core.watch_pull.pull_quicklook`).
 
         Runs on the worker. Returns the error, ``None`` when the copy was
         kept. A failed pull leaves the previous copy in place.
         """
-        fx = get_file_extraction_service()
-        basename = os.path.basename(path.rstrip("/")) or "pulled_file"
-        if self._device_is_dir(path):
-            # adb pull would copy the whole tree (V /sdcard) and replace the
-            # quick-look copies of every file inside it.
-            error = "a folder, not a file"
-            timeline_pull(path, "quicklook", ok=False, error=error)
-            return error
-        companions = [f"{path}{s}" for s in SQLITE_COMPANIONS]
-        device = self._device_facts([path, *companions])
-        clock = self._device_clock()
-        staging = watchlist_store.quicklook_staging(path)
-        main = staging / basename
-        result = fx.pull_file(path, str(main))
-        if not result.success:
-            watchlist_store.discard_quicklook_staging(path)
-            error = result.error or "Pull failed"
-            timeline_pull(path, "quicklook", ok=False, error=error)
-            return error
-        pulled: list[str] = []
-        if is_sqlite_file(str(main)) or any(c in device for c in companions):
-            from sandroid.core.adb_utils import quiet_adb_warnings
-
-            with quiet_adb_warnings():
-                for companion in companions:
-                    local = f"{main}{companion[len(path) :]}"
-                    if fx.pull_file(companion, local).success:
-                        pulled.append(companion)
-        now = datetime.now()
-        record = self._acquisition_record(
-            path, staging, basename, device, pulled, now, "quicklook", None,
-            self._active_mark(now), clock,
-        )  # fmt: skip
-        kept = watchlist_store.keep_quicklook(path, staging, record)
-        timeline_pull(path, "quicklook", ok=True, version=kept, file_set=record["set"])
-        return None
+        outcome = watch_pull.pull_quicklook(
+            path, access=self._access(), active_mark=self._active_mark
+        )
+        return outcome.error
 
     def pull_all(self) -> None:
         paths = sorted(self._rows)
@@ -956,73 +702,44 @@ class WatchlistView(Widget):
         event_time: datetime | None = None,
     ) -> None:
         for path in paths:
-            try:
-                # One pull of a file at a time (see watchlist_store.pull_lock).
-                with watchlist_store.pull_lock(path):
-                    self._pull_and_diff_one(path, trigger, event_time)
-            except Exception as exc:
-                logger.warning(f"Watchlist pull failed for {path}: {exc}")
-                timeline_pull(path, trigger, ok=False, error=str(exc))
-                self._post(
-                    self._apply_pull_result, path, RowState.ERROR, str(exc), None
-                )
+            # One pull of a file at a time (pull_version holds
+            # watchlist_store.pull_lock); failures come back as outcomes.
+            self._pull_and_diff_one(path, trigger, event_time)
+
+    def _access(self) -> watch_pull.PullAccess:
+        """The device access of the lens's pulls. Every member looks the
+        static helpers up at call time (tests patch them on the class).
+        """
+        return watch_pull.PullAccess(
+            pull_file=lambda remote, local: get_file_extraction_service().pull_file(
+                remote, local
+            ),
+            facts=lambda paths: WatchlistView._device_facts(paths),
+            is_dir=lambda path: WatchlistView._device_is_dir(path),
+            clock=lambda: WatchlistView._device_clock(),
+            serial=lambda: _pull_serial(),
+        )
 
     @staticmethod
     def _device_facts(paths: list[str]) -> dict[str, dict]:
-        """mtime, size and sha256 of ``paths`` ON THE DEVICE (one adb call).
-
-        Runs ``stat`` + ``sha256sum`` in one device shell (as root: adbd runs
-        as root on the analysis AVDs, the same requirement as pulling
-        ``/data/data``). Every path is quoted for the device shell and the
-        whole command once more for the host shell. A missing companion just
-        has no entry; any failure returns ``{}`` (the record says so).
+        """mtime, size and sha256 of ``paths`` ON THE DEVICE (one adb call;
+        :func:`sandroid.core.watch_pull.device_facts` through ``_adb``).
         """
-        quoted = " ".join(shlex.quote(p) for p in paths)
-        script = (
-            f"stat -c '%Y %s %n' {quoted} 2>/dev/null; sha256sum {quoted} 2>/dev/null"
-        )
-        try:
-            from sandroid.core.adb_utils import quiet_adb_warnings
-
-            with quiet_adb_warnings():
-                stdout, _stderr = WatchlistView._adb().send_adb_command(
-                    device_shell_command(script)
-                )
-        except Exception:
-            logger.debug("Watchlist: device stat/sha256sum failed", exc_info=True)
-            return {}
-        return parse_device_facts(stdout if isinstance(stdout, str) else "")
+        return watch_pull.device_facts(paths, adb=WatchlistView._adb())
 
     @staticmethod
     def _device_is_dir(path: str) -> bool:
         """``path`` is a folder on the device (one adb call; ``False`` when
         it cannot be told).
         """
-        script = f"[ -d {shlex.quote(path)} ] && echo SDROID_IS_DIR"
-        try:
-            from sandroid.core.adb_utils import quiet_adb_warnings
-
-            with quiet_adb_warnings():
-                stdout, _stderr = WatchlistView._adb().send_adb_command(
-                    device_shell_command(script)
-                )
-        except Exception:
-            return False
-        return "SDROID_IS_DIR" in (stdout if isinstance(stdout, str) else "")
+        return watch_pull.device_is_dir(path, adb=WatchlistView._adb())
 
     @staticmethod
     def _device_clock() -> dict | None:
-        """The device clock sample recorded with a pull (``device_clock``:
-        ``off_wall``, ``off_mono``, ``rtt_ms``, ...; a sample younger than
-        10 s is reused, see :func:`sandroid.core.device_clock.current`).
+        """The device clock sample recorded with a pull
+        (:func:`sandroid.core.watch_pull.device_clock_sample`).
         """
-        try:
-            from sandroid.core import device_clock
-
-            return device_clock.current()
-        except Exception:
-            logger.debug("Watchlist: device clock sample failed", exc_info=True)
-            return None
+        return watch_pull.device_clock_sample()
 
     def pull_role(self, path: str, role: str, rec_id: str, run: int) -> tuple:
         """Pull ``path`` for a recording's ``role`` (Before / After / After
@@ -1033,15 +750,7 @@ class WatchlistView(Widget):
         """
         self._post(self._pulling.add, path)
         tag = {"role": role, "rec_id": rec_id, "run": run}
-        try:
-            with watchlist_store.pull_lock(path):
-                outcome = self._pull_and_diff_one(path, f"rewind-{role}", None, tag)
-        except Exception as exc:
-            logger.warning(f"Watchlist pull failed for {path}: {exc}")
-            timeline_pull(path, f"rewind-{role}", ok=False, error=str(exc))
-            self._post(self._apply_pull_result, path, RowState.ERROR, str(exc), None)
-            return None, str(exc)
-        return outcome
+        return self._pull_and_diff_one(path, f"rewind-{role}", None, tag)
 
     def _pull_and_diff_one(
         self,
@@ -1050,188 +759,50 @@ class WatchlistView(Widget):
         event_time: datetime | None = None,
         rewind: dict | None = None,
     ) -> tuple[str | None, str | None]:
-        """Runs on a background thread (see ``_run_bg``).
+        """One pull through the shared core
+        (:func:`sandroid.core.watch_pull.pull_version`); runs on a worker.
 
-        Device facts (stat + sha256sum of the file and its ``-wal`` /
-        ``-journal``) first. When they equal the newest version's, nothing is
-        pulled: one line goes to ``checks.jsonl`` (version numbers count only
-        real changes). Otherwise the pull (+ SQLite companions) into the
-        staging folder, and -- unless the copy is byte-identical to the newest
-        version -- the new version folder with ``acquisition.json``,
-        ``diff.json`` and ``diff.txt`` (:func:`watchlist_store.keep_version`).
-        Never touches widgets; reports via ``_post``. ``rewind`` (role,
-        rec_id, run) tags the version / check for a recording. Returns
-        ``(version name, error)`` as :meth:`pull_role`.
+        The row is updated from the outcome on the main thread. ``rewind``
+        (role, rec_id, run) tags the version / check for a recording.
+        Returns ``(version name, error)`` as :meth:`pull_role`.
         """
-        fx = get_file_extraction_service()
-        basename = os.path.basename(path.rstrip("/")) or "pulled_file"
-        companions = [f"{path}{s}" for s in SQLITE_COMPANIONS]
-        device = self._device_facts([path, *companions])
-        clock = self._device_clock()
-        mark = self._active_mark(event_time or datetime.now())
-        dirs = watchlist_store.version_dirs(path)
-        latest = dirs[-1] if dirs else None
-        device_set = device_set_of(path, basename, device)
-        if latest is not None and device_set is not None:
-            known = watchlist_store.record_set(
-                watchlist_store.version_record(latest), "device"
-            )
-            if known == device_set:
-                self._record_check(
-                    path, latest, trigger, event_time, device_set, mark,
-                    "no change", clock, rewind,
-                )  # fmt: skip
-                return latest.name, None
+        outcome = watch_pull.pull_version(
+            path,
+            access=self._access(),
+            trigger=trigger,
+            event_time=event_time,
+            rewind=rewind,
+            active_mark=self._active_mark,
+        )
+        self._post(self._apply_outcome, outcome)
+        return outcome.role_result
 
-        current = watchlist_store.reset_current(path)
-        current_main = current / basename
-        if rewind is not None:
-            from sandroid.core.adb_utils import quiet_adb_warnings
-
-            # A Rewind role may find no file (a file new in the recording
-            # has no Before, a deleted one no After): expected, so adb's
-            # "failed to stat" is no WARNING. Real failures are logged below.
-            with quiet_adb_warnings():
-                result = fx.pull_file(path, str(current_main))
+    def _apply_outcome(self, outcome: watch_pull.PullOutcome) -> None:
+        """Main thread: apply one pull's outcome to its row."""
+        path = outcome.path
+        if outcome.quicklook:
+            return
+        if outcome.kind == watch_pull.KIND_ABSENT:
+            self._pulling.discard(path)
+        elif outcome.kind == watch_pull.KIND_ERROR:
+            self._apply_pull_result(path, RowState.ERROR, outcome.error, None)
+        elif outcome.kind == watch_pull.KIND_CHECK:
+            self._apply_check_result(path, outcome.version or "", outcome.check or {})
         else:
-            result = fx.pull_file(path, str(current_main))
-        if not result.success:
-            error = result.error or "Pull failed"
-            if rewind is not None and (
-                _says_missing(error) or (device and path not in device)
-            ):
-                # Not on the device (a new file at the start point, a
-                # deleted one after): a fact of the role, not an error.
-                # Empty facts alone prove nothing: they are also what a
-                # failed stat (device gone, adb hiccup) returns.
-                logger.info(
-                    f"Rewind: {path} is not on the device for "
-                    f"{rewind.get('role')} (new or deleted in the recording)"
-                )
-                watchlist_store.discard_current(path)
-                timeline_pull(path, trigger, ok=True, error="not on the device")
-                self._post(self._pulling.discard, path)
-                return "absent", None
-            if rewind is not None:
-                logger.warning(
-                    f"Rewind: pulling {path} for {rewind.get('role')} failed: {error}"
-                )
-            # No empty .current/ (or row folder) left by a failed pull.
-            watchlist_store.discard_current(path)
-            timeline_pull(path, trigger, ok=False, error=result.error)
-            self._post(
-                self._apply_pull_result,
+            if outcome.baseline:
+                state = RowState.BASELINE_ONLY
+            else:
+                state = RowState.CHANGED if outcome.changed else RowState.UNCHANGED
+            self._apply_pull_result(
                 path,
-                RowState.ERROR,
-                error,
-                None,
+                state,
+                outcome.detail,
+                outcome.diff_text,
+                outcome.facts,
+                outcome.version,
+                outcome.clock,
+                outcome.file_type,
             )
-            return None, error
-
-        pulled_companions: list[str] = []
-        if is_sqlite_file(str(current_main)) or any(c in device for c in companions):
-            from sandroid.core.adb_utils import quiet_adb_warnings
-
-            # Not a warning when one is missing (WAL mode has no -journal).
-            with quiet_adb_warnings():
-                for companion in companions:
-                    local = f"{current_main}{companion[len(path) :]}"
-                    if fx.pull_file(companion, local).success:
-                        pulled_companions.append(companion)
-
-        pulled_at = datetime.now()
-        record = self._acquisition_record(
-            path, current, basename, device, pulled_companions, pulled_at,
-            trigger, event_time, mark, clock,
-        )  # fmt: skip
-        if rewind is not None:
-            record["rewind"] = rewind
-        file_set = record["set"]
-        facts = (file_set["size"], file_set["local_sha256"])
-        if latest is not None:
-            known_local = watchlist_store.record_set(
-                watchlist_store.version_record(latest), "local"
-            )
-            if known_local is not None and known_local == file_set["local"]:
-                # No device hash to compare first (no root?): the copy says it.
-                watchlist_store.discard_current(path)
-                self._record_check(
-                    path, latest, trigger, event_time, device_set or {}, mark,
-                    "no change (the pulled copy is identical)", clock, rewind,
-                )  # fmt: skip
-                return latest.name, None
-
-        kept = watchlist_store.keep_version(path, record, pulled_at)
-        file_type = file_inspect.FileType.from_dict(record.get("type"))
-        pull_seq = timeline_pull(
-            path,
-            trigger,
-            ok=True,
-            version=kept.dir,
-            file_set=file_set,
-            changed=None if latest is None else bool(kept.changed),
-        )
-        from sandroid.services.privacy_scan import submit_pulled_version
-
-        submit_pulled_version(path, kept.dir, pull_seq)
-        if latest is None:
-            self._post(
-                self._apply_pull_result,
-                path,
-                RowState.BASELINE_ONLY,
-                self._baseline_message(kept.dir),
-                None,
-                facts,
-                kept.dir.name,
-                clock,
-                file_type,
-            )
-            return kept.dir.name, None
-        changed = kept.changed
-        self._post(
-            self._apply_pull_result,
-            path,
-            RowState.CHANGED if changed else RowState.UNCHANGED,
-            None
-            if changed
-            else "Bytes changed (kept as a version), but no change in the content.",
-            kept.text if changed else None,
-            facts,
-            kept.dir.name,
-            clock,
-            file_type,
-        )
-        return kept.dir.name, None
-
-    def _record_check(
-        self,
-        path: str,
-        latest: Path,
-        trigger: str,
-        event_time: datetime | None,
-        device_set: dict[str, str],
-        mark: dict | None,
-        note: str,
-        clock: dict | None = None,
-        rewind: dict | None = None,
-    ) -> None:
-        """A pull found no change: one ``checks.jsonl`` line, no version."""
-        same_as = latest.name.split("_", 1)[0]
-        check = {
-            "at": watchlist_store.iso_tz(),
-            "trigger": trigger,
-            "event_at": watchlist_store.iso_tz(event_time) if event_time else None,
-            "device_sha256": device_set,
-            "same_as": same_as,
-            "note": note,
-            "mark": mark,
-            "device_clock": clock,
-        }
-        if rewind is not None:
-            check["rewind"] = {**rewind, "version": latest.name}
-        entry = watchlist_store.append_check(path, check)
-        timeline_check(path, trigger, same_as, note)
-        self._post(self._apply_check_result, path, latest.name, entry)
 
     def _active_mark(self, when: datetime) -> dict | None:
         """The label ``when`` falls in: the innermost open label, else the
@@ -1239,112 +810,18 @@ class WatchlistView(Widget):
         """
         from sandroid.core.timeline import active_label
 
-        active = active_label(list(self.marks), when)
-        if active is None:
-            return None
-        return watchlist_store.mark_entry(
-            active.number,
-            getattr(active, "name", ""),
-            active.when,
-            kind=getattr(active, "kind", None) or "point",
-            seq=getattr(active, "seq", None),
-        )
+        return watch_pull.mark_of(active_label(list(self.marks), when))
 
     @staticmethod
-    def _acquisition_record(
-        path: str,
-        current: Path,
-        basename: str,
-        device: dict[str, dict],
-        companions: list[str],
-        pulled_at: datetime,
-        trigger: str,
-        event_time: datetime | None,
-        mark: dict | None = None,
-        clock: dict | None = None,
-    ) -> dict:
-        """The ``acquisition.json`` of one pull (see ``watchlist_store``).
-
-        Per member (the file, and its pulled ``-wal``/``-journal``): the
-        device's mtime/size/sha256 and the local copy's size/sha256. ``set``
-        sums them up: the members' hashes on each side, one combined hash per
-        side (:func:`watchlist_store.set_sha256`), which members differ, the
-        total size and the newest device mtime -- the WAL is often the only
-        member that changed. ``sha256_match`` is the verdict for the whole
-        set. ``device_clock`` is the device clock sample of the pull (host -
-        device offsets, see :mod:`sandroid.core.device_clock`): device times
-        here (``mtime``) are on the device clock.
+    def _acquisition_record(*args, **kwargs) -> dict:
+        """The ``acquisition.json`` of one pull
+        (:func:`sandroid.core.watch_pull.acquisition_record`).
         """
-
-        def _device_entry(device_path: str) -> dict:
-            entry = device.get(device_path) or {}
-            mtime = entry.get("mtime")
-            return {
-                "mtime": mtime,
-                "mtime_iso": (
-                    watchlist_store.iso_tz(mtime) if isinstance(mtime, int) else None
-                ),
-                "size": entry.get("size"),
-                "sha256": entry.get("sha256"),
-            }
-
-        def _local_entry(name: str) -> dict:
-            size, sha = _file_facts(current / name)
-            return {"file": name, "size": size, "sha256": sha}
-
-        def _match(dev: dict, loc: dict) -> bool | None:
-            return (dev["sha256"] == loc["sha256"]) if dev["sha256"] else None
-
-        main_device = _device_entry(path)
-        main_local = _local_entry(basename)
-        companion_entries = []
-        for companion in companions:
-            dev = _device_entry(companion)
-            loc = _local_entry(basename + companion[len(path) :])
-            companion_entries.append(
-                {
-                    "device_path": companion,
-                    "device": dev,
-                    "local": loc,
-                    "sha256_match": _match(dev, loc),
-                }
-            )
-        file_set = _set_summary(path, basename, device, main_local, companion_entries)
-        file_type = file_inspect.identify(current / basename, name=basename)
-        return {
-            "schema_version": 2,
-            "device_path": path,
-            "package": watchlist_store.package_of(path),
-            "device": main_device,
-            "local": main_local,
-            "sha256_match": file_set["match"],
-            "companions": companion_entries,
-            "set": file_set,
-            "type": file_type.as_dict() if file_type is not None else None,
-            "pulled_at": watchlist_store.iso_tz(pulled_at),
-            "trigger": trigger,
-            "trigger_event_at": (
-                watchlist_store.iso_tz(event_time) if event_time else None
-            ),
-            "mark": mark,
-            "device_clock": clock,
-            "note": (
-                None
-                if main_device["sha256"]
-                else "no on-device sha256 (sha256sum failed: no root or no device)"
-            ),
-        }
+        return watch_pull.acquisition_record(*args, **kwargs)
 
     @staticmethod
     def _baseline_message(version: Path) -> str:
-        files = [
-            f
-            for f in version.iterdir()
-            if f.is_file() and f.name not in watchlist_store.META_FILES
-        ]
-        total_bytes = sum(f.stat().st_size for f in files)
-        plural = "s" if len(files) != 1 else ""
-        return f"First version — {len(files)} file{plural}, {total_bytes} bytes."
+        return watch_pull.baseline_message(version)
 
     def _apply_check_result(self, path: str, version: str, entry: dict) -> None:
         """Main-thread callback: a pull found no change (nothing was kept)."""

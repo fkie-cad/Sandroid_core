@@ -695,6 +695,57 @@ def append_check(path: str, entry: dict) -> dict:
     return entry
 
 
+# -- pull signal ---------------------------------------------------------------
+#
+# Every pull (``core/watch_pull.py``: the Files lens, Rewind, quick look, the
+# AI tools) reports its outcome here, so the Files lens updates the row
+# whoever pulled. Listeners run on the pulling thread and must not block:
+# they only hand the outcome to their UI loop (``UiDispatcher``), never
+# ``App.call_from_thread``.
+
+_PULL_LISTENERS: list[Any] = []
+_PULL_LISTENERS_LOCK = threading.Lock()
+
+
+def subscribe_pulls(listener: Any) -> None:
+    """Call ``listener(path, outcome)`` after every pull (any thread)."""
+    with _PULL_LISTENERS_LOCK:
+        if listener not in _PULL_LISTENERS:
+            _PULL_LISTENERS.append(listener)
+
+
+def unsubscribe_pulls(listener: Any) -> None:
+    """Stop calling ``listener`` (unknown listeners are ignored)."""
+    with _PULL_LISTENERS_LOCK:
+        with contextlib.suppress(ValueError):
+            _PULL_LISTENERS.remove(listener)
+
+
+def has_pull_listener(listener: Any) -> bool:
+    """Whether ``listener`` is subscribed."""
+    with _PULL_LISTENERS_LOCK:
+        return listener in _PULL_LISTENERS
+
+
+def notify_pull(path: str, outcome: Any) -> None:
+    """Hand one pull's ``outcome`` to every listener (never raises; the
+    listeners are called outside the lock, a failing one is logged).
+    """
+    with _PULL_LISTENERS_LOCK:
+        listeners = list(_PULL_LISTENERS)
+    for listener in listeners:
+        try:
+            listener(path, outcome)
+        except Exception:
+            logger.debug("pull listener failed", exc_info=True)
+
+
+def reset_pull_listeners() -> None:
+    """Drop every listener (tests)."""
+    with _PULL_LISTENERS_LOCK:
+        _PULL_LISTENERS.clear()
+
+
 # -- JSON Lines ---------------------------------------------------------------
 
 
@@ -852,6 +903,7 @@ __all__ = [
     "discard_quicklook_staging",
     "files_root",
     "has_baseline",
+    "has_pull_listener",
     "iso_tz",
     "keep_quicklook",
     "keep_version",
@@ -862,6 +914,7 @@ __all__ = [
     "mark_entry",
     "membership_file",
     "next_version_name",
+    "notify_pull",
     "owner_and_relative",
     "package_of",
     "previous_dir",
@@ -876,11 +929,14 @@ __all__ = [
     "read_jsonl",
     "record_set",
     "reset_current",
+    "reset_pull_listeners",
     "row_dir",
     "save_membership",
     "session_results_dir",
     "set_sha256",
     "sha256_file",
+    "subscribe_pulls",
+    "unsubscribe_pulls",
     "version_checks",
     "version_diff",
     "version_diff_doc",
