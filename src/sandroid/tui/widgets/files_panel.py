@@ -3472,7 +3472,10 @@ class FilesPanel(Widget):
             grid.add_row("ops", _ops_text(act.ops))
             grid.add_row("changes", self._changes_summary(row))
             grid.add_row("first", _fmt_time(act.first))
-            grid.add_row("last", _fmt_time(act.last))
+            mine = {id(ev) for ev in ours}
+            app_times = [ev.when for ev in act.events if id(ev) not in mine]
+            last = max(app_times) if mine and app_times else act.last
+            grid.add_row("last", _fmt_time(last))
             pids = dict(act.pids)
             for ev in ours:
                 if ev.pid in pids:
@@ -3609,6 +3612,19 @@ class FilesPanel(Widget):
         act = row.activity
         if act is None or not act.events:
             return Text("No events seen.", style=_c("dim"))
+        # Sandroid's own reads (the stat / sha256sum of a pull, the AI's
+        # reads) are no app activity: left out here, unless N shows all.
+        ours = (
+            set()
+            if self.activity.show_all
+            else {id(ev) for ev in own_read_events(act, canonical_key(row.key))}
+        )
+        events = [ev for ev in act.events if id(ev) not in ours]
+        if not events:
+            note = "Only Sandroid's own reads (N shows them)."
+            if act.event_total > len(act.events):
+                note = f"last {len(act.events)} of {act.event_total:,} events · {note}"
+            return Text(note, style=_c("dim"))
         out = Text()
         # Separators: the marks, and the monitor's own timeline lines
         # (restart + gap, exit, lost events) -- see add_monitor_note.
@@ -3627,7 +3643,7 @@ class FilesPanel(Widget):
         # is in the file's time range too (a file first touched after a
         # restart still shows the restart).
         pending = sorted(seps, key=lambda m: m.when, reverse=True)
-        oldest = act.events[0].when
+        oldest = events[0].when
         older = [m for m in pending if m.when < oldest and m.kind == "mark"]
         start = older[0].when if older else None
         notes = [
@@ -3658,7 +3674,7 @@ class FilesPanel(Widget):
                 )
                 run.clear()
 
-        for ev in reversed(act.events):
+        for ev in reversed(events):
             if pending and pending[0].when > ev.when:
                 flush()
                 while pending and pending[0].when > ev.when:
