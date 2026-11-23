@@ -1785,8 +1785,9 @@ def test_analysis_writes_a_static_timeline_line(
     assert kw["data"]["package"] == PKG
     assert kw["data"]["privacy_analysed"] is True
     assert kw["data"]["privacy_counts"]["likely_collected"] == 5
-    assert "(privacy: 12 data types (5 SDK-documented, 3 code can access))" in (
-        kw["summary"]
+    assert (
+        "(privacy: 12 data types (5 SDK-documented, 3 code can access))"
+        in (kw["summary"])
     )
     assert derived == [1]  # recorded once, reused by the timeline line
 

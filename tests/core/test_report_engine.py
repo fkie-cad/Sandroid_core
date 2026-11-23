@@ -1325,9 +1325,7 @@ class TestPrivacyStatic:
             "com.rec", "com.b", "com.a"
         ]  # fmt: skip
 
-    def test_run_scope_coverage_outside_the_window_is_not_checked(
-        self, session, cache
-    ):
+    def test_run_scope_coverage_outside_the_window_is_not_checked(self, session, cache):
         from sandroid.services.privacy_scan import RunScope
 
         key = self._record(cache)

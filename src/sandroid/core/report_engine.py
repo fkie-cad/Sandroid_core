@@ -2020,9 +2020,7 @@ _MATCHED_BY_HASH = "apk_hash"
 _MATCHED_BY_PACKAGE = "package"
 
 
-def _static_line_for(
-    ctx: ReportContext, packages: list[str]
-) -> dict[str, Any] | None:
+def _static_line_for(ctx: ReportContext, packages: list[str]) -> dict[str, Any] | None:
     """The last ``static/insight`` line up to the end of the scope for one of
     ``packages`` (the scope's apps); any package only when the scope names
     none.

@@ -2234,8 +2234,7 @@ async def test_privacy_section_pilot(fake, monkeypatch):
 
         ident = get_identity_service()
         assert any(
-            getattr(cb, "__self__", None) is sections
-            for cb in ident._markers_listeners
+            getattr(cb, "__self__", None) is sections for cb in ident._markers_listeners
         )
         scan["active"] = False
         worker = threading.Thread(target=ident._notify_markers)
