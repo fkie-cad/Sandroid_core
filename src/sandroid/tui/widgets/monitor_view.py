@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import bisect
 import fnmatch
+import math
 import re
 from collections import deque
 from dataclasses import dataclass, field
@@ -458,6 +459,39 @@ class FileEvent:
     tid: int | None = None
 
 
+#: Writes to a file closer together than this are one change: the quiet
+#: period the watchlist's auto-pull waits for (``AUTO_PULL_QUIET``), so a
+#: watched file's auto-pull usually follows one change (a change running
+#: past ``CHANGE_MAX_S`` still gets a single pull).
+CHANGE_QUIET_S = 1.5
+#: A file written without a pause is cut into changes of at most this long.
+CHANGE_MAX_S = 30.0
+#: Changes kept per file for the Inspector (the count stays exact).
+CHANGES_PER_PATH = 200
+#: Event categories that change a file (opens, reads and attribute updates
+#: do not).
+CHANGE_CATEGORIES = ("create", "modify", "rename", "delete")
+
+
+@dataclass
+class FileChange:
+    """One change of a file: a burst of writes that then went quiet for
+    :data:`CHANGE_QUIET_S` (a database with its ``-wal``/``-journal``).
+    """
+
+    start: datetime
+    end: datetime
+    writes: int = 1
+    #: ``""`` (the file), ``"-wal"``, ``"-journal"``: which members wrote.
+    members: set[str] = field(default_factory=set)
+    #: The change ended with the file deleted.
+    deleted: bool = False
+
+    @property
+    def seconds(self) -> float:
+        return (self.end - self.start).total_seconds()
+
+
 @dataclass
 class SegmentStats:
     """What happened to one path within one mark segment."""
@@ -466,18 +500,29 @@ class SegmentStats:
     ops: dict[str, int] = field(default_factory=dict)
     first: datetime | None = None
     last: datetime | None = None
+    #: Changes (bursts of writes, see :class:`FileChange`) with writes in
+    #: this segment: a change across a mark counts in both segments.
+    changes: int = 0
+    #: The change counted last (each counts once per segment).
+    last_change: FileChange | None = field(default=None, repr=False, compare=False)
 
     def op_letters(self) -> list[tuple[str, str]]:
         return [(OPS[c][0], op_color(c) or OPS[c][1]) for c in OPS if self.ops.get(c)]
 
-    def add(self, event: FileEvent) -> None:
+    def add(self, event: FileEvent, change: FileChange | None = None) -> None:
+        """Count ``event``; ``change`` is the change it belongs to (None:
+        no write), counted on its first write in this segment.
+        """
         self.count += 1
+        if change is not None and change is not self.last_change:
+            self.changes += 1
+            self.last_change = change
         cat = event.category or "other"
         self.ops[cat] = self.ops.get(cat, 0) + 1
-        if self.first is None:
+        if self.first is None or event.when < self.first:
             self.first = event.when
         if cat != "noise" or self.last is None or set(self.ops) == {"noise"}:
-            self.last = event.when
+            self.last = event.when if self.last is None else max(self.last, event.when)
 
 
 @dataclass
@@ -504,6 +549,12 @@ class PathActivity:
     is_dir: bool = False
     #: Per mark segment (0 = before the first mark): see ``FileActivity``.
     segments: dict[int, SegmentStats] = field(default_factory=dict)
+    #: How many changes (bursts of writes) the file had, and the newest
+    #: :data:`CHANGES_PER_PATH` of them.
+    change_count: int = 0
+    changes: deque[FileChange] = field(
+        default_factory=lambda: deque(maxlen=CHANGES_PER_PATH)
+    )
 
     @property
     def rel(self) -> str:
@@ -535,19 +586,59 @@ class PathActivity:
     def stats(self, segment: int | None) -> SegmentStats | None:
         """The stats of one segment (``None``: the whole session)."""
         if segment is None:
-            return SegmentStats(self.count, self.ops, self.first, self.last)
+            return SegmentStats(
+                self.count, self.ops, self.first, self.last, self.change_count
+            )
         return self.segments.get(segment)
 
+    def _note_change(self, event: FileEvent) -> FileChange | None:
+        """Fold a write into the current change, or start a new one (the
+        last write is more than :data:`CHANGE_QUIET_S` ago, or the current
+        change already runs :data:`CHANGE_MAX_S`). Returns the change the
+        event belongs to; None for an event that changes nothing.
+
+        The "moved away" event a rename leaves on its source (``source ==
+        "renamed"``) is the rename's own: it joins an open change but never
+        starts one (the rename is counted on its destination).
+        """
+        if (
+            event.category not in CHANGE_CATEGORIES
+            or event.via in _INDEX_COMPANIONS
+            or event.label == "CREATE DIR"
+        ):
+            return None
+        gone = event.category == "delete" and not event.via
+        last = self.changes[-1] if self.changes else None
+        if (
+            last is not None
+            and (event.when - last.end).total_seconds() <= CHANGE_QUIET_S
+            and (event.when - last.start).total_seconds() <= CHANGE_MAX_S
+        ):
+            last.start = min(last.start, event.when)
+            last.end = max(last.end, event.when)
+            last.writes += 1
+            last.members.add(event.via)
+            last.deleted = gone or (last.deleted and bool(event.via))
+            return last
+        if event.source == "renamed":
+            return None
+        change = FileChange(event.when, event.when, 1, {event.via}, gone)
+        self.changes.append(change)
+        self.change_count += 1
+        return change
+
     def add(self, event: FileEvent, segment: int = 0) -> None:
-        self.segments.setdefault(segment, SegmentStats()).add(event)
+        change = self._note_change(event)
+        self.segments.setdefault(segment, SegmentStats()).add(event, change)
         self.count += 1
         cat = event.category or "other"
         self.ops[cat] = self.ops.get(cat, 0) + 1
-        if self.first is None:
+        if self.first is None or event.when < self.first:
             self.first = event.when
-        # OPEN/CLOSE noise never re-dates a row that has real activity.
+        # OPEN/CLOSE noise never re-dates a row that has real activity; an
+        # event captured before the newest one never dates it back.
         if cat != "noise" or self.last is None or set(self.ops) == {"noise"}:
-            self.last = event.when
+            self.last = event.when if self.last is None else max(self.last, event.when)
         if event.process:
             self.processes[event.process] = self.processes.get(event.process, 0) + 1
         if event.pid is not None:
@@ -586,6 +677,26 @@ def _join(directory: str | None, filename: str | None) -> str:
     directory = directory or ""
     filename = filename or ""
     return f"{directory}/{filename}" if directory else filename
+
+
+def captured_at(item: object, now: datetime) -> datetime:
+    """When the reader captured ``item`` (its ``timestamp``, epoch seconds),
+    as the same kind of time as ``now`` (host local, naive unless ``now`` is
+    aware). ``now`` when the item has no usable stamp or one later than
+    ``now`` (a capture never follows its ingest).
+    """
+    stamp = getattr(item, "timestamp", None)
+    if (
+        isinstance(stamp, bool)
+        or not isinstance(stamp, (int, float))
+        or not math.isfinite(stamp)
+    ):
+        return now
+    try:
+        when = datetime.fromtimestamp(stamp, now.tzinfo)
+    except (OverflowError, OSError, ValueError):
+        return now
+    return now if when > now else when
 
 
 class FileActivity:
@@ -702,12 +813,15 @@ class FileActivity:
         now = now or datetime.now()
         touched: set[str] = set()
         self.writes = []
-        segment = self.segment_of(now)
         for item in batch:
             category = getattr(item, "category", None)
             self._tally(category)
             if self.category_mode(category) == "never":
                 continue
+            # The capture time, not the batch's arrival: the reader can hold
+            # the tail of a save until its next line comes in.
+            when = captured_at(item, now)
+            segment = self.segment_of(when)
             old = getattr(item, "path", "") or _join(item.directory, item.filename)
             new = getattr(item, "new_path", None)
             if new is None and getattr(item, "new_filename", None) is not None:
@@ -727,7 +841,7 @@ class FileActivity:
                 if parent is not None:
                     parent.is_dir = True
             event = FileEvent(
-                when=now,
+                when=when,
                 label=getattr(item, "label", "") or "",
                 category=category,
                 color=getattr(item, "color", None),
@@ -747,7 +861,7 @@ class FileActivity:
                 and event.label != "CREATE DIR"
                 and via not in _INDEX_COMPANIONS
             ):
-                self.writes.append((key, now, category))
+                self.writes.append((key, when, category))
             if other and category == "rename":
                 touched |= self._mark_moved(
                     split_companion(other)[0], key, event, segment

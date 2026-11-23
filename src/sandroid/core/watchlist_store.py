@@ -312,12 +312,16 @@ def version_diff_doc(version: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def checks_file(path: str) -> Path:
+    """``checks.jsonl`` of ``path`` (not created)."""
+    return files_root().joinpath(*_store_parts(path), _CHECKS_FILE)
+
+
 def version_checks(path: str) -> list[dict]:
     """The "checked, no change" records of ``path`` (``checks.jsonl``), oldest
     first; unreadable lines are skipped.
     """
-    file = files_root().joinpath(*_store_parts(path), _CHECKS_FILE)
-    return read_jsonl(file)
+    return read_jsonl(checks_file(path))
 
 
 def read_jsonl(file: Path) -> list[dict]:

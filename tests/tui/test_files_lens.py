@@ -785,6 +785,7 @@ async def test_inspector_summary_events_and_pull_diff(monkeypatch) -> None:
             "Summary",
             "Versions",
             "Content",
+            "Changes",
             "Events",
         ]
         summary = _plain(_tab(inspected, "Summary"))
@@ -1714,7 +1715,9 @@ async def test_marks_are_a_shell_concept_logged_and_sent_to_every_lens(
 
 
 @pytest.mark.asyncio
-async def test_cache_folders_collapse_into_one_expandable_row() -> None:
+async def test_cache_folders_collapse_into_one_expandable_row(monkeypatch) -> None:
+    # The app is selected: its short paths carry no package name.
+    monkeypatch.setattr(FilesPanel, "_selected_package", staticmethod(lambda: PKG))
     cache_files = [f"{ROOT}/cache/okhttp/{n}" for n in ("journal", "a.0", "b.1")]
     app = _Harness()
     async with app.run_test(size=(140, 30)) as pilot:
@@ -3212,6 +3215,8 @@ async def test_the_table_relays_out_even_when_the_panel_refresh_came_too_early(
     """
     from sandroid.tui.app import SandroidTUI
 
+    # The app is selected: "files/aaid.txt" carries no package name.
+    monkeypatch.setattr(FilesPanel, "_selected_package", staticmethod(lambda: PKG))
     app = SandroidTUI()
     async with app.run_test(size=(200, 45)) as pilot:
         ms, panel = await _files_with_a_row(pilot, app)
@@ -3238,6 +3243,8 @@ async def test_the_table_relays_out_when_textual_resizes_it_without_a_resize(
     from sandroid.tui.app import SandroidTUI
     from sandroid.tui.widgets.files_panel import _FilesTable
 
+    # The app is selected: "files/aaid.txt" carries no package name.
+    monkeypatch.setattr(FilesPanel, "_selected_package", staticmethod(lambda: PKG))
     app = SandroidTUI()
     async with app.run_test(size=(200, 45)) as pilot:
         ms, panel = await _files_with_a_row(pilot, app)
@@ -3535,7 +3542,11 @@ async def test_the_ai_own_reads_are_no_app_activity(monkeypatch) -> None:
         panel.ingest(_items(_fse("FSE_CONTENT_MODIFIED", PREFS), ours, ours), now=now)
         _keys(panel)
         row = _row(panel, PREFS)
-        assert str(panel._cells(row)[3]) == "3×"  # not read by the tool yet
+        # The count column counts changes (bursts of writes): OPENs never
+        # count, the tool's or the app's, so it is one change either way.
+        # Whether the OPENs are the tool's shows in the Summary's ops.
+        assert str(panel._cells(row)[3]) == "1×"
+        assert "o 2×" in _plain(panel._inspector_for(row).tabs[0][1])  # app's yet
         t = now.timestamp()
         df.note_tool_read(PREFS, "emu", t - 1, t + 1)
         _keys(panel)
@@ -3583,3 +3594,562 @@ async def test_the_type_column_and_summary_show_a_pulled_files_type(
         summary = _plain(panel._live_summary(_row(panel, DB)))
         assert "UTF-8 text  sandroid" in summary
         assert "named .db, but not a SQLite database" in summary
+
+
+# --------------------------------------------------------------------------
+# changes: bursts of writes (model, count column, Summary, Changes tab)
+# --------------------------------------------------------------------------
+
+
+def _write_at(model: FileActivity, line: str, seconds: float) -> None:
+    model.ingest(_items(line), now=T0 + timedelta(seconds=seconds))
+
+
+def test_the_change_quiet_period_is_the_auto_pull_quiet_period() -> None:
+    """A watched file gets one version per change: both wait as long."""
+    from sandroid.tui.widgets.monitor_view import CHANGE_QUIET_S
+    from sandroid.tui.widgets.watchlist_view import AUTO_PULL_QUIET
+
+    assert CHANGE_QUIET_S == AUTO_PULL_QUIET
+
+
+def test_writes_one_second_apart_are_one_change_a_two_second_gap_two() -> None:
+    model = FileActivity()
+    for second in (0, 1, 2, 3.5):  # never more than 1.5 s of quiet
+        _write_at(model, _fse("FSE_CONTENT_MODIFIED", PREFS), second)
+    act = model.paths[PREFS]
+    assert act.change_count == 1
+    (change,) = act.changes
+    assert (change.writes, change.seconds) == (4, 3.5)
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", PREFS), 5.5)  # 2 s quiet
+    assert act.change_count == 2
+    assert [c.writes for c in act.changes] == [4, 1]
+    assert act.count == 5  # the events stay exact
+    assert act.stats(None).changes == 2
+
+
+def test_nonstop_writes_are_cut_into_changes_of_at_most_30_seconds() -> None:
+    from sandroid.tui.widgets.monitor_view import CHANGE_MAX_S
+
+    assert CHANGE_MAX_S == 30.0
+    model = FileActivity()
+    for second in range(46):  # a write every second for 45 s
+        _write_at(model, _fse("FSE_CONTENT_MODIFIED", DB), second)
+    act = model.paths[DB]
+    assert act.change_count == 2
+    first, second = act.changes
+    assert (first.start, first.end) == (T0, T0 + timedelta(seconds=30))
+    assert first.writes == 31
+    assert second.start == T0 + timedelta(seconds=31)
+    assert second.writes == 15
+
+
+def test_wal_and_journal_join_the_change_shm_opens_and_attrs_never_count() -> None:
+    model = FileActivity()
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", DB), 0)
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", DB + "-wal"), 0.5)
+    _write_at(model, _fse("FSE_CREATE_FILE", DB + "-journal"), 1)
+    act = model.paths[DB]
+    assert act.change_count == 1
+    assert act.changes[0].members == {"", "-wal", "-journal"}
+    assert act.changes[0].writes == 3
+    # -shm (rewritten on reads too), opens and attribute updates: no change.
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", DB + "-shm"), 5)
+    _write_at(model, _fse("FSE_OPEN", DB), 10)
+    _write_at(model, _fse("FSE_STAT_CHANGED", DB), 15)
+    assert act.change_count == 1
+    assert act.count == 6
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", DB + "-wal"), 20)
+    assert act.change_count == 2
+    assert act.changes[-1].members == {"-wal"}  # the -wal alone is a change
+    _write_at(model, _fse("FSE_OPEN", AAID), 0)
+    assert model.paths[AAID].change_count == 0
+
+
+def test_a_delete_marks_the_change_deleted() -> None:
+    model = FileActivity()
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", DB), 0)
+    _write_at(model, _fse("FSE_DELETE", DB + "-journal"), 0.5)
+    act = model.paths[DB]
+    assert not act.changes[-1].deleted  # a journal delete: the db stays
+    _write_at(model, _fse("FSE_DELETE", DB), 1)
+    _write_at(model, _fse("FSE_DELETE", DB + "-wal"), 1.2)
+    assert act.change_count == 1
+    assert act.changes[-1].deleted
+    _write_at(model, _fse("FSE_CREATE_FILE", DB), 1.4)  # created again
+    assert not act.changes[-1].deleted
+    _write_at(model, _fse("FSE_DELETE", AAID), 10)  # a delete on its own
+    assert model.paths[AAID].change_count == 1
+    assert model.paths[AAID].changes[-1].deleted
+
+
+def test_segment_stats_count_every_change_with_writes_in_them() -> None:
+    model = FileActivity()
+    model.set_marks([T0 + timedelta(seconds=10)])
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", PREFS), 0)
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", PREFS), 9)
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", PREFS), 10.5)  # same burst
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", PREFS), 20)
+    act = model.paths[PREFS]
+    assert act.change_count == 3
+    assert act.segments[0].changes == 2
+    # The burst across the mark counts in both segments (each shows it).
+    assert (act.segments[1].count, act.segments[1].changes) == (2, 2)
+
+
+def test_a_change_across_a_mark_counts_once_in_each_segment() -> None:
+    model = FileActivity()
+    model.set_marks([T0 + timedelta(seconds=10)])
+    for second in (9, 9.5, 10.2, 10.8):
+        _write_at(model, _fse("FSE_CONTENT_MODIFIED", PREFS), second)
+    act = model.paths[PREFS]
+    assert act.change_count == 1
+    assert (act.segments[0].count, act.segments[0].changes) == (2, 1)
+    assert (act.segments[1].count, act.segments[1].changes) == (2, 1)
+    assert act.segments[1].op_letters()  # letters and a count, never one alone
+
+
+def _stamped(line: str, at: datetime):
+    """One monitor item with the capture time the reader gave it."""
+    from dataclasses import replace
+
+    (item,) = _items(line)
+    return replace(item, timestamp=at.timestamp())
+
+
+def test_events_are_timed_by_capture_not_by_batch_arrival() -> None:
+    """The reader holds the tail of a save until its next line comes in:
+    two batches 60 s apart, captured 10 ms apart, are one change.
+    """
+    model = FileActivity()
+    model.set_marks([T0 + timedelta(seconds=30)])
+    first = _stamped(_fse("FSE_CONTENT_MODIFIED", DB), T0)
+    tail = _stamped(_fse("FSE_CONTENT_MODIFIED", DB + "-wal"), T0 + timedelta(0, 0.01))
+    model.ingest([first], now=T0 + timedelta(seconds=0.2))
+    model.ingest([tail], now=T0 + timedelta(seconds=60))
+    act = model.paths[DB]
+    assert act.change_count == 1
+    assert act.changes[0].seconds == pytest.approx(0.01)
+    assert act.last == T0 + timedelta(seconds=0.01)
+    # The segment of the capture time, not the arrival after the mark.
+    assert set(act.segments) == {0}
+    assert model.writes == [(DB, T0 + timedelta(seconds=0.01), "modify")]
+    # No stamp, or one after the ingest (clock skew): the ingest time.
+    late = _stamped(_fse("FSE_CONTENT_MODIFIED", AAID), T0 + timedelta(seconds=99))
+    model.ingest([late], now=T0 + timedelta(seconds=61))
+    model.ingest(_items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=T0)
+    assert model.paths[AAID].last == T0 + timedelta(seconds=61)
+    assert model.paths[PREFS].last == T0
+
+
+def test_an_earlier_capture_never_dates_a_row_back() -> None:
+    model = FileActivity()
+    model.ingest(_items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=T0)  # no stamp
+    early = _stamped(_fse("FSE_CONTENT_MODIFIED", PREFS), T0 - timedelta(seconds=5))
+    model.ingest([early], now=T0 + timedelta(seconds=1))
+    act = model.paths[PREFS]
+    assert (act.first, act.last) == (T0 - timedelta(seconds=5), T0)
+    assert (act.segments[0].first, act.segments[0].last) == (act.first, act.last)
+
+
+@pytest.mark.asyncio
+async def test_the_count_column_shows_changes_and_sorts_by_them(monkeypatch) -> None:
+    monkeypatch.setattr(FilesPanel, "_selected_package", staticmethod(lambda: PKG))
+    cache_files = [f"{ROOT}/cache/okhttp/{n}" for n in ("journal", "a.0", "b.1")]
+    app = _Harness()
+    async with app.run_test(size=(140, 30)) as pilot:
+        panel = app.query_one(FilesPanel)
+        # 5 events in one burst vs 2 changes of one event each.
+        panel.ingest(_items(*[_fse("FSE_CONTENT_MODIFIED", PREFS)] * 5), now=T0)
+        for second in (0, 5):
+            panel.ingest(
+                _items(_fse("FSE_CREATE_FILE", AAID)),
+                now=T0 + timedelta(seconds=second),
+            )
+        panel.ingest(_items(*[_fse("FSE_OPEN", f"{ROOT}/files/read.txt")]), now=T0)
+        panel.ingest(
+            _items(*[_fse("FSE_CONTENT_MODIFIED", p) for p in cache_files]), now=T0
+        )
+        _keys(panel)
+        assert str(panel._cells(_row(panel, PREFS))[3]) == "1×"
+        assert str(panel._cells(_row(panel, AAID))[3]) == "2×"
+        assert str(panel._cells(_row(panel, f"{ROOT}/cache/"))[3]) == "3×"  # summed
+        panel.activity.show_all = True  # the read-only row: no count
+        _keys(panel)
+        assert str(panel._cells(_row(panel, f"{ROOT}/files/read.txt"))[3]) == ""
+        panel.activity.show_all = False
+        panel._sort = "count"
+        assert _keys(panel) == [f"{ROOT}/cache/", AAID, PREFS]
+        await pilot.pause()
+
+
+def _keep_version(path: str, n: int, text: str, trigger_at: datetime | None):
+    """Version ``n`` of ``path`` as the auto-pull keeps it (its record
+    names the first write of the change it pulled for).
+    """
+    from sandroid.core import watchlist_store as store
+
+    staging = store.reset_current(path)
+    (staging / Path(path).name).write_text(text, encoding="utf-8")
+    record = {"trigger": "auto" if trigger_at else "manual"}
+    if trigger_at is not None:
+        record["trigger_event_at"] = store.iso_tz(trigger_at)
+    return store.promote(path, None, record, when=T0 + timedelta(seconds=n))
+
+
+def _check(path: str, event_at: datetime | None) -> None:
+    from sandroid.core import watchlist_store as store
+
+    store.append_check(
+        path,
+        {
+            "at": store.iso_tz(datetime.now()),
+            "trigger": "auto" if event_at else "manual",
+            "event_at": store.iso_tz(event_at) if event_at else None,
+            "same_as": "v001",
+            "note": "no change",
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_summary_and_changes_tab_list_each_change_with_its_pull() -> None:
+    """One line per change, newest first; a watched file's line says what
+    the auto-pull found: the version it kept, or no content change.
+    """
+    get_forensic_service().add_spotlight_file(PREFS)
+    at = lambda s: T0 + timedelta(seconds=s)  # noqa: E731
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        await pilot.pause()
+        plan = [
+            (0, "FSE_CONTENT_MODIFIED", PREFS),  # change 1: kept as v1
+            (1, "FSE_CONTENT_MODIFIED", PREFS),
+            (10, "FSE_CONTENT_MODIFIED", PREFS),  # change 2: unchanged
+            (20, "FSE_CONTENT_MODIFIED", PREFS),  # change 3: kept as v2
+            (20.5, "FSE_CONTENT_MODIFIED", PREFS),
+            (30, "FSE_CONTENT_MODIFIED", PREFS),  # change 4: deleted, no pull
+            (30.5, "FSE_DELETE", PREFS),
+            (0, "FSE_CONTENT_MODIFIED", DB),
+            (0.5, "FSE_CONTENT_MODIFIED", DB + "-wal"),
+            (1, "FSE_CREATE_FILE", DB + "-journal"),
+        ]
+        for second, kind, path in plan:
+            # The model only: no auto-pull of the ★ file (no device).
+            panel.activity.ingest(_items(_fse(kind, path)), now=at(second))
+        _keep_version(PREFS, 1, '<map><int name="a" value="1" /></map>', at(0))
+        _keep_version(PREFS, 2, '<map><int name="a" value="2" /></map>', at(20))
+        _keep_version(PREFS, 3, '<map><int name="a" value="3" /></map>', None)
+        _check(PREFS, at(10))
+        _check(PREFS, at(15))  # matches no change (window ends at 11 s)
+        _check(PREFS, None)  # a manual check: no change to match
+        _keys(panel)
+
+        content = panel._inspector_for(_row(panel, PREFS))
+        summary = _plain(_tab(content, "Summary"))
+        line = next(ln for ln in summary.splitlines() if ln.startswith("changes"))
+        assert line.split(None, 1)[1].strip() == (
+            "4 (7 events) · 1 changed the content · 1 left it unchanged · 1 first copy"
+        )
+        changes = [
+            ln.rstrip() for ln in _plain(_tab(content, "Changes")).splitlines() if ln
+        ]
+        assert len(changes) == 4
+        assert changes[0] == "10:40:30  2 writes in 0.5 s  deleted"
+        assert changes[1].startswith("10:40:20  2 writes in 0.5 s  kept as v2: ")
+        assert changes[2] == "10:40:10  1 write  no content change"
+        assert changes[3] == "10:40:00  2 writes in 1.0 s  first copy as v1"
+
+        # An unwatched database: its members, no pull outcome.
+        content = panel._inspector_for(_row(panel, DB))
+        assert _plain(_tab(content, "Changes")).strip() == (
+            "10:40:00  3 writes in 1.0 s  with -journal -wal"
+        )
+        summary = _plain(_tab(content, "Summary"))
+        line = next(ln for ln in summary.splitlines() if ln.startswith("changes"))
+        assert line.split(None, 1)[1].strip() == "1 (3 events)"
+        # Only the newest changes are kept; the count stays exact.
+        panel.activity.paths[DB].change_count = 250
+        text = _plain(_tab(panel._inspector_for(_row(panel, DB)), "Changes"))
+        assert text.startswith("last 1 of 250 changes")
+
+
+@pytest.mark.asyncio
+async def test_the_changes_tab_without_changes_says_what_a_change_is() -> None:
+    app = _Harness()
+    async with app.run_test(size=(140, 30)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.activity.show_all = True
+        panel.ingest(_items(_fse("FSE_OPEN", AAID)), now=T0)
+        _keys(panel)
+        content = panel._inspector_for(_row(panel, AAID))
+        assert "No changes seen" in _plain(_tab(content, "Changes"))
+        assert "1.5 s count as one change" in _plain(_tab(content, "Changes"))
+        await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_short_paths_name_the_package_without_an_app_or_for_the_whole_device(
+    monkeypatch,
+) -> None:
+    """``databases/x.db`` could be any app's: the package is named when no
+    app is selected, for other apps, and for every app while the monitor
+    watches the whole device; never for the selected app otherwise.
+    """
+    from types import SimpleNamespace
+
+    other = "/data/data/org.wikipedia/databases/wikipedia.db"
+    selected: list[str | None] = [None]
+    monkeypatch.setattr(
+        FilesPanel, "_selected_package", staticmethod(lambda: selected[0])
+    )
+    app = _Harness()
+    async with app.run_test(size=(140, 30)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.ingest(
+            _items(_fse("FSE_CREATE_FILE", AAID), _fse("FSE_CREATE_FILE", other)),
+            now=T0,
+        )
+        _keys(panel)
+        own, wiki = _row(panel, AAID), _row(panel, other)
+        # No app selected, no monitor: every app path names its package.
+        assert panel._foreign_package(own) == PKG
+        assert panel._foreign_package(wiki) == "org.wikipedia"
+        assert panel._path_cell(own).plain == f"{PKG}: files/aaid.txt"
+        selected[0] = PKG  # the app is selected: only other apps' paths
+        assert panel._foreign_package(own) is None
+        assert panel._foreign_package(wiki) == "org.wikipedia"
+        assert panel._path_cell(own).plain == "files/aaid.txt"
+
+        def monitor(config):
+            task = SimpleNamespace(instance=SimpleNamespace(config=config))
+            monkeypatch.setattr(
+                FilesPanel, "_monitor_task", staticmethod(lambda: (True, task))
+            )
+
+        monitor(MonitorConfig(app_name=PKG))  # no whole_device setting
+        assert panel._foreign_package(own) is None
+        monitor(SimpleNamespace(app_name=PKG, whole_device=True))
+        assert panel._foreign_package(own) == PKG
+        assert panel._foreign_package(wiki) == "org.wikipedia"
+        assert panel._foreign_package(_row(panel, AAID)) == PKG
+        await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_a_pull_belongs_to_one_change_even_in_the_slack_of_two() -> None:
+    """Pull stamps are whole seconds: a write at 10:40:01.9 is stamped
+    10:40:01, inside the 1 s slack of a change that ended at 10:40:00.3 too.
+    The pull is the later change's, not both.
+    """
+    get_forensic_service().add_spotlight_file(PREFS)
+    at = lambda s: T0 + timedelta(seconds=s)  # noqa: E731
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        await pilot.pause()
+        for second in (0, 0.3, 1.9):  # 1.6 s of quiet: two changes
+            line = _fse("FSE_CONTENT_MODIFIED", PREFS)
+            panel.activity.ingest(_items(line), now=at(second))
+        _keep_version(PREFS, 1, '<map><int name="a" value="1" /></map>', at(1))
+        _check(PREFS, at(0))
+        _keys(panel)
+        content = panel._inspector_for(_row(panel, PREFS))
+        changes = [ln for ln in _plain(_tab(content, "Changes")).splitlines() if ln]
+        assert changes[0].startswith("10:40:01  1 write  first copy as v1")
+        assert changes[1].rstrip() == "10:40:00  2 writes in 0.3 s  no content change"
+        summary = _plain(_tab(content, "Summary"))
+        assert "2 (3 events) · 1 left it unchanged · 1 first copy" in summary
+
+
+def _keep_diffed(path: str, text: str, trigger_at: datetime):
+    """The next version of ``path`` as the auto-pull keeps it, diffed
+    against the one before (``keep_version``: ``diff.json``).
+    """
+    from sandroid.core import watchlist_store as store
+
+    staging = store.reset_current(path)
+    (staging / Path(path).name).write_text(text, encoding="utf-8")
+    record = {"trigger": "auto", "trigger_event_at": store.iso_tz(trigger_at)}
+    return store.keep_version(path, record)
+
+
+@pytest.mark.asyncio
+async def test_a_version_with_the_same_content_left_it_unchanged() -> None:
+    """``keep_version`` keeps changed bytes with an empty diff (a WAL
+    checkpoint): that change left the content as it was.
+    """
+    get_forensic_service().add_spotlight_file(AAID)
+    at = lambda s: T0 + timedelta(seconds=s)  # noqa: E731
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        await pilot.pause()
+        for second in (0, 10, 20):
+            line = _fse("FSE_CONTENT_MODIFIED", AAID)
+            panel.activity.ingest(_items(line), now=at(second))
+        _keep_diffed(AAID, "a\n", at(0))
+        _keep_diffed(AAID, "a\nb\n", at(10))
+        _keep_diffed(AAID, "a\nb\n", at(20))  # same text: an empty diff
+        _keys(panel)
+        content = panel._inspector_for(_row(panel, AAID))
+        changes = [
+            ln.rstrip() for ln in _plain(_tab(content, "Changes")).splitlines() if ln
+        ]
+        assert changes == [
+            "10:40:20  1 write  kept as v3: bytes only, same content",
+            "10:40:10  1 write  kept as v2: +1 line",
+            "10:40:00  1 write  first copy as v1",
+        ]
+        summary = _plain(_tab(content, "Summary"))
+        assert (
+            "3 (3 events) · 1 changed the content · 1 left it unchanged · 1 first copy"
+        ) in summary
+
+
+@pytest.mark.asyncio
+async def test_inspector_builds_read_the_store_only_when_it_changed(
+    monkeypatch,
+) -> None:
+    """The Inspector rebuilds on every batch touching the open file: the
+    pulls are read once per store state, and only the versions of the
+    kept changes are summarised.
+    """
+    from sandroid.core import watchlist_store as store
+    from sandroid.tui.widgets import file_inspect
+
+    get_forensic_service().add_spotlight_file(PREFS)
+    at = lambda s: T0 + timedelta(seconds=s)  # noqa: E731
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        await pilot.pause()
+        _keep_version(PREFS, 1, '<map><int name="a" value="0" /></map>', at(-100))
+        for second in (0, 10):
+            line = _fse("FSE_CONTENT_MODIFIED", PREFS)
+            panel.activity.ingest(_items(line), now=at(second))
+        _keep_version(PREFS, 2, '<map><int name="a" value="1" /></map>', at(0))
+        _check(PREFS, at(10))
+        _keys(panel)
+        reads = {"record": 0, "checks": 0, "summary": 0, "versions": 0}
+
+        def counted(name, real):
+            def wrapper(*args, **kwargs):
+                reads[name] += 1
+                return real(*args, **kwargs)
+
+            return wrapper
+
+        monkeypatch.setattr(
+            store, "version_record", counted("record", store.version_record)
+        )
+        monkeypatch.setattr(
+            store, "version_checks", counted("checks", store.version_checks)
+        )
+        monkeypatch.setattr(
+            file_inspect,
+            "version_summary",
+            counted("summary", file_inspect.version_summary),
+        )
+        monkeypatch.setattr(
+            file_inspect,
+            "load_versions",
+            counted("versions", file_inspect.load_versions),
+        )
+
+        def build() -> None:
+            """What an Inspector build asks of the changes (the Versions
+            tab reads the store on its own).
+            """
+            row = _row(panel, PREFS)
+            panel._changes_summary(row)
+            panel._changes_text(row)
+
+        build()
+        # One read per build; v1 is long before the kept changes: never
+        # summarised.
+        assert (reads["versions"], reads["checks"], reads["summary"]) == (1, 1, 1)
+        first = dict(reads)
+        build()
+        assert reads == first  # nothing changed: nothing read again
+        # A batch extends the change (the Inspector rebuilds), the store
+        # stays: nothing read or summarised again.
+        line = _fse("FSE_CONTENT_MODIFIED", PREFS)
+        panel.activity.ingest(_items(line), now=at(10.5))
+        build()
+        assert reads == first
+        _check(PREFS, None)  # checks.jsonl written: read again
+        build()
+        assert (reads["versions"], reads["checks"]) == (2, 2)
+
+
+@pytest.mark.asyncio
+async def test_an_atomic_save_is_one_change_on_its_folded_row(monkeypatch) -> None:
+    """``x.0.tmp`` written, then renamed onto ``x.0``: the rename's "moved
+    away" event on the temp file starts no change of its own.
+    """
+    monkeypatch.setattr(FilesPanel, "_selected_package", staticmethod(lambda: PKG))
+    tmp, final = f"{ROOT}/files/x.0.tmp", f"{ROOT}/files/x.0"
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.ingest(_items(_fse("FSE_CREATE_FILE", tmp)), now=T0)
+        panel.ingest(
+            _items(_fse("FSE_RENAME", tmp, final)), now=T0 + timedelta(seconds=2)
+        )
+        assert panel.activity.paths[tmp].change_count == 1
+        assert panel.activity.paths[final].change_count == 1
+        keys = _keys(panel)
+        assert tmp not in keys  # folded into its final file's row
+        row = _row(panel, final)
+        assert str(panel._cells(row)[3]) == "1×"
+        summary = _plain(_tab(panel._inspector_for(row), "Summary"))
+        line = next(ln for ln in summary.splitlines() if ln.startswith("changes"))
+        assert line.split(None, 1)[1].strip().startswith("1 (")
+        await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_the_summary_event_count_leaves_out_the_ai_own_reads(
+    monkeypatch,
+) -> None:
+    from sandroid.ai import device_files as df
+
+    monkeypatch.setattr(df, "_TOOL_READS", {})
+    monkeypatch.setattr(df, "recorded_serial_cached", lambda ttl=1.0: "emu")
+    now = datetime.now()
+    ours = f'FSE_OPEN\t456\t"cat"\t{PREFS}'
+    app = _Harness()
+    async with app.run_test(size=(140, 30)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.ingest(_items(_fse("FSE_CONTENT_MODIFIED", PREFS), ours, ours), now=now)
+        t = now.timestamp()
+        df.note_tool_read(PREFS, "emu", t - 1, t + 1)
+        _keys(panel)
+        summary = _plain(_tab(panel._inspector_for(_row(panel, PREFS)), "Summary"))
+        line = next(ln for ln in summary.splitlines() if ln.startswith("changes"))
+        assert line.split(None, 1)[1].strip() == "1 (1 events)"
+        await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_a_group_summary_counts_its_files_changes(monkeypatch) -> None:
+    monkeypatch.setattr(FilesPanel, "_selected_package", staticmethod(lambda: PKG))
+    cache_files = [f"{ROOT}/cache/okhttp/{n}" for n in ("journal", "a.0", "b.1")]
+    app = _Harness()
+    async with app.run_test(size=(140, 30)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.ingest(
+            _items(*[_fse("FSE_CONTENT_MODIFIED", p) for p in cache_files]), now=T0
+        )
+        panel.ingest(
+            _items(_fse("FSE_CONTENT_MODIFIED", cache_files[0])),
+            now=T0 + timedelta(seconds=5),
+        )
+        _keys(panel)
+        group = _row(panel, f"{ROOT}/cache/")
+        summary = _plain(_tab(panel._group_inspector(group), "Summary"))
+        line = next(ln for ln in summary.splitlines() if ln.startswith("changes"))
+        assert line.split(None, 1)[1].strip() == "4 (4 events)"
+        await pilot.pause()

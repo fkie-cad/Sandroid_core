@@ -311,6 +311,7 @@ async def test_versions_and_content_tabs_in_the_app(tmp_path):
             "Summary",
             "Versions",
             "Content",
+            "Changes",
             "Events",
         ]
         # No "found by a re-stat" note on database rows any more: the write

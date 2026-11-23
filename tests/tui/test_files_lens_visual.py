@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pytest
 from test_files_lens import (  # _isolated: autouse fixture
+    PKG,
     ROOT,
     T0,
     _Device,
@@ -52,7 +53,10 @@ async def test_a_five_digit_count_cell_keeps_its_times_sign() -> None:
     app = _Harness()
     async with app.run_test(size=(140, 30)) as pilot:
         panel = app.query_one(FilesPanel)
-        panel.ingest(_items(*[_fse("FSE_CONTENT_MODIFIED", db)] * 10_500), now=T0)
+        panel.ingest(_items(_fse("FSE_CONTENT_MODIFIED", db)), now=T0)
+        # The cell counts changes (bursts of writes), not events: 10,500
+        # changes would take hours of spaced writes, so set the count.
+        panel.activity.paths[db].change_count = 10_500
         _keys(panel)
         assert str(panel._cells(_row(panel, db))[3]) == "10.5k×"
         await pilot.pause()
@@ -82,7 +86,9 @@ async def test_an_atomic_write_is_one_row_with_the_temp_files_ops() -> None:
         assert _keys(panel) == [ICON]
         ops, count = (str(c) for c in panel._cells(_row(panel, ICON))[2:4])
         assert ops == "CMR"
-        assert count == "4×"  # C + 2 M + the rename, counted once
+        # One change, not 4 events: the temp file's writes and the rename
+        # onto the final file all fall within one burst.
+        assert count == "1×"
         # Display only: both paths keep their own activity.
         assert set(panel.activity.paths) == {ICON, ICON_TMP}
         content = panel._inspector_for(_row(panel, ICON))
@@ -130,7 +136,9 @@ async def test_a_backup_rename_and_a_move_to_another_folder_stay_rows() -> None:
 PROFILE = f"{ROOT}/files/mozilla/k3m7yjvw.default"
 
 
-async def test_members_of_an_open_group_show_their_name_only() -> None:
+async def test_members_of_an_open_group_show_their_name_only(monkeypatch) -> None:
+    # The app is selected: its short paths carry no package name.
+    monkeypatch.setattr(FilesPanel, "_selected_package", staticmethod(lambda: PKG))
     folder = f"{PROFILE}/safebrowsing-updating"
     files = [f"{folder}/list-{i:02d}.sbstore" for i in range(25)]
     app = _Harness()

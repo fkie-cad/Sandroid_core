@@ -187,6 +187,7 @@ from .lens_shell import (
     toast_paths,
 )
 from .monitor_view import (
+    CHANGE_QUIET_S,
     OPS,
     FileActivity,
     NoiseRule,
@@ -374,7 +375,7 @@ def diff_markup(diff: str | list[str]) -> str:
 
 
 def count_text(n: int) -> str:
-    """A row's event count in at most ``_W_COUNT`` cells, the times sign
+    """A row's change count in at most ``_W_COUNT`` cells, the times sign
     kept: ``812x``, ``9999x``, ``94.8kx``, ``123kx``, ``1.2Mx`` (x = the
     times sign). Exact counts are in the Inspector.
     """
@@ -387,6 +388,18 @@ def count_text(n: int) -> str:
         if round(value) < 1_000:
             return f"{round(value)}{unit}×"
     return f"{n // 1_000_000_000}G×"
+
+
+def _local_time(stamp: Any) -> datetime | None:
+    """An ISO time from a pull record as naive host local time."""
+    if not isinstance(stamp, str):
+        return None
+    from sandroid.core import watchlist_store as store
+
+    try:
+        return store.local_naive(datetime.fromisoformat(stamp))
+    except ValueError:
+        return None
 
 
 def _fmt_time(when: datetime | None) -> str:
@@ -539,6 +552,9 @@ def _fold_stats(dest: SegmentStats, temps: list[SegmentStats]) -> SegmentStats:
     "renamed away" event is the final file's own rename: counted once.
     """
     out = SegmentStats(dest.count, dict(dest.ops), dest.first, dest.last)
+    # An atomic save writes the temp file and renames it onto the final one
+    # within one change: the final file's changes, or the temps' if more.
+    out.changes = max(dest.changes, sum(t.changes for t in temps))
     for stats in temps:
         for cat, n in stats.ops.items():
             if cat == "rename":
@@ -550,6 +566,44 @@ def _fold_stats(dest: SegmentStats, temps: list[SegmentStats]) -> SegmentStats:
         if stats.last and (out.last is None or stats.last > out.last):
             out.last = stats.last
     return out
+
+
+@dataclass
+class _StorePulls:
+    """What ``FilesPanel._store_pulls`` read for one file: its versions,
+    ``(first write, version index or None for a check)`` per auto-pull, and
+    each matched version's outcome (summarised on first use only).
+    """
+
+    versions: list[Any]
+    #: The store signature they were read at (``_store_pulls``).
+    signature: tuple = ()
+    stamps: list[tuple[datetime, int | None]] = field(default_factory=list)
+    outcomes: dict[int, tuple[str, str]] = field(default_factory=dict)
+
+    def outcome(self, i: int) -> tuple[str, str]:
+        """``(kind, text)`` of version ``i`` (``_change_outcomes``)."""
+        cached = self.outcomes.get(i)
+        if cached is None:
+            cached = self.outcomes[i] = _version_outcome(self.versions, i)
+        return cached
+
+
+def _version_outcome(versions: list[Any], i: int) -> tuple[str, str]:
+    """``("first", "first copy as v1")``; ``("same", "kept as v7: bytes
+    only, same content")`` when its diff is empty (the bytes changed, e.g. a
+    WAL checkpoint); else ``("version", "kept as v7: <summary>")`` (also
+    when it could not be diffed).
+    """
+    version = versions[i]
+    if i == 0:
+        return "first", f"first copy as v{version.number}"
+    summary = file_inspect.version_summary(version, versions[i - 1])
+    stored = file_inspect.stored_structured(version)
+    same = stored.empty if stored is not None else summary == "no change"
+    if same:
+        return "same", f"kept as v{version.number}: bytes only, same content"
+    return "version", f"kept as v{version.number}" + (f": {summary}" if summary else "")
 
 
 def _hl_key(row: _Row) -> str | None:
@@ -936,6 +990,10 @@ class FilesPanel(Widget):
         self._notice_kind: str | None = None
         #: ``(when, text, level)`` monitor timeline lines (add_monitor_note).
         self._monitor_notes: list[tuple[datetime, str, str]] = []
+        #: Per path: the pulls read from the store (``_store_pulls``); and
+        #: the last outcomes built (``_change_outcomes``).
+        self._pulls_cache: dict[str, _StorePulls] = {}
+        self._outcomes_memo: tuple[tuple, list] | None = None
         self._resume_config: Any = None
         self._event_handlers: list = []
         self._main_loop = None
@@ -1453,8 +1511,11 @@ class FilesPanel(Widget):
             if self._sort == "name":
                 return _natural_key(app_relative(row.group or row.key))
             if self._sort == "count":
-                count = row.stats.count if row.stats else 0
-                return (-count, *recency(row))
+                # Changes first (bursts of writes), raw events break ties.
+                stats = row.stats
+                changes = stats.changes if stats else 0
+                count = stats.count if stats else 0
+                return (-changes, -count, *recency(row))
             return newest_last(row)
 
         pinned_rows = sorted(
@@ -1537,6 +1598,7 @@ class FilesPanel(Widget):
             if stats is None:
                 continue
             total.count += stats.count
+            total.changes += stats.changes
             for cat, n in stats.ops.items():
                 total.ops[cat] = total.ops.get(cat, 0) + n
             if stats.first and (total.first is None or stats.first < total.first):
@@ -1824,16 +1886,27 @@ class FilesPanel(Widget):
         """The package to show in front of a short path, or None.
 
         In REVIEW every app path names its package (a run diffs the whole
-        device); live, only paths outside the monitored app do.
+        device); live, paths outside the monitored (else selected) app do,
+        and every app path while no app is selected or the monitor watches
+        the whole device (``@de/databases/x.db`` could be any app's).
         """
         package = app_package(row.key)
         if package is None:
             return None
-        if row.review_kind is not None:
+        if row.review_kind is not None or self._whole_device():
             return package
         root = self._own_root()
         own = app_package(root) if root else None
-        return package if own and package != own else None
+        return package if own is None or package != own else None
+
+    def _whole_device(self) -> bool:
+        """The monitor task's config watches the whole device (its
+        ``whole_device``), running or stopped: its rows stay. ``False``
+        without a monitor task or for a config without that setting.
+        """
+        _running, task = self._monitor_task()
+        config = getattr(getattr(task, "instance", None), "config", None)
+        return bool(getattr(config, "whole_device", False))
 
     def _idle_label(self) -> str:
         """``idle since Note 3`` / ``idle Note 1 to Section 2`` / ``idle``
@@ -2040,8 +2113,11 @@ class FilesPanel(Widget):
                 ops.append(letter, style=color)
         elif row.pattern:
             ops.append("*", style=_c("dim"))
+        # The count is changes, not raw events: one save of a database is
+        # many events (file, -wal, -journal); writes that settle within
+        # CHANGE_QUIET_S are one change. Exact event counts: the Inspector.
         count = Text(
-            count_text(max(0, stats.count - ours)) if stats else "",
+            count_text(stats.changes) if stats and stats.changes else "",
             style=_c("dim"),
             justify="right",
         )
@@ -2646,6 +2722,9 @@ class FilesPanel(Widget):
                 ops.append(f" {count}×")
         if ops:
             grid.add_row("ops", ops)
+        changes = Text(f"{stats.changes:,}")
+        changes.append(f" ({max(0, stats.count - ours):,} events)", style=_c("dim"))
+        grid.add_row("changes", changes)
         grid.add_row("first", _fmt_time(stats.first))
         grid.add_row("last", _fmt_time(stats.last))
         if stats.first is not None and stats.last is not None:
@@ -2695,6 +2774,7 @@ class FilesPanel(Widget):
                 ("Summary", self._live_summary(row) + self._hl_sections(row)),
                 ("Versions", self._versions_tab(row)),
                 ("Content", self._content_tab(row)),
+                ("Changes", [("", self._changes_text(row))]),
                 ("Events", [("", self._events_text(row))]),
             ],
             footer="w watch  u pull  v look  z zoom",
@@ -2942,6 +3022,7 @@ class FilesPanel(Widget):
                     ops.append(letter, style=color)
                     ops.append(f" {n}×")
             grid.add_row("ops", ops)
+            grid.add_row("changes", self._changes_summary(row, len(ours)))
             grid.add_row("first", _fmt_time(act.first))
             grid.add_row("last", _fmt_time(act.last))
             pids = dict(act.pids)
@@ -3133,6 +3214,195 @@ class FilesPanel(Widget):
         for mark in pending:
             out.append("\n")
             out.append(mark.text, style=_SEP_STYLE[mark.kind]())
+        return out
+
+    # -- changes (bursts of writes) ---------------------------------------------
+
+    def _store_pulls(self, path: str) -> _StorePulls:
+        """The auto-pulls of ``path`` in the store: kept versions (with the
+        first write of the change they pulled for, ``trigger_event_at``) and
+        "no change" checks (``event_at``).
+
+        Read again only when the store changed (another version folder, or
+        ``checks.jsonl`` written): the Inspector rebuilds on every batch
+        touching the open file.
+        """
+        dirs = watchlist_store.version_dirs(path)
+        try:
+            st = watchlist_store.checks_file(path).stat()
+            checks_sig: tuple | None = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            checks_sig = None
+        signature = (tuple(d.name for d in dirs), checks_sig)
+        cached = self._pulls_cache.get(path)
+        if cached is not None and cached.signature == signature:
+            return cached
+        pulls = _StorePulls(file_inspect.load_versions(path) if dirs else [], signature)
+        for i, version in enumerate(pulls.versions):
+            when = _local_time((version.record or {}).get("trigger_event_at"))
+            if when is not None:
+                pulls.stamps.append((when, i))
+        try:
+            checks = watchlist_store.version_checks(path) if checks_sig else []
+        except Exception:
+            checks = []
+        for check in checks:
+            when = _local_time(check.get("event_at"))
+            if when is not None:
+                pulls.stamps.append((when, None))
+        self._pulls_cache.pop(path, None)
+        self._pulls_cache[path] = pulls
+        while len(self._pulls_cache) > 64:
+            self._pulls_cache.pop(next(iter(self._pulls_cache)))
+        return pulls
+
+    def _change_outcomes(self, row: _Row) -> list[tuple[Any, str, str]]:
+        """``(change, kind, text)`` per kept change, newest first.
+
+        ``kind`` (what the auto-pull after the change found): ``"version"``
+        (kept a version whose content differs, or could not be diffed),
+        ``"same"`` (no content change: a "no change" check, or a version
+        kept for changed bytes only), ``"first"`` (the file's first copy),
+        ``""`` (no pull matched: not watched, or still settling). A pull
+        belongs to the change its first write falls in (``trigger_event_at``
+        / ``event_at``, 1 s slack). Built once per store and activity state.
+        """
+        act = row.activity
+        if act is None or not act.changes:
+            return []
+        changes = list(act.changes)
+        pulls = (
+            None
+            if self._unpulled_text(row) is not None
+            else (self._store_pulls(row.key))
+        )
+        last = changes[-1]
+        memo_key = (
+            row.key,
+            id(act),
+            act.change_count,
+            len(changes),
+            last.start,
+            last.end,
+            last.writes,
+            pulls.signature if pulls is not None else None,
+        )
+        memo = self._outcomes_memo
+        if memo is not None and memo[0] == memo_key:
+            return memo[1]
+        slack = timedelta(seconds=1)
+        claimed: dict[int, tuple[str, str]] = {}
+        lo, hi = changes[0].start - slack, last.end + slack
+        for when, index in pulls.stamps if pulls is not None else []:
+            if not lo <= when <= hi:
+                continue  # before the kept changes, or after them
+            # Stamps are cut to whole seconds (the first write was in
+            # [when, when + 1 s)), so a stamp can fall in the slack of the
+            # change before too: each pull belongs to one change only, the
+            # one whose start lies nearest that second.
+            fits = [
+                i
+                for i, change in enumerate(changes)
+                if change.start - slack <= when <= change.end + slack
+            ]
+            if not fits:
+                continue
+
+            def distance(i: int, when: datetime = when) -> float:
+                start = changes[i].start
+                if when <= start <= when + slack:
+                    return 0.0
+                return min(
+                    abs((start - when).total_seconds()),
+                    abs((start - when - slack).total_seconds()),
+                )
+
+            best = min(fits, key=distance)
+            if best in claimed:
+                continue
+            if index is None:
+                claimed[best] = ("same", "no content change")
+            else:
+                claimed[best] = pulls.outcome(index)
+        outcomes = [
+            (change, *claimed.get(i, ("", "")))
+            for i, change in reversed(list(enumerate(changes)))
+        ]
+        self._outcomes_memo = (memo_key, outcomes)
+        return outcomes
+
+    def _session_stats(self, row: _Row) -> SegmentStats | None:
+        """The whole session's stats of ``row``, its folded temp files in
+        (as its count cell sums them, ``_fold_stats``).
+        """
+        act = row.activity
+        if act is None:
+            return None
+        temps = [t.activity.stats(None) for t in row.folded if t.activity is not None]
+        stats = act.stats(None)
+        return _fold_stats(stats, temps) if temps else stats
+
+    def _changes_summary(self, row: _Row, ours: int = 0) -> Text:
+        """``6 (64 events) · 4 changed the content · 2 left it unchanged``
+        (``· 1 first copy`` for the file's first pull). ``ours``: events
+        that are ``read_device_files``'s own reads, left out.
+        """
+        stats = self._session_stats(row)
+        n = stats.changes if stats is not None else 0
+        text = Text(f"{n:,}")
+        if stats is not None:
+            ours += sum(
+                len(own_read_events(t.activity, canonical_key(t.key)))
+                for t in row.folded
+                if t.activity is not None
+            )
+            events = max(0, stats.count - ours)
+            text.append(f" ({events:,} events)", style=_c("dim"))
+        outcomes = self._change_outcomes(row)
+        buckets = (
+            ("version", "changed the content", "text"),
+            ("same", "left it unchanged", "muted"),
+            ("first", "first copy", "muted"),
+        )
+        for kind, words, color in buckets:
+            count = sum(1 for _c_, k, _t in outcomes if k == kind)
+            if count:
+                text.append(f" · {count} {words}", style=_c(color))
+        return text
+
+    def _changes_text(self, row: _Row) -> Text:
+        """The Changes tab: one line per change (a burst of writes that
+        went quiet), newest first, with what its auto-pull found.
+        """
+        act = row.activity
+        if act is None or not act.changes:
+            return Text(
+                "No changes seen: writes that settle within "
+                f"{CHANGE_QUIET_S:g} s count as one change.",
+                style=_c("dim"),
+            )
+        out = Text()
+        kept = len(act.changes)
+        if act.change_count > kept:
+            out.append(
+                f"last {kept} of {act.change_count:,} changes\n", style=_c("dim")
+            )
+        for i, (change, kind, text) in enumerate(self._change_outcomes(row)):
+            if i:
+                out.append("\n")
+            out.append(_fmt_time(change.start), style=_c("dim"))
+            writes = f"{change.writes} write{'s' if change.writes != 1 else ''}"
+            span = f" in {change.seconds:.1f} s" if change.seconds >= 0.1 else ""
+            out.append(f"  {writes}{span}", style=_c("text"))
+            members = [m for m in sorted(change.members) if m]
+            if members:
+                out.append(f"  with {' '.join(members)}", style=_c("dim"))
+            if change.deleted:
+                out.append("  deleted", style=op_color("delete"))
+            if kind == "version":
+                out.append(f"  {text}", style=_c("ok"))
+            elif kind in ("same", "first"):
+                out.append(f"  {text}", style=_c("muted"))
         return out
 
     @staticmethod
@@ -3752,7 +4022,7 @@ class FilesPanel(Widget):
         self.refresh_rows()
 
     def action_cycle_sort(self) -> None:
-        """``O``: order the rows by recency, name (natural) or event count."""
+        """``O``: order the rows by recency, name (natural) or change count."""
         self._sort = SORT_MODES[(SORT_MODES.index(self._sort) + 1) % len(SORT_MODES)]
         self.app.notify(f"Sorted by {self._sort}.")
         self.refresh_rows()

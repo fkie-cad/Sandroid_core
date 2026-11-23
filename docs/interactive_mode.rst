@@ -342,6 +342,18 @@ renamed (the old name shows ``old → new`` struck through), ``D`` deleted
 (deleting a directory also marks its known files), ``A`` attributes.
 Sandroid's own pulls (adb's ``sync svc``) never count as activity.
 
+What the count means: changes, not monitor events. A change is a burst of
+writes to the file that then goes quiet for 1.5 s (the same wait as the
+auto-pull of a watched file); a file written without a pause is cut into
+changes of at most 30 s. Events are timed when the monitor captured them,
+not when they reached the lens. A change that runs across a mark counts
+in the segment on either side. A database counts together with its ``-wal`` and ``-journal``;
+``-shm`` writes, opens, reads and attribute updates never count, so a row
+with only those has an empty count. One save of a database is many events
+but one change, and so is an atomic save (a temp file written, then renamed
+onto the file). A group row adds up its files' changes; Shift+``O`` sorts
+by changes first. The exact event counts are in the Inspector.
+
 - ``w`` watches/unwatches the row (Spotlight Files); watched files are
   pinned on top with ★, also before any activity; ``n`` watches any
   absolute path or ``*`` pattern (relative paths and shell metacharacters
@@ -442,9 +454,14 @@ Sandroid's own pulls (adb's ``sync svc``) never count as activity.
   ``R`` opens the rule editor (hide / group by prefix, segment, suffix or
   glob; add, remove, toggle, reset); changes apply at once and are saved as
   ``tui.files_noise_rules``. The caption counts hidden rows per rule kind.
-- ``Enter`` opens the Inspector: Summary (full path, ops, processes, last
-  pull), Versions, Content and Events. The keys in its footer work while
-  the Inspector has focus too.
+- ``Enter`` opens the Inspector: Summary (full path, ops, changes,
+  processes, last pull), Versions, Content, Changes and Events. The keys in
+  its footer work while the Inspector has focus too. The Summary's
+  ``changes`` row gives the number of changes with the events behind them
+  (the AI assistant's own tool reads left out) and, for a watched file, what the
+  auto-pulls found: ``6 (64 events) · 3 changed the content · 2 left it
+  unchanged · 1 first copy``. A group row's Summary gives its files'
+  changes added up.
 
   *Versions* lists every kept pull, newest first (time, size, manual/auto,
   what changed, e.g. ``moz_places +3 ~1 · moz_meta ~3``). Below the list is
@@ -471,6 +488,21 @@ Sandroid's own pulls (adb's ``sync svc``) never count as activity.
   a type guess. Only local copies are read, never the device; a database is
   read through a temporary copy with its ``-wal`` folded in.
 
+  *Changes* lists the file's changes, newest first, one line each: the
+  time, how many writes in how many seconds (``3 writes in 1.2 s``), which
+  companions wrote with the file (``with -journal -wal``) and ``deleted``
+  when the change ended with the file deleted. For a watched file a line
+  shows the version or check the change led to, when there is one:
+  ``kept as v6`` with what changed, ``kept as v7: bytes only, same
+  content`` (the bytes changed but the content did not, e.g. a SQLite WAL
+  checkpoint), ``no content change`` (a check, no version kept) or
+  ``first copy as v1`` (the file's first pull: nothing to compare with).
+  Not every change has one: a change that only deleted the file, or one
+  still settling, has none, and changes cut at 30 s of nonstop writing
+  share the single pull that follows. A pull belongs to the change its
+  first write falls in. The newest 200 changes are kept; the count stays
+  exact. The Events tab lists the newest 30 events of the file.
+
   ``z`` shows the selected diff or content full-screen (nothing cut; wide
   tables scroll sideways); there ``/`` finds text and ``n`` / ``N`` step
   through the lines with a match. On the Content tab of a database ``z``
@@ -495,8 +527,10 @@ Sandroid's own pulls (adb's ``sync svc``) never count as activity.
   changed, new and deleted files and ``Enter`` shows the file's diff (drawn
   like the Versions diff; with a Content tab when the run kept the file). Their
   short paths name the owning app (``com.google.android.apps.messaging:
-  databases/bugle_db``), as do live rows of apps other than the monitored
-  one.
+  databases/bugle_db``). Live rows name it too when the file belongs to an
+  app other than the monitored (or else the selected) one, when no app is
+  selected, and for every app while the monitor watches the whole device:
+  ``@de/databases/x.db`` could be any app's.
 
 What the kprobe monitor can and cannot see:
 
