@@ -633,27 +633,23 @@ class StatusBar(Static):
         except Exception:
             self.forensic_apks_count = 0
 
-        # Update proxy status (separate try to ensure it always runs).
-        # get_proxy_settings() does a synchronous ADB read (30s timeout);
-        # skip it entirely when no device is active — a proxy can't be set on
-        # an absent device, and on a just-disconnected device this would block
-        # the UI thread when the status-bar refresh is marshaled here.
+        # Device proxy address: get_proxy_settings() is an adb read (30 s
+        # timeout), so it runs on a worker thread and lands in
+        # ``proxy_address`` (the cached value) when done. No device: nothing
+        # to read. A device that is not online (a snapshot load, a
+        # disconnect): no read either -- each one logged "device offline"
+        # warnings -- and the last known address stays.
         try:
-            from sandroid.core.proxy_manager import ProxyManager, ProxyStatus
-
-            if self.active_device:
-                status, config = ProxyManager().get_proxy_settings()
-                if status == ProxyStatus.SET and config:
-                    self.proxy_address = config.address
-                elif status == ProxyStatus.NOT_SET:
-                    self.proxy_address = ""
-                # ERROR (unreadable, e.g. while system_server restarts after
-                # ^N): keep the last known value -- "device ○" while the
-                # caption said "device ✓" was a read failure, not a change.
-            else:
-                self.proxy_address = ""
-        except Exception:
+            device = Toolbox.get_device_manager().active_device
+            online = device is not None and (
+                getattr(device, "state", "device") == "device"
+            )
+        except Exception:  # no device manager: go by the last known device
+            device = online = bool(self.active_device)
+        if not device:
             self.proxy_address = ""
+        elif online:
+            self._schedule_proxy_check()
 
         # Mitmproxy service status + per-app proxy lanes. Cheap in-process
         # reads, factored out so the on_mount poll can keep them live without
@@ -862,6 +858,50 @@ class StatusBar(Static):
         """
         self.update_from_toolbox()
         self.refresh()
+
+    def _schedule_proxy_check(self) -> None:
+        """Read the device's global proxy on a worker thread (one at a time;
+        a request while one runs reads again after it).
+        """
+        if getattr(self, "_proxy_check_pending", False):
+            self._proxy_recheck = True
+            return
+        self._proxy_check_pending = True
+        self._proxy_recheck = False
+
+        def _check_proxy() -> None:
+            address: str | None = None  # None: unreadable, keep the last one
+            try:
+                from sandroid.core.proxy_manager import ProxyManager, ProxyStatus
+
+                status, config = ProxyManager().get_proxy_settings()
+                if status == ProxyStatus.SET and config:
+                    address = config.address
+                elif status == ProxyStatus.NOT_SET:
+                    address = ""
+                # ERROR (unreadable, e.g. while system_server restarts after
+                # ^N): keep the last known value -- "device ○" while the
+                # caption said "device ✓" was a read failure, not a change.
+            except Exception:
+                logger.debug("device proxy read failed", exc_info=True)
+            try:
+                self.app.call_from_thread(self._apply_proxy_address, address)
+            except Exception:
+                self._proxy_check_pending = False  # app gone or not running
+
+        threading.Thread(
+            target=_check_proxy, name="status-proxy-read", daemon=True
+        ).start()
+
+    def _apply_proxy_address(self, address: str | None) -> None:
+        """UI thread: the worker's read (None: unreadable, kept as is)."""
+        self._proxy_check_pending = False
+        if address is not None and address != self.proxy_address:
+            self.proxy_address = address
+            self.refresh()
+            self._push_crumb()
+        if getattr(self, "_proxy_recheck", False):
+            self._schedule_proxy_check()
 
     def _schedule_frida_check(self) -> None:
         """Schedule Frida status check in background thread.

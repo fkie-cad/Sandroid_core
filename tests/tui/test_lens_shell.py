@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pytest
 from pilot_helpers import boot, settle, until
+from textual.app import App, ComposeResult
 
 from sandroid.tui.widgets.lens_shell import (
     LENSES,
@@ -1874,7 +1875,31 @@ async def test_status_bar_refreshes_while_a_modal_is_open(monkeypatch) -> None:
         await pilot.press("escape")
 
 
-def test_strip_keeps_the_device_proxy_while_it_cannot_be_read(monkeypatch):
+class _BarHarness(App):
+    def compose(self) -> ComposeResult:
+        from sandroid.tui.widgets.status_bar import StatusBar
+
+        yield StatusBar(id="status-bar")
+
+
+def _bar_device(monkeypatch, state: str | None):
+    """Toolbox's active device: ``None`` (none) or one in adb ``state``."""
+    from types import SimpleNamespace
+
+    from sandroid.core.toolbox import Toolbox
+
+    device = (
+        None
+        if state is None
+        else SimpleNamespace(
+            short_name="emulator-5572", is_emulator=True, state=state, api_level=35
+        )
+    )
+    dm = SimpleNamespace(active_device=device)
+    monkeypatch.setattr(Toolbox, "get_device_manager", lambda *a: dm)
+
+
+async def test_strip_keeps_the_device_proxy_while_it_cannot_be_read(monkeypatch):
     """NEW-5: during the ^N settle the settings service is down ("Broken
     pipe"); the strip said "device ○" while the caption said "device ✓",
     and each read logged "Invalid proxy format".
@@ -1882,23 +1907,63 @@ def test_strip_keeps_the_device_proxy_while_it_cannot_be_read(monkeypatch):
     from sandroid.core.proxy_manager import ProxyManager, ProxyStatus
     from sandroid.tui.widgets.status_bar import StatusBar
 
-    bar = StatusBar()
-    bar.active_device = "emulator-5554"
-    bar.proxy_address = "10.0.2.2:8090"
     answer = {"v": (ProxyStatus.ERROR, None)}
     monkeypatch.setattr(ProxyManager, "get_proxy_settings", lambda self: answer["v"])
     monkeypatch.setattr(StatusBar, "_schedule_frida_check", lambda self: None)
-    from sandroid.core.toolbox import Toolbox
+    _bar_device(monkeypatch, "device")
+    app = _BarHarness()
+    async with app.run_test() as pilot:
+        bar = app.query_one(StatusBar)
+        bar.proxy_address = "10.0.2.2:8090"
+        bar.update_from_toolbox()
+        await until(pilot, lambda: not bar._proxy_check_pending)
+        assert bar.proxy_address == "10.0.2.2:8090"
+        answer["v"] = (ProxyStatus.NOT_SET, None)
+        bar.update_from_toolbox()
+        await until(pilot, lambda: bar.proxy_address == "")
 
-    def _no_device_manager(*_args):
-        raise RuntimeError("keeps the active device set above")
 
-    monkeypatch.setattr(Toolbox, "get_device_manager", _no_device_manager)
-    bar.update_from_toolbox()
-    assert bar.proxy_address == "10.0.2.2:8090"
-    answer["v"] = (ProxyStatus.NOT_SET, None)
-    bar.update_from_toolbox()
-    assert bar.proxy_address == ""
+async def test_strip_reads_the_device_proxy_off_the_ui_thread(monkeypatch):
+    """The status bar read the device proxy (adb) on the UI thread: bursts
+    of "device offline" warnings during snapshot loads and disconnects.
+    """
+    import threading
+
+    from sandroid.core.proxy_manager import ProxyConfig, ProxyManager, ProxyStatus
+    from sandroid.tui.widgets.status_bar import StatusBar
+
+    reads: list[bool] = []
+    gate = threading.Event()
+
+    def get_proxy_settings(self):
+        reads.append(threading.current_thread() is threading.main_thread())
+        gate.wait(5)
+        return ProxyStatus.SET, ProxyConfig(ip="127.0.0.1", port=8090)
+
+    monkeypatch.setattr(ProxyManager, "get_proxy_settings", get_proxy_settings)
+    monkeypatch.setattr(StatusBar, "_schedule_frida_check", lambda self: None)
+    _bar_device(monkeypatch, "device")
+    app = _BarHarness()
+    async with app.run_test() as pilot:
+        bar = app.query_one(StatusBar)
+        bar.update_from_toolbox()  # returns while the read still blocks
+        bar.update_from_toolbox()  # one read at a time; reads again after
+        assert bar.proxy_address == ""
+        gate.set()
+        await until(pilot, lambda: bar.proxy_address == "127.0.0.1:8090")
+        await until(pilot, lambda: len(reads) == 2 and not bar._proxy_check_pending)
+        assert reads == [False, False]
+        # A device that is not online (snapshot load): no read, value kept.
+        _bar_device(monkeypatch, "offline")
+        bar.update_from_toolbox()
+        await settle(pilot)
+        assert len(reads) == 2
+        assert bar.proxy_address == "127.0.0.1:8090"
+        # No device: nothing to read, no proxy.
+        _bar_device(monkeypatch, None)
+        bar.update_from_toolbox()
+        assert len(reads) == 2
+        assert bar.proxy_address == ""
 
 
 # --------------------------------------------------------------------------
