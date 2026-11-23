@@ -1985,8 +1985,10 @@ def _inspector_texts(row, *, runtime: bool = False) -> list[str]:
     return out
 
 
-def test_privacy_states_never_say_zero() -> None:
+def test_privacy_states_never_say_zero(monkeypatch) -> None:
     sp.reset_privacy_layer_cache()
+    # Act as an Insight without the layer (the test venv has 2.2.0+).
+    monkeypatch.setattr(sp, "_LAYER_CACHE", False)
     try:
         no_insight = build_privacy(AppFacts(package=PKG, static_state="missing"))
         assert no_insight.rows[0].text == ANALYSIS_HINT

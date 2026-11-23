@@ -268,12 +268,22 @@ INSIGHT = {
 }
 
 
-def test_record_keeps_the_summary_and_the_layer_flag(cache_root) -> None:
+def _without_layer(monkeypatch) -> None:
+    """Act as if the installed Insight had no privacy layer (2.1.1 and
+    older); the test venv has 2.2.0 or newer.
+    """
+    monkeypatch.setattr(sp, "_LAYER_CACHE", False)
+
+
+def test_record_keeps_the_summary_and_the_layer_flag(cache_root, monkeypatch) -> None:
     key = ais.record_insight_result([H1], {**INSIGHT, "privacy_analysis": _section()})
     meta = ais.ApkCache().read_meta(key)
     assert meta["insight"]["summary"]["privacy_analysis"] == _summary()
-    # Insight 2.1.1 in the test venv has no layer.
-    assert meta["insight"]["privacy_layer"] is False
+    # The test venv has Insight 2.2.0 or newer: the layer is there.
+    assert meta["insight"]["privacy_layer"] is True
+    _without_layer(monkeypatch)
+    key = ais.record_insight_result([H1], {**INSIGHT, "privacy_analysis": _section()})
+    assert ais.ApkCache().read_meta(key)["insight"]["privacy_layer"] is False
     static = StaticOverview(package=PKG, meta=meta)
     static.set_insight(ais.load_insight_results(meta))
     assert sp.summary_of(static) == _summary()
@@ -339,6 +349,7 @@ def test_states_and_their_words(monkeypatch) -> None:
     try:
         assert sp.privacy_state(None)[0] == "no_insight"
         assert sp.privacy_state(_static(...)) == ("no_insight", sp.NO_INSIGHT_WORDS)
+        _without_layer(monkeypatch)
         state, words = sp.privacy_state(_static(None))
         assert state == "not_analysed"
         assert words.endswith("(the installed one has none)")
@@ -372,11 +383,15 @@ def test_states_and_their_words(monkeypatch) -> None:
 def test_layer_detection_is_cached_and_reset(monkeypatch, tmp_path) -> None:
     sp.reset_privacy_layer_cache()
     try:
-        assert sp.insight_has_privacy_layer() is False  # Insight 2.1.1
+        # The installed Insight (2.2.0 or newer, the pinned minimum) has it.
+        assert sp.insight_has_privacy_layer() is True
+        sp.reset_privacy_layer_cache()
         pkg_dir = tmp_path / "dexray_insight"
-        (pkg_dir / "modules" / "privacy_analysis").mkdir(parents=True)
+        (pkg_dir / "modules").mkdir(parents=True)  # an Insight 2.1.1
         spec = SimpleNamespace(submodule_search_locations=[str(pkg_dir)])
         monkeypatch.setattr(sp.importlib.util, "find_spec", lambda _name: spec)
+        assert sp.insight_has_privacy_layer() is False
+        (pkg_dir / "modules" / "privacy_analysis").mkdir()
         assert sp.insight_has_privacy_layer() is False  # cached
         sp.reset_privacy_layer_cache()
         assert sp.insight_has_privacy_layer() is True

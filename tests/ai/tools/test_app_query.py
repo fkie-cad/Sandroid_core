@@ -645,7 +645,8 @@ def test_static_privacy_falls_back_to_the_package_without_a_device(static_cache)
     assert out["matched_by"] == "package_name"
 
 
-def test_static_privacy_not_analysed_with_insight_2_1_1(static_cache):
+def test_static_privacy_not_analysed_with_insight_2_1_1(static_cache, monkeypatch):
+    monkeypatch.setattr(sp, "_LAYER_CACHE", False)  # the venv has 2.2.0+
     _record(None)
     out = app_query.get_static_privacy(_PKG)
     assert out == {
