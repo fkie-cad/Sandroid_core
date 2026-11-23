@@ -988,7 +988,7 @@ class MitmproxyPanel(Widget):
                 self._disarm()
             self._service.stop()
         elif self._service.start():
-            # The service says "mitmweb started" once it listens (a red
+            # The service says "started" once it listens (a red
             # line and a toast if it does not): nothing to claim here yet.
             # Let the upcoming ground-truth probe report CA status once.
             self._announce_ca_on_start = True

@@ -1331,10 +1331,11 @@ class NetworkMethodService:
     UNNAMED_REFRESH_S = 30.0
 
     def _on_mitm_line(self, line: str) -> None:
-        if (
-            line.startswith("[INFO]")
-            and ("mitmweb started" in line or "mitmweb stopped" in line)
-        ) or (line.startswith("[ERROR]") and "Mitmproxy" in line):
+        from sandroid.services.mitmproxy_service import STARTED_LINE, STOPPED_LINE
+
+        if line.startswith((STARTED_LINE, STOPPED_LINE)) or (
+            line.startswith("[ERROR]") and "Mitmproxy" in line
+        ):
             # Started (listening), stopped, exited or did not start.
             self.refresh()
         elif line.startswith("[FLOW]|") and self._unnamed_device_flow(line):

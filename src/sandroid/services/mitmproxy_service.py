@@ -37,6 +37,11 @@ except ImportError:  # pragma: no cover - config package always present in app
 
 logger = logging.getLogger(__name__)
 
+#: The service's own status lines (listeners match them; the TUI shows them
+#: as "Mitmproxy: started ..." -- users see "Mitmproxy", never "mitmweb").
+STARTED_LINE = "[INFO] started"
+STOPPED_LINE = "[INFO] stopped"
+
 
 # Embedded mitmproxy addon. Written to a temp file at start, loaded with -s.
 # Emits compact tagged lines on mitmweb's stdout. The TUI panel parses them.
@@ -2101,7 +2106,7 @@ class MitmproxyService:
                 st.listening = True
         if ok:
             self._emit(
-                f"[INFO] mitmweb started "
+                f"{STARTED_LINE} "
                 f"(proxy {st.listen_host}:{st.proxy_port}, "
                 f"web http://{st.web_host}:{st.web_port}/)"
             )
@@ -2209,7 +2214,7 @@ class MitmproxyService:
 
             self._state.running = False
             self._state.listening = False
-            self._emit("[INFO] Stopping mitmweb...")
+            self._emit("[INFO] Stopping...")
 
             try:
                 self._terminate(proc, timeout)
@@ -2224,7 +2229,7 @@ class MitmproxyService:
                 self._web_token = None
                 self._cleanup_addon()
 
-            self._emit("[INFO] mitmweb stopped")
+            self._emit(STOPPED_LINE)
 
     def _start_net_source(self) -> None:
         """One ``net/flow`` timeline line per finished flow (never raises)."""

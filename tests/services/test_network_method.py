@@ -1120,6 +1120,21 @@ def test_unnamed_device_flow_triggers_a_throttled_refresh(monkeypatch):
     assert kicked == [1]
 
 
+def test_mitmproxy_started_and_stopped_lines_refresh(monkeypatch):
+    """The service's status lines say "started"/"stopped" (not "mitmweb ..."):
+    the Network method still re-reads on them.
+    """
+    from sandroid.services.mitmproxy_service import STARTED_LINE, STOPPED_LINE
+
+    service = nm.NetworkMethodService(actions=None)
+    kicked = []
+    monkeypatch.setattr(service, "refresh", lambda **kw: kicked.append(1))
+    service._on_mitm_line(f"{STARTED_LINE} (proxy 127.0.0.1:8080, web x)")
+    service._on_mitm_line(STOPPED_LINE)
+    service._on_mitm_line("[INFO] Skipping missing addon: x.py")
+    assert kicked == [1, 1]
+
+
 # -- re-E2E fixes (e2e-netmethod-2.md) ---------------------------------------------
 
 

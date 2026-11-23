@@ -197,12 +197,13 @@ def test_start_says_started_only_once_listening(make_service, popen_spy, monkeyp
     lines = []
     svc.add_listener(lines.append)
     assert svc.start()
-    assert not any("mitmweb started" in line for line in lines)
+    assert not any(line.startswith("[INFO] started") for line in lines)
     assert svc.state.listening is False
     monkeypatch.setattr(svc, "wait_listening", lambda timeout=0: True)
     svc._confirm_listening(svc._proc)
     assert svc.state.listening is True
-    assert any(line.startswith("[INFO] mitmweb started") for line in lines)
+    assert any(line.startswith("[INFO] started (proxy ") for line in lines)
+    assert not any("mitmweb" in line for line in lines)
     svc._cleanup_addon()
 
 
