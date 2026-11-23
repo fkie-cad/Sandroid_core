@@ -730,6 +730,80 @@ def _cell_text(value: Any, column: str, full: bool) -> Text:
     return text
 
 
+#: Width a column of the Content tab's rows starts at, at most (it grows
+#: into spare width up to :data:`_CELL_MAX_W`).
+_CELL_BASE_W = 22
+#: Widest a column of the Content tab's rows gets.
+_CELL_MAX_W = 60
+#: Narrowest a kept column is squeezed to when the kept ones do not fit.
+_CELL_MIN_W = 4
+
+
+def _marked_column_indexes(columns: list[str], marks: RowMarks) -> list[int]:
+    """Indexes of the columns a column mark or a cell mark names."""
+    names = set(marks.columns) | {col for _n, col in marks.cells}
+    return [i for i, col in enumerate(columns) if str(col).casefold() in names]
+
+
+def _fit_columns(
+    columns: list[str],
+    rows: list[tuple],
+    width: int,
+    marks: RowMarks,
+    labels: list[str] | None,
+) -> dict[int, int]:
+    """Columns that fit ``width`` (index -> width), in column order.
+
+    The first (identity) column and every marked column are always kept;
+    unmarked columns follow in order while they fit, and the first one that
+    does not fit ends them. Spare width then grows the kept columns towards
+    their longest value (shared evenly, up to :data:`_CELL_MAX_W`); when the
+    kept columns do not fit, the widest ones shrink instead.
+    """
+    base: list[int] = []
+    natural: list[int] = []
+    for i, col in enumerate(columns):
+        sample = [len(fi.format_value(r[i])) for r in rows[:50] if i < len(r)]
+        longest = max(sample, default=4)
+        base.append(max(min(len(col), 14), min(longest, _CELL_BASE_W)))
+        natural.append(max(base[-1], min(max(len(col), longest), _CELL_MAX_W)))
+    budget = width - 2
+    if labels:
+        budget -= max(len(label) for label in labels) + 1
+    keep = {0} if columns else set()
+    keep.update(_marked_column_indexes(columns, marks))
+    cost = sum(base[i] + 1 for i in keep)
+    for i in range(len(columns)):
+        if i in keep:
+            continue
+        if cost + base[i] + 1 > budget:
+            break
+        keep.add(i)
+        cost += base[i] + 1
+    alloc = {i: base[i] for i in sorted(keep)}
+    if cost > budget:
+        while cost > budget:
+            widest = max(alloc, key=lambda i: alloc[i])
+            if alloc[widest] <= _CELL_MIN_W:
+                break
+            alloc[widest] -= 1
+            cost -= 1
+        return alloc
+    spare = budget - cost
+    while spare > 0:
+        wants = [i for i in alloc if alloc[i] < natural[i]]
+        if not wants:
+            break
+        share = max(1, spare // len(wants))
+        for i in wants:
+            add = min(share, natural[i] - alloc[i], spare)
+            alloc[i] += add
+            spare -= add
+            if spare <= 0:
+                break
+    return alloc
+
+
 def _rows_table(
     columns: list[str],
     rows: list[tuple],
@@ -741,26 +815,21 @@ def _rows_table(
     """Rows of a table as a horizontal table; columns that do not fit the
     width are left out (returned count) unless ``full``.
 
+    The first column and every marked column (column marks, and the
+    columns of cell marks) are always shown; unmarked columns are left out
+    first (:func:`_fit_columns`). Spare width widens the shown columns.
+
     ``marks`` colours marked column headers, rows (by index into ``rows``)
     and cells; ``labels`` adds a first column naming each row
     (``row 1,234 of 5,000``).
     """
     marks = marks or RowMarks()
-    shown = list(range(len(columns)))
-    if not full:
-        widths = []
-        for i, col in enumerate(columns):
-            sample = [len(fi.format_value(r[i])) for r in rows[:50]]
-            widths.append(max(min(len(col), 14), min(max(sample, default=4), 22)))
-        used, keep = 2, []
-        if labels:
-            used += max(len(label) for label in labels) + 1
-        for i, w in enumerate(widths):
-            if used + w + 1 > width and keep:
-                break
-            keep.append(i)
-            used += w + 1
-        shown = keep
+    if full:
+        fit = dict.fromkeys(range(len(columns)), _CELL_MAX_W)
+    else:
+        fit = _fit_columns(columns, rows, width, marks, labels)
+    shown = list(fit)
+
     table = Table(
         box=None,
         padding=(0, 1),
@@ -781,7 +850,7 @@ def _rows_table(
             header,
             no_wrap=True,
             overflow="ellipsis",
-            max_width=60 if full else 22,
+            max_width=fit[i],
         )
     for n, row in enumerate(rows):
         cells = []

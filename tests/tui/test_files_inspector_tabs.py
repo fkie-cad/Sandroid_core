@@ -1899,3 +1899,76 @@ def test_content_draws_profile_values_as_privacy_marks(tmp_path, monkeypatch):
     assert fins.step_version(PREFS, -1)
     older = fins.content_version(PREFS)
     assert not fins.FileMarks(placed, cm.local_copy(PREFS, version=older.name))
+
+
+# --------------------------------------------------------------------------
+# Content tab rows: marked columns always show; spare width widens cells
+# --------------------------------------------------------------------------
+
+
+def _wide_table() -> tuple[list[str], list[tuple]]:
+    """13 columns; the last one (``carrier``) is the one that gets marked."""
+    columns = ["_id", *(f"col{i:02d}" for i in range(1, 12)), "carrier"]
+    rows = [
+        (n, *(f"value{n}_{i:02d}_xxxxxxxx" for i in range(1, 12)), f"Carrier{n}")
+        for n in range(1, 4)
+    ]
+    return columns, rows
+
+
+def _header(table) -> list[str]:
+    return [str(c.header) for c in table.columns]
+
+
+def test_rows_table_keeps_a_marked_last_column_in_a_narrow_width():
+    """E2E C25: a column mark on the 13th column was dropped with "+N more
+    columns" and the marked value never showed.
+    """
+    columns, rows = _wide_table()
+    style = fins.Style.parse("on red")
+    marks = fins.RowMarks(columns={"carrier": style})
+    table, hidden = fins._rows_table(columns, rows, 80, False, marks)
+    header = _header(table)
+    assert header[0] == "_id"  # the identity column stays
+    assert header[-1] == "carrier"  # the marked column shows
+    assert hidden == len(columns) - len(header) > 0
+    out = _render(table, 80)
+    assert "Carrier1" in out
+    assert max(len(line) for line in out.splitlines()) <= 80
+    # Unmarked columns go first: without the mark the last column is left out.
+    plain, plain_hidden = fins._rows_table(columns, rows, 80, False)
+    assert "carrier" not in _header(plain)
+    assert plain_hidden > 0
+
+
+def test_rows_table_keeps_a_cell_marks_column_with_row_labels():
+    """The "Marked rows" layout (labels): a cell mark's column shows too."""
+    columns, rows = _wide_table()
+    style = fins.Style.parse("on red")
+    marks = fins.RowMarks(cells={(1, "carrier"): style, (0, "col05"): style})
+    labels = ["row 1 of 3", "row 2 of 3", "row 3 of 3"]
+    table, hidden = fins._rows_table(columns, rows, 90, False, marks, labels=labels)
+    header = _header(table)
+    assert header[0] == ""  # the row label column
+    assert header[1] == "_id"
+    assert "col05" in header
+    assert header[-1] == "carrier"
+    assert hidden > 0
+    out = _render(table, 90)
+    assert "Carrier2" in out
+    assert max(len(line) for line in out.splitlines()) <= 90
+
+
+def test_rows_table_gives_spare_width_to_long_values():
+    """Values were cut at 22 characters even with room to spare."""
+    columns = ["_id", "url"]
+    url = "https://example.org/some/rather/long/path/to/a/resource?q=1"
+    table, hidden = fins._rows_table(columns, [(1, url)], 120, False)
+    assert hidden == 0
+    out = _render(table, 120)
+    assert url in out
+    # Still an ellipsis when the width is short.
+    table, _hidden = fins._rows_table(columns, [(1, url)], 30, False)
+    out = _render(table, 30)
+    assert url not in out
+    assert "…" in out
