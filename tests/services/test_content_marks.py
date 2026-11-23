@@ -374,3 +374,244 @@ def test_masked_json_hides_members_inside_secret_named_objects():
     assert _res(top, detail, masked=True)[:2] == (True, 1)
     user = {"part": "body", "side": "response", "json": "$.user.id"}
     assert _res(user, detail, masked=True)[:2] == (True, 1)
+
+
+# --------------------------------------------------------------------------
+# Files: local copies and resolution
+# --------------------------------------------------------------------------
+
+DB_PATH = "/data/data/com.x/databases/app.db"
+
+
+def _app_db(path):
+    import sqlite3
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, password TEXT);"
+        "INSERT INTO users VALUES (42, 'a@x.org', 'pw1'), (7, 'b@x.org', 'pw2');"
+        "CREATE TABLE tokens (token TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;"
+        "INSERT INTO tokens VALUES ('t1', 'x');"
+        "CREATE TABLE log (line TEXT);"
+        "INSERT INTO log VALUES ('one'), ('two');"
+        "CREATE VIEW mails AS SELECT email FROM users;"
+    )
+    con.commit()
+    con.close()
+    return path
+
+
+def _keep(path, when, content=None, file=None):
+    """A kept version folder of *path* (``vNNN_HH-MM-SS``) with a record."""
+    from sandroid.core import watchlist_store as store
+
+    root = store.row_dir(path)
+    n = len(store.version_dirs(path)) + 1
+    d = root / f"v{n:03d}_{when.replace(':', '-')}"
+    d.mkdir()
+    target = d / path.rsplit("/", 1)[-1]
+    if file is not None:
+        target.write_bytes(file.read_bytes())
+    else:
+        target.write_text(content or "")
+    (d / "acquisition.json").write_text(
+        json.dumps({"pulled_at": f"2026-11-23T{when}+00:00"})
+    )
+    return target
+
+
+def _look(path, when, content):
+    from sandroid.core import watchlist_store as store
+
+    d = store.quicklook_dir(path)
+    d.mkdir(parents=True)
+    (d / path.rsplit("/", 1)[-1]).write_text(content)
+    (d / "acquisition.json").write_text(
+        json.dumps({"pulled_at": f"2026-11-23T{when}+00:00"})
+    )
+
+
+@pytest.fixture
+def files_dir(tmp_path, monkeypatch):
+    from sandroid.core import watchlist_store as store
+
+    monkeypatch.setenv(store.FILES_DIR_ENV, str(tmp_path / "s" / "files"))
+    return tmp_path
+
+
+def test_local_copy_order(files_dir, monkeypatch):
+    path = "/data/data/com.x/files/a.json"
+    assert cm.local_copy(path) is None
+    _look(path, "09:00:00", '{"q": 1}')
+    look = cm.local_copy(path)
+    assert (look.source, look.version) == ("quicklook", None)
+    assert look.label.startswith("quick look")
+    assert look.info()["pulled_at"].startswith("2026-11-23T09:00:00")
+    _keep(path, "10:00:00", '{"v": 1}')
+    _keep(path, "11:00:00", '{"v": 2}')
+    newest = cm.local_copy(path)
+    assert (newest.source, newest.version) == ("version", "v002_11-00-00")
+    assert newest.label.startswith("v2 ")
+    assert newest.file.read_text() == '{"v": 2}'
+    assert cm.local_copy(path, version=1).version == "v001_10-00-00"
+    assert cm.local_copy(path, version="v001_10-00-00").label.startswith("v1 ")
+    # A newer quick look wins over an older kept version.
+    import shutil
+
+    from sandroid.core import watchlist_store as store
+
+    shutil.rmtree(store.quicklook_dir(path))
+    _look(path, "12:00:00", '{"q": 2}')
+    assert cm.local_copy(path).source == "quicklook"
+    # Review rows: the run's copy only.
+    run = files_dir / "run"
+    (run / "raw" / "second_pull" / path.lstrip("/")).parent.mkdir(parents=True)
+    (run / "raw" / "second_pull" / path.lstrip("/")).write_text("{}")
+    (run / "run.json").write_text("{}")
+    got = cm.local_copy(path, scope=str(run))
+    assert (got.source, got.version, got.label) == ("run", "after", "after the run")
+    assert got.info()["run"] == "run"
+    assert cm.local_copy(path, scope=str(files_dir / "nope")) is None
+    # A -wal row stands for its database.
+    assert cm.local_copy(path + "-wal").file == cm.local_copy(path).file
+
+
+def _resolve(place, copy, masked=False):
+    with cm.FileResolver(copy, masked=masked) as r:
+        return r.resolve(cm.canonical_files_anchor(place))
+
+
+def test_resolve_sqlite_tables_columns_rows_cells(tmp_path):
+    db = _app_db(tmp_path / "app.db")
+    ok = _resolve({"table": "USERS", "column": "Email"}, db)
+    assert (ok.ok, ok.found, dict(ok.anchor)) == (
+        True,
+        2,
+        {"table": "users", "column": "email"},
+    )
+    row = _resolve({"table": "users", "row": {"pk": {"id": "42"}}}, db)
+    assert row.ok
+    assert row.position == 1
+    assert row.anchor["row"] == {"pk": {"id": 42}}  # the database's own value
+    # A rowid is canonicalised to the key when the table has one.
+    by_rowid = _resolve({"table": "users", "column": "email", "row": {"rowid": 7}}, db)
+    assert by_rowid.anchor == {
+        "table": "users",
+        "column": "email",
+        "row": {"pk": {"id": 7}},
+    }
+    assert by_rowid.position == 0
+    assert _resolve({"table": "log", "row": {"rowid": 2}}, db).anchor["row"] == {
+        "rowid": 2
+    }
+    assert _resolve({"table": "tokens", "row": {"pk": {"token": "t1"}}}, db).ok
+    no_rowid = _resolve({"table": "tokens", "row": {"rowid": 1}}, db)
+    assert not no_rowid.ok
+    assert "WITHOUT ROWID" in no_rowid.why
+    view = _resolve({"table": "mails", "row": {"rowid": 1}}, db)
+    assert not view.ok
+    assert "no row identity" in view.why
+    assert _resolve({"table": "mails", "column": "email"}, db).ok
+    missing = _resolve({"table": "nope"}, db)
+    assert (missing.ok, missing.why) == (False, "no such table")
+    assert {"users", "tokens", "log", "mails"} <= set(missing.has)
+    col = _resolve({"table": "users", "column": "mail"}, db)
+    assert "id" in col.has
+    assert "email" in col.has
+    gone = _resolve({"table": "users", "row": {"pk": {"id": 1}}}, db)
+    assert gone.why == "no such row in users"
+    wrong_key = _resolve({"table": "users", "row": {"pk": {"email": "a@x.org"}}}, db)
+    assert "the key of users is id" in wrong_key.why
+    # The 4-tuple API.
+    assert cm.resolve_file(cm.canonical_files_anchor({"table": "users"}), db) == (
+        True,
+        1,
+        "",
+        [],
+    )
+
+
+def test_resolve_masked_rows_by_rowid_only(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "s.db"
+    con = sqlite3.connect(db)
+    con.executescript(
+        "CREATE TABLE creds (token TEXT PRIMARY KEY, user TEXT);"
+        "INSERT INTO creds VALUES ('secret-1', 'u');"
+        "CREATE TABLE keys (password TEXT PRIMARY KEY) WITHOUT ROWID;"
+        "INSERT INTO keys VALUES ('p');"
+    )
+    con.commit()
+    con.close()
+    by_key = _resolve(
+        {"table": "creds", "row": {"pk": {"token": "secret-1"}}}, db, True
+    )
+    assert not by_key.ok
+    assert "by its rowid" in by_key.why
+    by_rowid = _resolve({"table": "creds", "row": {"rowid": 1}}, db, True)
+    # Masked: the anchor keeps the rowid, never the secret key value.
+    assert by_rowid.ok
+    assert by_rowid.anchor["row"] == {"rowid": 1}
+    unmasked = _resolve({"table": "creds", "row": {"rowid": 1}}, db)
+    assert unmasked.anchor["row"] == {"pk": {"token": "secret-1"}}
+    assert not _resolve(
+        {"table": "keys", "row": {"pk": {"password": "p"}}}, db, True
+    ).ok
+
+
+def test_resolve_json_keys_lines_text(tmp_path):
+    js = tmp_path / "c.json"
+    js.write_text(json.dumps({"user": {"email": "a@x.org", "token": "abc123xyz"}}))
+    assert _resolve({"json": "$.user.email"}, js).found == 1
+    miss = _resolve({"json": "$.user.mail"}, js)
+    assert miss.why == "no such JSON field"
+    assert set(miss.has) == {"email", "token"}
+    assert not _resolve({"key": "x"}, js).ok
+    prefs = tmp_path / "p.xml"
+    prefs.write_text(
+        '<?xml version="1.0"?>\n<map>\n<string name="uid">u-1</string>\n'
+        '<string name="uid">u-2</string>\n<int name="n" value="3" />\n</map>\n'
+    )
+    assert _resolve({"key": "uid'"}, prefs).ok  # the repeated entry
+    nokey = _resolve({"key": "nope"}, prefs)
+    assert set(nokey.has) == {"uid", "uid'", "n"}
+    text = tmp_path / "log.txt"
+    text.write_text("one\ntwo\nthree token=abc123xyz\n")
+    assert _resolve({"lines": [2, 3]}, text).found == 2
+    assert _resolve({"lines": [2, 9]}, text).why == "the file has 3 lines"
+    assert _resolve({"text": "TWO"}, text).found == 1
+    assert _resolve({"text": "four"}, text).why == "the text is not in the file"
+    db = _app_db(tmp_path / "app.db")
+    assert "mark a table" in _resolve({"text": "a@x"}, db).why
+    assert "not a database" in _resolve({"table": "users"}, text).why
+    assert (
+        _resolve({"table": "x"}, tmp_path / "gone").why == "the local copy is missing"
+    )
+
+
+def test_resolve_masked_text_must_appear_in_the_masked_file(tmp_path):
+    js = tmp_path / "c.json"
+    js.write_text(json.dumps({"password": "hunter2-long", "note": "hello world"}))
+    assert _resolve({"text": "hunter2"}, js).ok
+    hidden = _resolve({"text": "hunter2"}, js, masked=True)
+    assert not hidden.ok
+    assert "masked" in hidden.why
+    assert _resolve({"text": "hello"}, js, masked=True).ok
+
+
+def test_marks_record_their_copy_and_bound_marks_stay_on_it():
+    info = {"source": "version", "version": "v002_x", "label": "v2 10:00"}
+    mark = cm.make_mark({"lines": [1, 2]}, "r", copy=info)
+    assert mark["copy"] == info
+    again = cm.valid_stored_mark(mark, "files")
+    assert again["copy"] == info
+    assert cm.on_copy(mark, info)
+    assert not cm.on_copy(mark, {**info, "version": "v003_y"})
+    table = cm.make_mark({"table": "users"}, "r", copy=info)
+    assert cm.on_copy(table, {"source": "quicklook", "pulled_at": "t"})
+    assert cm.copy_bound({"text": "abc"})
+    assert not cm.copy_bound({"json": "$.a"})
+    assert "copy" not in cm.make_mark({"part": "url"}, "r")
+    assert "copy" not in cm.make_mark({"key": "a"}, "r", copy={"label": "x"})

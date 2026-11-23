@@ -26,15 +26,19 @@ Network anchors (``part`` names the place)::
     {"part": "body", "side": "request", "form": "email"}
     {"part": "body", "side": "request", "text": "abc@example.com"}
 
-Files anchors (no ``part``; validated here, resolved in a later version)::
+Files anchors (no ``part``; resolved against a local copy of the file,
+:func:`local_copy` / :func:`resolve_file`)::
 
     {"table": "users", "column": "email", "row": {"pk": {"id": 42}}}
     {"table": "users", "row": {"rowid": 7}}
     {"json": "$.a"} · {"key": "pref_name"} · {"lines": [3, 9]} · {"text": "..."}
 
 A stored mark is ``{"anchor": {...}, "reason": str, "found": int, "at": ts}``
-(``found``: how many places the anchor matched when it was made). Stored
-marks and their anchors are never mutated after creation.
+(``found``: how many places the anchor matched when it was made), plus
+``copy`` (``{source, version | pulled_at, label}``) for a Files mark: the
+local copy it was made on. Table, key and JSON anchors re-resolve on any
+copy; ``lines`` / ``text`` anchors hold only on that copy (:func:`on_copy`).
+Stored marks and their anchors are never mutated after creation.
 """
 
 from __future__ import annotations
@@ -43,7 +47,8 @@ import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, Self
 from urllib.parse import unquote_plus
 
 #: Places of a flow.
@@ -590,22 +595,48 @@ def valid_stored_mark(data: Any, lens: str) -> dict[str, Any] | None:
         return None
     if isinstance(at, bool) or not isinstance(at, int | float):
         return None
-    return make_mark(anchor, reason, found=found, at=float(at))
+    return make_mark(anchor, reason, found=found, at=float(at), copy=data.get("copy"))
 
 
 def make_mark(
-    anchor: Mapping[str, Any], reason: str, *, found: int = 1, at: float = 0.0
+    anchor: Mapping[str, Any],
+    reason: str,
+    *,
+    found: int = 1,
+    at: float = 0.0,
+    copy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """A stored mark (treat as immutable)."""
+    """A stored mark (treat as immutable).
+
+    *copy*: the local copy a Files mark was made on
+    (:meth:`LocalCopy.info`); ``lines`` / ``text`` marks hold only there.
+    """
     reason = " ".join(str(reason or "").split())
     if len(reason) > REASON_MAX:
         reason = reason[: REASON_MAX - 1] + "…"
-    return {
+    out = {
         "anchor": dict(anchor),
         "reason": reason,
         "found": max(0, int(found)),
         "at": float(at),
     }
+    info = _copy_info(copy)
+    if info:
+        out["copy"] = info
+    return out
+
+
+def _copy_info(copy: Any) -> dict[str, str] | None:
+    """A mark's ``copy`` record, validated (short strings only)."""
+    if not isinstance(copy, Mapping):
+        return None
+    out = {
+        k: v[:NAME_MAX]
+        for k, v in copy.items()
+        if k in ("source", "version", "pulled_at", "run", "label")
+        and isinstance(v, str)
+    }
+    return out if out.get("source") else None
 
 
 # =============================================================================
@@ -938,6 +969,466 @@ def _cut(body: Mapping[str, Any]) -> bool:
 
 
 # =============================================================================
+# Files: the local copy and resolution
+# =============================================================================
+
+#: Characters of a local text / JSON / XML file the resolver reads.
+FILE_SCAN_CAP = 4 * 1024 * 1024
+#: Anchors bound to the copy they were made on (line numbers and text move
+#: between versions; tables, keys and JSON paths re-resolve on any copy).
+COPY_BOUND_KEYS = ("lines", "text")
+#: Kinds of local file whose text the ``lines`` / ``text`` anchors read.
+_TEXT_KINDS = ("text", "json", "xml")
+
+
+@dataclass(frozen=True)
+class LocalCopy:
+    """One local copy of a device file (what Files marks resolve against).
+
+    Attributes:
+        file: The copy's main file.
+        source: ``run`` (a run's kept copy, review rows), ``version`` (a
+            kept watchlist version) or ``quicklook``.
+        version: The version's folder name (``v003_10-42-07``); for a run
+            copy ``before`` / ``after``.
+        pulled_at: When it was pulled (ISO time; versions and quick looks).
+        label: In plain words (``v3 10:42:07``, ``quick look 10:42:07``,
+            ``after the run``).
+        scope: The run's scope id (run copies).
+    """
+
+    file: Path
+    source: str
+    version: str | None = None
+    pulled_at: str | None = None
+    label: str = ""
+    scope: str | None = None
+
+    def info(self) -> dict[str, str]:
+        """``{source, version | pulled_at, label}``: stored with a mark (its
+        ``copy``) and compared by :func:`on_copy`.
+        """
+        out: dict[str, str] = {"source": self.source}
+        if self.version:
+            out["version"] = self.version
+        if self.pulled_at:
+            out["pulled_at"] = self.pulled_at
+        if self.scope:
+            out["run"] = Path(self.scope).name
+        out["label"] = self.label
+        return out
+
+
+def _clock(when: Any) -> str:
+    if when is None:
+        return ""
+    from datetime import datetime
+
+    if when.date() == datetime.now().date():
+        return when.strftime("%H:%M:%S")
+    return when.strftime("%m-%d %H:%M")
+
+
+def _version_copy(path: str, dirs: list[Path], index: int) -> LocalCopy | None:
+    from sandroid.core import watchlist_store as store
+
+    d = dirs[index]
+    file = store.version_file(d, path)
+    if not file.is_file():
+        return None
+    when = store.version_time(d)
+    record = store.version_record(d) or {}
+    stamp = record.get("pulled_at")
+    if not isinstance(stamp, str):
+        stamp = when.isoformat(timespec="seconds") if when is not None else None
+    return LocalCopy(
+        file,
+        "version",
+        version=d.name,
+        pulled_at=stamp,
+        label=f"v{index + 1} {_clock(when)}".rstrip(),
+    )
+
+
+def _quicklook_copy(path: str) -> LocalCopy | None:
+    from sandroid.core import watchlist_store as store
+
+    file = store.quicklook_file(path)
+    if file is None:
+        return None
+    when = store.quicklook_time(path)
+    stamp = (store.quicklook_record(path) or {}).get("pulled_at")
+    return LocalCopy(
+        file,
+        "quicklook",
+        pulled_at=stamp if isinstance(stamp, str) else None,
+        label=f"quick look {_clock(when)}".rstrip(),
+    )
+
+
+def local_copy(
+    path: str, scope: str | None = None, version: str | int | None = None
+) -> LocalCopy | None:
+    """The local copy of a Files row that marks resolve against.
+
+    Args:
+        path: The device path (a ``-wal`` / ``-journal`` row stands for its
+            database).
+        scope: A review row's run scope: the run's *after* copy (its
+            *before* copy for a deleted file); nothing else is used.
+        version: A kept version (folder name, or its 1-based number) the
+            caller shows (the Inspector's selected one).
+
+    Returns:
+        The given version, else the newest of the newest kept version and
+        the quick-look copy, else ``None`` (nothing local: read the file
+        with ``read_device_files`` first).
+    """
+    from sandroid.core import run_history
+    from sandroid.core import watchlist_store as store
+
+    for suffix in ("-wal", "-journal", "-shm"):
+        if path.endswith(suffix) and len(path) > len(suffix):
+            path = path[: -len(suffix)]
+            break
+    if scope:
+        before, after = run_history.run_copies(scope, path)
+        if after is not None:
+            return LocalCopy(after, "run", "after", label="after the run", scope=scope)
+        if before is not None:
+            return LocalCopy(
+                before, "run", "before", label="before the run", scope=scope
+            )
+        return None
+    try:
+        dirs = store.version_dirs(path)
+    except Exception:
+        dirs = []
+    if version is not None and dirs:
+        if isinstance(version, int) and not isinstance(version, bool):
+            index = version - 1
+        else:
+            names = [d.name for d in dirs]
+            index = names.index(str(version)) if str(version) in names else -1
+        if 0 <= index < len(dirs):
+            return _version_copy(path, dirs, index)
+    kept = _version_copy(path, dirs, len(dirs) - 1) if dirs else None
+    look = _quicklook_copy(path)
+    if kept is None or look is None:
+        return kept or look
+    kept_at = store.version_time(dirs[-1])
+    look_at = store.quicklook_time(path)
+    if kept_at is not None and look_at is not None and look_at > kept_at:
+        return look
+    return kept
+
+
+def copy_bound(anchor: Mapping[str, Any]) -> bool:
+    """Whether a Files anchor holds only on the copy it was made on."""
+    return any(k in anchor for k in COPY_BOUND_KEYS)
+
+
+def on_copy(mark: Mapping[str, Any], info: Mapping[str, Any] | None) -> bool:
+    """Whether *mark* applies to the copy *info* (:meth:`LocalCopy.info`).
+
+    Structural marks apply to any copy; ``lines`` / ``text`` marks only to
+    the copy they were made on (a mark without a recorded copy applies).
+    """
+    if not copy_bound(mark.get("anchor") or {}):
+        return True
+    made = mark.get("copy")
+    if not isinstance(made, Mapping) or not info:
+        return True
+    return all(
+        made.get(k) == info.get(k)
+        for k in ("source", "version", "pulled_at", "run")
+        if made.get(k) or info.get(k)
+    )
+
+
+def _ci(names: Iterable[str], want: str) -> str | None:
+    """*want* among *names*: exact first, else ignoring case (SQL names)."""
+    names = list(names)
+    if want in names:
+        return want
+    folded = want.casefold()
+    return next((n for n in names if str(n).casefold() == folded), None)
+
+
+def _pk_value(value: Any) -> bool:
+    return isinstance(value, str | int | float) and not isinstance(value, bool)
+
+
+def _secret(name: Any) -> bool:
+    from sandroid.ai import row_classifier as rc
+
+    return rc.is_secret_field(name)
+
+
+@dataclass(frozen=True)
+class FileResolution:
+    """What resolving one Files anchor found (:meth:`FileResolver.resolve`).
+
+    Attributes:
+        ok: It resolved.
+        found: Places it matched (rows, JSON nodes, text occurrences, lines).
+        why: Why not, in words (``""`` when ok).
+        has: Existing names next to the place (tables, columns, keys,
+            JSON members; at most 20).
+        anchor: The anchor to store: names in the database's own spelling, a
+            row named by its key when the table has one (by rowid while
+            masking hides the key's column).
+        position: A row's scan position (row and cell anchors).
+    """
+
+    ok: bool
+    found: int = 0
+    why: str = ""
+    has: tuple[str, ...] = ()
+    anchor: Mapping[str, Any] | None = None
+    position: int | None = None
+
+    def as_tuple(self) -> tuple[bool, int, str, list[str]]:
+        return self.ok, self.found, self.why, list(self.has)
+
+
+def _fail(why: str, has: Iterable[str] = ()) -> FileResolution:
+    return FileResolution(False, 0, why, tuple(_unique(str(h) for h in has)))
+
+
+class FileResolver:
+    """Resolve Files anchors against one local copy.
+
+    Opens what the anchors need once (a database browser, the text, the
+    JSON nodes, the preference keys); :meth:`close` (or ``with``) closes a
+    browser it opened itself. A *browser* passed in is used and left open.
+    """
+
+    def __init__(self, copy: str | Path, *, masked: bool = False, browser=None):
+        self.copy = Path(copy)
+        self.masked = masked
+        self._browser = browser
+        self._own_browser = False
+        self._kind: str | None = None
+        self._text: str | None = None
+        self._nodes: list[JsonNode] | None = None
+        self._keys: list[str] | None = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._own_browser and self._browser is not None:
+            self._browser.close()
+        self._browser = None
+        self._own_browser = False
+
+    @property
+    def kind(self) -> str:
+        if self._kind is None:
+            from sandroid.core import file_inspect as fi
+
+            self._kind = fi.detect_kind(self.copy)
+        return self._kind
+
+    def _db(self):
+        if self._browser is None:
+            from sandroid.core import file_inspect as fi
+
+            self._browser = fi.SqliteBrowser(self.copy)
+            self._own_browser = True
+        return self._browser
+
+    def text(self) -> str:
+        if self._text is None:
+            with open(self.copy, encoding="utf-8", errors="replace") as f:
+                self._text = f.read(FILE_SCAN_CAP)
+        return self._text
+
+    def resolve(self, anchor: Mapping[str, Any]) -> FileResolution:
+        """Resolve one canonical Files anchor (never raises)."""
+        kind = self.kind
+        if kind == "missing":
+            return _fail("the local copy is missing")
+        try:
+            if "table" in anchor:
+                return self._table(anchor)
+            if "json" in anchor:
+                return self._json(anchor)
+            if "key" in anchor:
+                return self._key(anchor)
+            if "lines" in anchor:
+                return self._lines(anchor)
+            if "text" in anchor:
+                return self._find_text(anchor)
+        except Exception as exc:
+            return _fail(f"the local copy could not be read as {kind}: {exc}")
+        return _fail("not a file place")
+
+    # -- SQLite ------------------------------------------------------------------
+
+    def _table(self, anchor: Mapping[str, Any]) -> FileResolution:
+        if self.kind != "sqlite":
+            return _fail(f"the file is not a database ({self.kind})")
+        try:
+            db = self._db()
+        except Exception as exc:
+            return _fail(f"the database could not be opened: {exc}")
+        names = [t.name for t in db.tables]
+        table = _ci(names, str(anchor["table"]))
+        if table is None:
+            return _fail("no such table", names)
+        out: dict[str, Any] = {"table": table}
+        info = db.table(table)
+        columns = list(info.columns if info is not None else [])
+        if "column" in anchor:
+            column = _ci(columns, str(anchor["column"]))
+            if column is None:
+                return _fail(f"no such column in {table}", columns)
+            out["column"] = column
+        if "row" not in anchor:
+            rows = (info.rows if info is not None else None) or 0
+            found = 1 if "column" not in anchor else max(1, rows)
+            return FileResolution(True, found, anchor=out)
+        identity = db.identity(table)
+        if identity is None:
+            what = info.kind if info is not None else "table"
+            return _fail(
+                f"{what} {table} has no row identity; mark the table or a column"
+            )
+        row = anchor["row"]
+        hidden = self.masked and any(_secret(c) for c in identity.columns)
+        if "pk" in row and self.masked and any(_secret(c) for c in row["pk"]):
+            if identity.rowid:
+                return _fail(
+                    f"with masking on, name this row of {table} by its rowid "
+                    "(its key column is secret-named)",
+                    ["rowid"],
+                )
+            return _fail(
+                f"with masking on, a row of {table} cannot be named (its key "
+                "column is secret-named); mark the column instead"
+            )
+        found = db.find_row(table, row)
+        if found is None:
+            if "rowid" in row and not identity.rowid:
+                return _fail(
+                    f"{table} has no rowid (WITHOUT ROWID): name the row by key",
+                    identity.columns,
+                )
+            if "pk" in row and sorted(c.casefold() for c in row["pk"]) != sorted(
+                c.casefold() for c in identity.columns
+            ):
+                return _fail(
+                    f"the key of {table} is "
+                    + (", ".join(identity.columns) or "its rowid"),
+                    identity.columns or ["rowid"],
+                )
+            return _fail(f"no such row in {table}")
+        ident, position, _cols, _values = found
+        if ident[0] == "rowid":
+            out["row"] = {"rowid": ident[1]}
+        elif hidden:
+            # Masking hides the key's column: the row stays named by its
+            # rowid (a key-named row was refused above), never by the key.
+            out["row"] = dict(row)
+        else:
+            pk = dict(ident[1])
+            out["row"] = {"pk": pk} if all(map(_pk_value, pk.values())) else dict(row)
+        return FileResolution(True, 1, anchor=out, position=position)
+
+    # -- JSON, keys, lines, text -------------------------------------------------
+
+    def _json(self, anchor: Mapping[str, Any]) -> FileResolution:
+        if self.kind != "json":
+            return _fail(f"the file is not JSON ({self.kind})")
+        if self._nodes is None:
+            self._nodes = scan_json(self.text())
+        if not self._nodes:
+            return _fail("the file is not JSON")
+        pattern = parse_json_path(anchor["json"])
+        matches = json_matches(self._nodes, pattern)
+        if matches:
+            return FileResolution(True, len(matches), anchor=dict(anchor))
+        return _fail("no such JSON field", _json_has(self._nodes, pattern))
+
+    def _key(self, anchor: Mapping[str, Any]) -> FileResolution:
+        if self.kind not in ("xml", "abx"):
+            return _fail(f"the file is not preferences / XML ({self.kind})")
+        if self._keys is None:
+            from sandroid.core import file_inspect as fi
+
+            root = fi._xml_root_from_file(self.copy, self.kind)
+            self._keys = list(fi.flatten_xml(root))
+        if anchor["key"] in self._keys:
+            return FileResolution(True, 1, anchor=dict(anchor))
+        return _fail("no such key", self._keys)
+
+    def _lines(self, anchor: Mapping[str, Any]) -> FileResolution:
+        if self.kind not in _TEXT_KINDS:
+            return _fail(f"line marks need a text file ({self.kind})")
+        total = len(self.text().splitlines())
+        first, last = anchor["lines"]
+        if last > total:
+            return _fail(f"the file has {total} lines")
+        return FileResolution(True, last - first + 1, anchor=dict(anchor))
+
+    def _find_text(self, anchor: Mapping[str, Any]) -> FileResolution:
+        if self.kind not in _TEXT_KINDS:
+            hint = {
+                "sqlite": "mark a table, column, row or cell",
+                "abx": "mark a key",
+            }.get(self.kind, "mark something else")
+            return _fail(f"text marks need a text file ({self.kind}): {hint}")
+        needle = str(anchor["text"])
+        text = self.text()
+        n = text.lower().count(needle.lower())
+        if not n:
+            return _fail("the text is not in the file")
+        if self.masked:
+            from sandroid.ai import row_classifier as rc
+
+            # What the model is shown of the file with masking on: the
+            # digest's name rule, then the tool-result pass (JSON fields,
+            # prefs entries, secrets by value).
+            shown = rc.mask_text(rc.mask_names(text))
+            if needle.lower() not in shown.lower():
+                return _fail("with masking on, the text must appear in the masked file")
+        return FileResolution(True, n, anchor=dict(anchor))
+
+
+def resolve_file(
+    anchor: Mapping[str, Any],
+    copy_path: str | Path,
+    masked: bool = False,
+    *,
+    browser=None,
+) -> tuple[bool, int, str, list[str]]:
+    """Resolve a canonical Files anchor against one local copy.
+
+    Args:
+        anchor: A canonical anchor (:func:`canonical_files_anchor`).
+        copy_path: The local copy (:func:`local_copy`).
+        masked: ``ai.mask_sensitive`` is on: a ``text`` anchor must occur in
+            the masked text; a row is not named by a secret-named key.
+        browser: An open :class:`~sandroid.core.file_inspect.SqliteBrowser`
+            of *copy_path* to use (else one is opened and closed).
+
+    Returns:
+        ``(ok, found, why, has)`` as :func:`resolve_network`. Tables and
+        columns match any case; rows by identity (declared key, else
+        rowid; views and virtual tables have none); JSON paths on the
+        file's JSON; keys on the preference / XML keys (a repeated
+        preference's later entries end in ``'``); lines within the file.
+    """
+    with FileResolver(copy_path, masked=masked, browser=browser) as resolver:
+        return resolver.resolve(anchor).as_tuple()
+
+
+# =============================================================================
 # Marks as the lenses draw them
 # =============================================================================
 
@@ -955,6 +1446,8 @@ class PlacedMark:
         group: The source's set id (``h3``).
         label: The set's short label.
         found: Places it matched when it was made.
+        copy: The local copy a Files mark was made on (:meth:`LocalCopy.info`;
+            ``None``: not recorded, or a Network mark).
     """
 
     anchor: Mapping[str, Any]
@@ -965,10 +1458,13 @@ class PlacedMark:
     group: str = ""
     label: str = ""
     found: int = 1
+    copy: Mapping[str, Any] | None = None
 
 
 __all__ = [
     "BODY_KINDS",
+    "COPY_BOUND_KEYS",
+    "FILE_SCAN_CAP",
     "HAS_MAX",
     "NETWORK_PARTS",
     "PATH_MAX_CHARS",
@@ -977,7 +1473,10 @@ __all__ = [
     "STAR",
     "TEXT_MAX",
     "TEXT_MIN",
+    "FileResolution",
+    "FileResolver",
     "JsonNode",
+    "LocalCopy",
     "MarkError",
     "PlacedMark",
     "anchor_id",
@@ -987,18 +1486,22 @@ __all__ = [
     "canonical_files_anchor",
     "canonical_network_anchor",
     "content_type",
+    "copy_bound",
     "flow_url",
     "form_pairs",
     "format_json_path",
     "headers_of",
     "is_files_place",
     "json_matches",
+    "local_copy",
     "make_mark",
     "mark_tab",
     "mark_words",
+    "on_copy",
     "parse_json_path",
     "path_matches",
     "query_spans",
+    "resolve_file",
     "resolve_network",
     "scan_json",
     "side_words",

@@ -1347,6 +1347,7 @@ class HighlightStore:
                         group=hs.id,
                         label=hs.short,
                         found=int(m.get("found", 1)),
+                        copy=m.get("copy"),
                     )
                     for m in marks
                 )
