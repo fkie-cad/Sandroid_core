@@ -615,3 +615,33 @@ def test_marks_record_their_copy_and_bound_marks_stay_on_it():
     assert not cm.copy_bound({"json": "$.a"})
     assert "copy" not in cm.make_mark({"part": "url"}, "r")
     assert "copy" not in cm.make_mark({"key": "a"}, "r", copy={"label": "x"})
+
+
+def test_json_node_at_values_keys_and_punctuation():
+    text = '{"a": {"bé": [1, "x☃y"]}, "c": null}'
+    nodes = cm.scan_json(text)
+
+    def path_at(pos):
+        node = cm.json_node_at(nodes, pos)
+        return None if node is None else node.path
+
+    assert path_at(text.index("☃")) == ("a", "bé", 1)
+    assert path_at(text.index("1")) == ("a", "bé", 0)
+    assert path_at(text.index("bé")) == ("a", "bé")  # inside the key
+    assert path_at(text.index("null")) == ("c",)
+    assert path_at(text.index("[")) is None  # punctuation
+    assert path_at(len(text) + 5) is None
+
+
+def test_same_copy_and_marks_heading():
+    made = {"source": "version", "version": "v002_x", "label": "v2"}
+    info = {"source": "version", "version": "v002_x", "pulled_at": "t", "label": "v2"}
+    assert cm.same_copy(made, info)
+    assert not cm.same_copy(made, {**info, "version": "v003_y"})
+    assert not cm.same_copy(made, {"source": "quicklook", "pulled_at": "t"})
+    assert not cm.same_copy(None, info)
+    assert not cm.same_copy(made, None)
+    assert cm.marks_heading([]) == "AI marks"
+    assert cm.marks_heading(["ai", "ai"]) == "AI marks"
+    assert cm.marks_heading(["privacy"]) == "Profile values"
+    assert cm.marks_heading(["ai", "privacy"]) == "AI marks and profile values"

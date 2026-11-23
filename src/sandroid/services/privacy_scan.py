@@ -1175,6 +1175,14 @@ class PrivacyScanService:
                 return list(self._hits)
             return [h for h in self._hits if h.marker_id == marker_id]
 
+    def flow_dir_now(self) -> Path | None:
+        """The mitmproxy flow folder of the loaded records' flows (the one
+        given, else the last one a flow came from, else the session's).
+        """
+        if self._flow_dir_fn is not None:
+            return self._flow_dir_fn()
+        return self._flow_dir or _default_flow_dir()
+
     def hits_for_flow(self, flow_id: str) -> list[HitRecord]:
         with self._lock:
             return list(self._by_flow.get(flow_id, ()))
@@ -2315,10 +2323,7 @@ class PrivacyScanService:
             item.needles, item.mset, item.delta = delta[0], delta[1], True
             return True
 
-        if self._flow_dir_fn is not None:
-            flow_dir = self._flow_dir_fn()
-        else:
-            flow_dir = self._flow_dir or _default_flow_dir()
+        flow_dir = self.flow_dir_now()
         if flow_dir is not None:
             from sandroid.services.mitmproxy_flow_log import _read_records
 
@@ -2884,6 +2889,405 @@ def _hit_reason(rec: HitRecord, party: str) -> str:
     return f"sent to {to}, {party_words(party)}, {how}"
 
 
+# ---------------------------------------------------------------------------
+# content marks: where inside a flow or a file a hit is
+# ---------------------------------------------------------------------------
+#
+# A hit names its part and the *byte* offsets of its first occurrences in the
+# bytes the scan read (a body's UTF-8, a file's raw bytes). The Inspector
+# draws characters, so every offset is turned into a character position of
+# the same text first (:func:`char_offset`), then into a place of the content
+# marks grammar (:mod:`sandroid.services.content_marks`): a query parameter,
+# a header, a JSON field, a form field, a preference key, or the found text
+# itself where no structure applies. Database pages (a ``-wal``, the
+# database file) hold cells in an order of their own: text only there.
+
+#: Content marks of one row at most.
+MARKS_MAX = 40
+#: A kept copy larger than this is not read to place a hit (text marks).
+MARK_READ_CAP = 1024 * 1024
+#: Placed hits remembered (hits never change; the copies they were made on
+#: neither, so a hit's places are worked out once).
+_PLACES_MAX = 4096
+_PLACES: dict[tuple, tuple[dict, ...]] = {}
+_PLACES_LOCK = threading.Lock()
+_PREF_ELEMENT_RE = re.compile(
+    r"<([A-Za-z_][\w.\-]*)\b[^<>]*?\bname\s*=\s*(?:\"([^\"]*)\"|'([^']*)')"
+)
+_VERSION_LABEL_RE = re.compile(r"^v0*(\d+)_(\d\d)-(\d\d)-(\d\d)")
+
+
+def char_offset(data: bytes, offset: int, errors: str = "surrogatepass") -> int:
+    """The character position of byte *offset* of UTF-8 *data*.
+
+    An offset inside a multi-byte character counts as that character's
+    start. *errors* is how the shown text was decoded (``surrogatepass`` for
+    a flow body stored as text, ``replace`` for a file read as text).
+    """
+    offset = max(0, min(int(offset), len(data)))
+    back = 0
+    while 0 < offset < len(data) and back < 3 and 0x80 <= data[offset] <= 0xBF:
+        offset -= 1
+        back += 1
+    head = data[:offset]
+    try:
+        return len(head.decode("utf-8", errors))
+    except UnicodeDecodeError:
+        return len(head.decode("utf-8", "replace"))
+
+
+def hit_text(rec: HitRecord) -> str | None:
+    """The found text of a hit as the Inspector shows it (``None``: not
+    text: undecodable bytes, or shorter / longer than a text mark takes).
+
+    A match cut for the snippet keeps its start.
+    """
+    from sandroid.core.privacy_markers import NONPRINT
+    from sandroid.services import content_marks as cm
+
+    match = str((rec.snippet or ("", "", ""))[1] or "")
+    if NONPRINT in match:
+        return None
+    if len(match) == SNIPPET_MATCH_MAX and match.endswith("..."):
+        match = match[:-3]
+    if not cm.TEXT_MIN <= len(match) <= cm.TEXT_MAX or not match.isprintable():
+        return None
+    return match
+
+
+def url_place(url: str, offset: int) -> dict:
+    """The place of a URL hit: the query parameter whose value holds byte
+    *offset* of ``host + path``, else the URL.
+    """
+    from sandroid.services import content_marks as cm
+
+    pos = char_offset(url.encode("utf-8", "surrogatepass"), offset)
+    spans = cm.query_spans(url)
+    names = [s[0] for s in spans]
+    seen: dict[str, int] = {}
+    for name, _value, _start, value_start, end in spans:
+        nth = seen.get(name, 0)
+        seen[name] = nth + 1
+        if value_start <= pos < end:
+            place: dict[str, Any] = {"part": "query", "name": name}
+            if names.count(name) > 1:
+                place["index"] = nth
+            try:
+                return cm.canonical_network_anchor(place)
+            except cm.MarkError:
+                break
+    return {"part": "url"}
+
+
+def header_place(part: str) -> dict | None:
+    """``req.header:Cookie`` -> the request header ``cookie``."""
+    from sandroid.services import content_marks as cm
+
+    head, _, name = part.partition(":")
+    side = {"req.header": "request", "resp.header": "response"}.get(head)
+    if side is None:
+        return None
+    try:
+        return cm.canonical_network_anchor(
+            {"part": "header", "side": side, "name": name}
+        )
+    except cm.MarkError:
+        return None
+
+
+class _BodyText:
+    """One side's captured body as the Inspector shows it (text, JSON nodes,
+    form fields), read once for every hit in it.
+    """
+
+    def __init__(self, side: str, detail: dict) -> None:
+        from sandroid.services import content_marks as cm
+
+        self.side = side
+        body = cm.body_of(detail, side)
+        self.ok = cm.body_problem(body) is None
+        self.text = ""
+        self.data = b""
+        self.ctype = ""
+        if not self.ok:
+            return
+        data, _truncated, decoded = body_bytes(body)
+        if decoded is not None:
+            # App-level compression: the offsets count unpacked bytes the
+            # Inspector does not show as text.
+            self.ok = False
+            return
+        self.data = data
+        self.text = str(body.get("content") or "")[: cm.BODY_SCAN_CAP]
+        self.ctype = cm.content_type(detail, side).lower()
+        self._nodes: list | None = None
+
+    @property
+    def nodes(self) -> list:
+        from sandroid.services import content_marks as cm
+
+        if self._nodes is None:
+            looks = self.text.lstrip().startswith(("{", "["))
+            self._nodes = (
+                cm.scan_json(self.text) if "json" in self.ctype or looks else []
+            )
+        return self._nodes
+
+    def place(self, offset: int, found: str | None) -> dict | None:
+        """The place of byte *offset*: a JSON field, a form field, else the
+        found text (``None``: none of them).
+        """
+        from sandroid.services import content_marks as cm
+
+        if not self.ok:
+            return None
+        base = {"part": "body", "side": self.side}
+        pos = char_offset(self.data, offset)
+        if pos < len(self.text):
+            node = cm.json_node_at(self.nodes, pos) if self.nodes else None
+            if node is not None and node.path:
+                try:
+                    return cm.canonical_network_anchor(
+                        {**base, "json": cm.format_json_path(node.path)}
+                    )
+                except cm.MarkError:
+                    pass
+            if "x-www-form-urlencoded" in self.ctype:
+                name = _form_field_at(self.text, pos)
+                if name:
+                    try:
+                        return cm.canonical_network_anchor({**base, "form": name})
+                    except cm.MarkError:
+                        pass
+        if found:
+            return cm.canonical_network_anchor({**base, "text": found})
+        return None
+
+
+def _form_field_at(text: str, pos: int) -> str | None:
+    """The form field (``name=value``) of a form body holding *pos*."""
+    from sandroid.services import content_marks as cm
+
+    for name, _value, start, _vstart, end in cm.query_spans("?" + text):
+        if start <= pos + 1 < end:
+            return name or None
+    return None
+
+
+def flow_places(
+    rec: HitRecord, body: Callable[[str], _BodyText | None]
+) -> tuple[dict, ...]:
+    """The places of a flow hit (one per offset, the same ones once).
+
+    Args:
+        rec: The hit.
+        body: ``side -> _BodyText`` (``None``: the flow's details are not
+            stored; body hits then get no place).
+    """
+    part = rec.part
+    out: list[dict] = []
+    if part == "url":
+        src = rec.source or {}
+        url = f"{src.get('host') or ''}{src.get('path') or ''}"
+        out = [url_place(url, off) for off in rec.offsets or (0,)]
+    elif part.startswith(("req.header:", "resp.header:")):
+        place = header_place(part)
+        out = [place] if place else []
+    elif part in ("req.body", "resp.body"):
+        side = "request" if part == "req.body" else "response"
+        text = body(side)
+        if text is not None:
+            found = hit_text(rec)
+            out = [p for off in rec.offsets if (p := text.place(off, found))]
+    return _distinct(out)
+
+
+def _distinct(places: list[dict]) -> tuple[dict, ...]:
+    from sandroid.services import content_marks as cm
+
+    seen: dict[str, dict] = {}
+    for place in places:
+        seen.setdefault(cm.anchor_id(place), place)
+    return tuple(seen.values())
+
+
+def version_label(name: str) -> str:
+    """``v003_10-42-07`` -> ``v3 10:42:07`` (the name itself otherwise)."""
+    m = _VERSION_LABEL_RE.match(name or "")
+    if m is None:
+        return name or ""
+    return f"v{int(m.group(1))} {m.group(2)}:{m.group(3)}:{m.group(4)}"
+
+
+def _version_copy_file(device_path: str, version: str) -> Path | None:
+    """The main file of kept version *version* of *device_path*."""
+    from sandroid.core import watchlist_store as store
+
+    try:
+        dirs = store.version_dirs(device_path)
+    except Exception:
+        return None
+    for d in dirs:
+        if d.name == version:
+            return store.version_file(d, device_path)
+    return None
+
+
+def file_places(rec: HitRecord) -> tuple[dict, ...]:
+    """The places of a file hit in the kept version it was found in.
+
+    The main file of a JSON / preferences / text copy: the JSON field or the
+    preference holding each offset; everything else (a database, its
+    ``-wal`` / ``-journal``, binary XML, a copy over :data:`MARK_READ_CAP`):
+    the found text. ``()``: no place (an end-of-run sweep's copy, a match
+    that is not text).
+    """
+    from sandroid.core import file_inspect as fi
+    from sandroid.services import content_marks as cm
+
+    src = rec.source or {}
+    version = str(src.get("version") or "")
+    device_path = str(src.get("device_path") or "")
+    if not version or version.startswith("sweep:") or not device_path:
+        return ()
+    found = hit_text(rec)
+    fallback = (cm.canonical_files_anchor({"text": found}),) if found else ()
+    main = _version_copy_file(device_path, version)
+    if main is None or src.get("member") != main.name:
+        return fallback  # a companion (-wal / -journal): database pages
+    try:
+        kind = fi.detect_kind(main)
+        if kind not in ("json", "xml") or main.stat().st_size > MARK_READ_CAP:
+            return fallback
+        data = main.read_bytes()
+    except OSError:
+        return fallback
+    text = data.decode("utf-8", "replace")
+    out: list[dict] = []
+    nodes = cm.scan_json(text) if kind == "json" else []
+    keys = _pref_keys(main, text) if kind == "xml" else None
+    for off in rec.offsets:
+        pos = char_offset(data, off, "replace")
+        place: dict | None = None
+        if nodes:
+            node = cm.json_node_at(nodes, pos)
+            if node is not None and node.path:
+                place = {"json": cm.format_json_path(node.path)}
+        elif keys:
+            key = _pref_key_at(keys, pos)
+            if key is not None:
+                place = {"key": key}
+        try:
+            out.append(cm.canonical_files_anchor(place) if place else fallback[0])
+        except (cm.MarkError, IndexError):
+            if fallback:
+                out.append(fallback[0])
+    return _distinct(out)
+
+
+def _pref_keys(file: Path, text: str) -> list[tuple[int, int, str]] | None:
+    """``[(start, end, key)]`` of the preferences of a ``<map>`` file, keyed
+    as the Content tab keys them (a repeated name gains ``'``); ``None``:
+    not a preferences file.
+    """
+    import html
+
+    from sandroid.core import file_inspect as fi
+
+    try:
+        known = fi.flatten_xml(fi._xml_root_from_file(file, "xml"))
+    except Exception:
+        return None
+    out: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+    for m in _PREF_ELEMENT_RE.finditer(text):
+        tag = m.group(1)
+        raw = m.group(2) if m.group(2) is not None else m.group(3)
+        key = html.unescape(raw or "")
+        while key in seen:
+            key += "'"
+        seen.add(key)
+        close = text.find(">", m.end())
+        if close < 0:
+            break
+        if text[close - 1] == "/":
+            end = close + 1
+        else:
+            stop = text.find(f"</{tag}", close)
+            end = len(text) if stop < 0 else text.find(">", stop) + 1 or len(text)
+        out.append((m.start(), end, key))
+    if not out or not all(k in known for _s, _e, k in out):
+        return None
+    return out
+
+
+def _pref_key_at(keys: list[tuple[int, int, str]], pos: int) -> str | None:
+    for start, end, key in keys:
+        if start <= pos < end:
+            return key
+    return None
+
+
+def _remembered(key: tuple, compute: Callable[[], tuple[dict, ...] | None]):
+    """A hit's places, worked out once (``None`` from *compute*: not now,
+    and not remembered).
+    """
+    with _PLACES_LOCK:
+        if key in _PLACES:
+            return _PLACES[key]
+    value = compute()
+    if value is None:
+        return ()
+    with _PLACES_LOCK:
+        if len(_PLACES) >= _PLACES_MAX:
+            _PLACES.pop(next(iter(_PLACES)))
+        _PLACES[key] = value
+    return value
+
+
+def _placed(
+    rec: HitRecord,
+    places: tuple[dict, ...],
+    copy: dict | None = None,
+) -> list:
+    from sandroid.services.content_marks import PlacedMark
+
+    label = str(rec.label or rec.tag or rec.marker_id)
+    return [
+        PlacedMark(
+            anchor=place,
+            reason=f"profile value: {label}",
+            slot=0,
+            role="warn",
+            source=ANNOTATION_SOURCE,
+            group=rec.marker_id,
+            label=label,
+            found=max(1, rec.count),
+            copy=copy,
+            copy_only=copy is not None,
+        )
+        for place in places
+    ]
+
+
+def _cap_marks(marks: list) -> list:
+    """One mark per (place, value, copy), at most :data:`MARKS_MAX` per copy."""
+    from sandroid.services.content_marks import anchor_id
+
+    out: list = []
+    seen: set[tuple] = set()
+    per_copy: dict[Any, int] = {}
+    for m in marks:
+        copy = (m.copy or {}).get("version")
+        key = (anchor_id(m.anchor), m.group, copy)
+        if key in seen or per_copy.get(copy, 0) >= MARKS_MAX:
+            continue
+        seen.add(key)
+        per_copy[copy] = per_copy.get(copy, 0) + 1
+        out.append(m)
+    return out
+
+
 class PrivacyAnnotations:
     """The privacy scan as a row-annotation provider (``source="privacy"``).
 
@@ -2969,6 +3373,93 @@ class PrivacyAnnotations:
     def filter_predicate(self, lens: str) -> Callable[[str], bool] | None:
         """No source filter: ``!`` stays inside the Network lens."""
         return None
+
+    # -- content marks (registry().marks_for looks this up) ---------------------
+
+    def marks_for(self, lens: str, key: str) -> tuple:
+        """Where in the row the profile values are, as content marks
+        (:class:`~sandroid.services.content_marks.PlacedMark`, the warn
+        colour, ``source="privacy"``); cached per service revision.
+
+        The same hits as :meth:`annotations_for`. Network: one mark per
+        place of a flow (query parameter, header, JSON or form field, the
+        found text). Files: per kept version (``copy``, ``copy_only``), so
+        the Content tab draws only the marks of the version it shows. A hit
+        with no place (binary, an end-of-run sweep's copy) gets none.
+        """
+        if not key:
+            return ()
+        if lens == self._ra.LENS_NETWORK:
+            return tuple(self._cached("flow-marks", key, self._flow_marks))
+        if lens == self._ra.LENS_FILES:
+            return tuple(self._cached("file-marks", _canonical(key), self._file_marks))
+        return ()
+
+    def _flow_marks(self, flow_id: str) -> list:
+        try:
+            hits = list(self.service.hits_for_flow(flow_id))
+        except Exception:
+            return []
+        if not hits:
+            return []
+        bodies: dict[str, _BodyText | None] = {}
+        detail: list[dict | None] = []
+
+        def body(side: str) -> _BodyText | None:
+            if not detail:
+                detail.append(self._read_detail(flow_id))
+            if detail[0] is None:
+                return None
+            if side not in bodies:
+                bodies[side] = _BodyText(side, detail[0])
+            return bodies[side]
+
+        out: list = []
+        for rec in sorted(hits, key=_hit_strength):
+            is_body = rec.part in ("req.body", "resp.body")
+
+            def compute(rec: HitRecord = rec, is_body: bool = is_body):
+                places = flow_places(rec, body)
+                # No details file (yet): try again on the next lookup.
+                return None if is_body and detail and detail[0] is None else places
+
+            places = _remembered(("flow", flow_id, rec), compute)
+            out += _placed(rec, places)
+        return _cap_marks(out)
+
+    def _read_detail(self, flow_id: str) -> dict | None:
+        """The flow's details file (headers, bodies), or ``None``."""
+        try:
+            fn = getattr(self.service, "flow_dir_now", None)
+            flow_dir = fn() if fn is not None else _default_flow_dir()
+            if flow_dir is None:
+                return None
+            from sandroid.services.mitmproxy_flow_log import read_flow_detail
+
+            return read_flow_detail(Path(flow_dir), flow_id)
+        except Exception:
+            logger.debug("privacy marks: flow details unreadable", exc_info=True)
+            return None
+
+    def _file_marks(self, path: str) -> list:
+        hits: list[HitRecord] = []
+        try:
+            for alias in _aliases(path):
+                hits += self.service.hits_for_file(alias)
+        except Exception:
+            return []
+        out: list = []
+        for rec in sorted(hits, key=_hit_strength):
+            src = rec.source or {}
+            version = str(src.get("version") or "")
+            places = _remembered(
+                ("file", src.get("device_path"), version, rec),
+                lambda rec=rec: file_places(rec),
+            )
+            copy = {"source": "version", "version": version}
+            copy["label"] = version_label(version)
+            out += _placed(rec, places, copy)
+        return _cap_marks(out)
 
     def _flow_notes(self, flow_id: str) -> list:
         tags = self.flow_tags(flow_id)
@@ -3247,10 +3738,15 @@ __all__ = [
     "TagInfo",
     "annotations_provider",
     "body_bytes",
+    "char_offset",
     "classify_party",
     "count_values",
     "current_timeline_folder",
+    "file_places",
+    "flow_places",
     "get_privacy_scan_service",
+    "header_place",
+    "hit_text",
     "is_approx",
     "is_encoded",
     "legacy_value_key",
@@ -3268,5 +3764,7 @@ __all__ = [
     "sweep_after_run",
     "unregister_annotations",
     "unwrap_compressed",
+    "url_place",
     "value_keys",
+    "version_label",
 ]

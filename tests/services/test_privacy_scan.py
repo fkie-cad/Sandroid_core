@@ -1523,3 +1523,223 @@ def test_value_key_cache_does_not_keep_needle_sets_alive():
     gc.collect()
 
     assert gone() is None  # nor its automata (~100 MB at a full profile)
+
+
+# ------------------------------------------------------------- content marks
+#
+# Where in a flow / file a hit is (PrivacyAnnotations.marks_for): byte offsets
+# become character positions, then a place of the content-marks grammar.
+
+
+@pytest.fixture
+def places_cleared():
+    ps._PLACES.clear()
+    yield
+    ps._PLACES.clear()
+
+
+def _marks(svc, lens: str, key: str) -> list:
+    from sandroid.services.content_marks import PlacedMark
+
+    marks = ps.PrivacyAnnotations(svc).marks_for(lens, key)
+    assert all(isinstance(m, PlacedMark) for m in marks)
+    assert all((m.source, m.slot, m.role) == ("privacy", 0, "warn") for m in marks)
+    return list(marks)
+
+
+def _places(marks) -> list[tuple]:
+    return [(m.anchor, m.label, m.reason) for m in marks]
+
+
+def test_char_offset_counts_characters_not_bytes():
+    data = "Jürgen ☃ x".encode()
+    assert ps.char_offset(data, data.index(b"x")) == 9
+    # Inside a multi-byte character: that character's start.
+    assert ps.char_offset(data, data.index("☃".encode()) + 1) == 7
+    assert ps.char_offset(data, 999) == len("Jürgen ☃ x")
+    # Undecodable bytes (a file read with errors="replace").
+    raw = b"\xff\xfe" + "ü@".encode()
+    assert ps.char_offset(raw, raw.index(b"@"), "replace") == 3
+
+
+def test_flow_marks_query_header_json_and_binary(svc, flow_dir, places_cleared):
+    """URL query value, header, JSON field after multi-byte text; the
+    gzip-in-base64 body gets no mark.
+    """
+    from sandroid.tui.row_annotations import LENS_NETWORK
+
+    rec = _rec(1, path=f"/v1/café/collect?x=ü&aid={AD_ID}")
+    req = gzip.compress(json.dumps({"em": EMAIL_SHA}).encode())
+    resp = json.dumps(
+        {"name": "Jürgen ☃", "user": {"ids": ["ü", AD_ID]}}, ensure_ascii=False
+    ).encode()
+    headers = [["X-Ad-Id", AD_ID.replace("-", "")]]
+    _write_flow(flow_dir, rec, _detail("f1", req=req, resp=resp, headers=headers))
+    svc.set_markers(FP, MARKERS)
+    assert svc.flush()
+    marks = _marks(svc, LENS_NETWORK, "f1")
+    anchors = [m.anchor for m in marks]
+    assert {"part": "query", "name": "aid"} in anchors
+    assert {"part": "header", "side": "request", "name": "x-ad-id"} in anchors
+    assert {"part": "body", "side": "response", "json": "$.user.ids[1]"} in anchors
+    assert not any(a.get("side") == "request" and a["part"] == "body" for a in anchors)
+    mark = next(m for m in marks if m.anchor["part"] == "query")
+    assert (mark.label, mark.reason) == (
+        "Advertising ID",
+        "profile value: Advertising ID",
+    )
+    assert mark.copy is None
+    assert not mark.copy_only
+    # Cached per revision; the places of a hit are worked out once.
+    assert ps.PrivacyAnnotations(svc).marks_for(LENS_NETWORK, "f1") == tuple(marks)
+    assert _marks(svc, LENS_NETWORK, "nope") == []
+
+
+def test_flow_marks_url_path_form_field_and_text(svc, flow_dir, places_cleared):
+    from sandroid.tui.row_annotations import LENS_NETWORK
+
+    rec = _rec(1, path=f"/u/{AD_ID}/ping")
+    detail = {
+        "id": "f1",
+        "request_headers": [["Content-Type", "application/x-www-form-urlencoded"]],
+        "response_headers": [["Content-Type", "text/plain"]],
+        "request_body": _body(f"name=Jürgen&mail={EMAIL}&x=1".encode()),
+        "response_body": _body(f"hallo Jürgen ☃, deine ID ist {AD_ID}.".encode()),
+        "error": None,
+    }
+    _write_flow(flow_dir, rec, detail)
+    svc.set_markers(FP, MARKERS)
+    assert svc.flush()
+    anchors = [m.anchor for m in _marks(svc, LENS_NETWORK, "f1")]
+    assert {"part": "url"} in anchors  # in the path, not a query value
+    assert {"part": "body", "side": "request", "form": "mail"} in anchors
+    assert {"part": "body", "side": "response", "text": AD_ID} in anchors
+
+
+def test_flow_body_marks_wait_for_the_details_file(svc, flow_dir, places_cleared):
+    from sandroid.tui.row_annotations import LENS_NETWORK
+
+    rec = _rec(1, path="/x")
+    detail = _detail("f1", resp=json.dumps({"aid": AD_ID}).encode())
+    _write_flow(flow_dir, rec, detail)
+    svc.set_markers(FP, MARKERS)
+    assert svc.flush()
+    (flow_dir / "details" / "f1.json").unlink()
+    assert _marks(svc, LENS_NETWORK, "f1") == []  # no details: no body place
+    (flow_dir / "details" / "f1.json").write_text(json.dumps(detail))
+    svc.revision += 1
+    (mark,) = _marks(svc, LENS_NETWORK, "f1")
+    assert mark.anchor == {"part": "body", "side": "response", "json": "$.aid"}
+
+
+def test_url_place_query_index_and_names():
+    url = f"h.example/p?aid=1&aid={AD_ID}&q=x"
+    off = url.encode().index(AD_ID.encode())
+    assert ps.url_place(url, off) == {"part": "query", "name": "aid", "index": 1}
+    assert ps.url_place(url, url.index("aid")) == {"part": "url"}  # a name
+    assert ps.header_place("resp.header:Set-Cookie") == {
+        "part": "header",
+        "side": "response",
+        "name": "set-cookie",
+    }
+    assert ps.header_place("req.body") is None
+
+
+def test_file_marks_json_prefs_wal_and_db(svc, places_cleared):
+    """JSON path and preference key from byte offsets past multi-byte text;
+    a database and its -wal give text marks; marks carry their version.
+    """
+    from sandroid.tui.row_annotations import LENS_FILES
+
+    state = "/data/data/com.fittrack.app/files/state.json"
+    prefs = "/data/data/com.fittrack.app/shared_prefs/p.xml"
+    body = json.dumps(
+        {"ü": "ß☃", "profile": {"email": EMAIL}}, ensure_ascii=False, indent=1
+    )
+    xml = (
+        "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n"
+        '    <string name="grüße">☃☃</string>\n'
+        '    <boolean name="seen" value="true" />\n'
+        f'    <string name="mail&amp;id">{EMAIL}</string>\n</map>\n'
+    )
+    svc.set_markers(FP, MARKERS)
+    assert svc.flush()
+    v_state = _version(state, 1, {"state.json": body.encode()})
+    v_prefs = _version(prefs, 1, {"p.xml": xml.encode()})
+    v_db = _version(
+        DB,
+        1,
+        {
+            "app.db": b"SQLite format 3\0" + EMAIL.encode(),
+            "app.db-wal": b"\0" + AD_ID.encode(),
+        },
+    )
+    for path, vdir in ((state, v_state), (prefs, v_prefs), (DB, v_db)):
+        svc.submit_version(path, vdir, 1)
+    assert svc.flush()
+    (mark,) = _marks(svc, LENS_FILES, state)
+    assert mark.anchor == {"json": "$.profile.email"}
+    assert mark.copy == {
+        "source": "version",
+        "version": v_state.name,
+        "label": "v1 10:00:01",
+    }
+    assert mark.copy_only
+    assert _marks(svc, LENS_FILES, prefs)[0].anchor == {"key": "mail&id"}
+    db_marks = _marks(svc, LENS_FILES, DB)
+    assert sorted(str(m.anchor) for m in db_marks) == sorted(
+        [str({"text": EMAIL}), str({"text": AD_ID})]
+    )
+    # An alias of the path finds the same marks (as the annotations do).
+    alias = state.replace("/data/data/", "/data/user/0/")
+    assert _marks(svc, LENS_FILES, alias) == [mark]
+
+
+def _file_rec(path: str, version: str, match: str, offsets=(0,), member=None):
+    return ps.HitRecord(
+        v=1,
+        at=1.0,
+        t=1.0,
+        fp=FP,
+        engine=1,
+        marker_id="email",
+        label="E-mail",
+        tag="Mail",
+        kind="email",
+        transform="value",
+        confidence="high",
+        part="file:" + (member or path.rsplit("/", 1)[-1]),
+        direction="stored",
+        count=1,
+        offsets=tuple(offsets),
+        snippet=("", match, ""),
+        source={
+            "type": "file",
+            "device_path": path,
+            "version": version,
+            "member": member or path.rsplit("/", 1)[-1],
+        },
+    )
+
+
+def test_file_places_text_file_sweep_and_binary_match(places_cleared):
+    """A text file: the found text; an end-of-run sweep's copy and a match
+    that is not text: no place; a cut snippet keeps its start.
+    """
+    from sandroid.core.privacy_markers import NONPRINT
+
+    notes = "/data/data/com.fittrack.app/files/notes.txt"
+    vdir = _version(notes, 1, {"notes.txt": f"Hallo {EMAIL}".encode()})
+    assert ps.file_places(_file_rec(notes, vdir.name, EMAIL, (6,))) == (
+        {"text": EMAIL},
+    )
+    assert ps.file_places(_file_rec(notes, "sweep:abc", EMAIL)) == ()
+    binary = _file_rec(notes, vdir.name, "ab" + NONPRINT + "cd")
+    assert ps.file_places(binary) == ()
+    cut = "x" * (ps.SNIPPET_MATCH_MAX - 3) + "..."
+    assert ps.hit_text(_file_rec(notes, vdir.name, cut)) == "x" * 61
+    assert ps.hit_text(_file_rec(notes, vdir.name, "ab")) is None  # too short
+    # A version that is not kept (gone): the found text still marks it.
+    assert ps.file_places(_file_rec(notes, "v009_gone", EMAIL)) == ({"text": EMAIL},)
+    assert ps.version_label("v012_09-08-07") == "v12 09:08:07"
+    assert ps.version_label("odd") == "odd"

@@ -365,6 +365,22 @@ def json_matches(nodes: list[JsonNode], pattern: tuple[Segment, ...]) -> list[Js
     return [nd for nd in nodes if path_matches(pattern, nd.path)]
 
 
+def json_node_at(nodes: list[JsonNode], pos: int) -> JsonNode | None:
+    """The value at character *pos* of a scanned text: the string or scalar
+    that holds it, or the member whose key holds it (``None``: *pos* is on
+    punctuation or white space, or outside the text).
+    """
+    found = None
+    for nd in nodes:
+        in_key = nd.key_start is not None and nd.key_start <= pos < (nd.key_end or 0)
+        in_leaf = nd.kind in ("string", "scalar") and nd.start <= pos < nd.end
+        if in_key or in_leaf:
+            found = nd
+        elif nd.start > pos and (nd.key_start is None or nd.key_start > pos):
+            break
+    return found
+
+
 def _under_secret(path: tuple) -> bool:
     """Whether a JSON value sits inside a secret-named member.
 
@@ -738,6 +754,19 @@ def where_words(part: str, source: dict | None = None, offsets: Any = ()) -> str
             return "file"
         return f"file {name}"
     return part.replace(".", " ")
+
+
+def marks_heading(sources: Iterable[str]) -> str:
+    """The heading of a marks legend, by the sources of its marks
+    (``AI marks``, ``Profile values`` for the privacy scan's, both named
+    when mixed).
+    """
+    found = set(sources)
+    if not found or found <= {"ai"}:
+        return "AI marks"
+    if found <= {"privacy"}:
+        return "Profile values"
+    return "AI marks and profile values"
 
 
 def mark_tab(anchor: Mapping[str, Any]) -> str:
@@ -1128,6 +1157,20 @@ def local_copy(
     return kept
 
 
+def same_copy(made: Mapping[str, Any] | None, info: Mapping[str, Any] | None) -> bool:
+    """Whether the copy *made* (a mark's ``copy``) is the copy *info*
+    (:meth:`LocalCopy.info`): source, version, pull time and run agree
+    wherever *made* names them. Nothing recorded on either side: no.
+    """
+    if not isinstance(made, Mapping) or not made.get("source") or not info:
+        return False
+    return all(
+        made.get(k) == info.get(k)
+        for k in ("source", "version", "pulled_at", "run")
+        if made.get(k)
+    )
+
+
 def copy_bound(anchor: Mapping[str, Any]) -> bool:
     """Whether a Files anchor holds only on the copy it was made on."""
     return any(k in anchor for k in COPY_BOUND_KEYS)
@@ -1453,6 +1496,10 @@ class PlacedMark:
         found: Places it matched when it was made.
         copy: The local copy a Files mark was made on (:meth:`LocalCopy.info`;
             ``None``: not recorded, or a Network mark).
+        copy_only: The mark is a finding in its ``copy`` (a privacy hit in
+            one kept version): it holds there only, whatever its anchor,
+            is not listed on another copy, and a ``text`` one counts as
+            found there without a search.
     """
 
     anchor: Mapping[str, Any]
@@ -1464,6 +1511,7 @@ class PlacedMark:
     label: str = ""
     found: int = 1
     copy: Mapping[str, Any] | None = None
+    copy_only: bool = False
 
 
 __all__ = [
@@ -1498,10 +1546,12 @@ __all__ = [
     "headers_of",
     "is_files_place",
     "json_matches",
+    "json_node_at",
     "local_copy",
     "make_mark",
     "mark_tab",
     "mark_words",
+    "marks_heading",
     "on_copy",
     "parse_json_path",
     "path_matches",
@@ -1509,6 +1559,7 @@ __all__ = [
     "quicklook_copy",
     "resolve_file",
     "resolve_network",
+    "same_copy",
     "scan_json",
     "side_words",
     "split_place",
