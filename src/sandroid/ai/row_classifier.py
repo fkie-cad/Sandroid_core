@@ -617,6 +617,19 @@ def is_secret_field(name: Any) -> bool:
     return any(part in norm for part in _SECRET_FIELD_PARTS)
 
 
+def is_masked_name(name: Any) -> bool:
+    """The one masking predicate of names with ``ai.mask_sensitive`` on.
+
+    A column, field, key or JSON member whose name this accepts shows only
+    its value's type and length anywhere the model looks: digests
+    (:func:`is_secret_name`), personal data (:func:`is_sensitive_name`) and
+    tool-result fields (:func:`is_secret_field`). ``query_database``,
+    content-mark resolution and the lens tools use it, so nothing masked in
+    one place is readable (or probeable) through another.
+    """
+    return is_sensitive_name(name) or is_secret_field(name)
+
+
 def _sub_reduced(value: str, reduce: Callable[[str], str]) -> str:
     return value if not value or is_reduced(value) else reduce(value)
 
@@ -1109,6 +1122,14 @@ def _sample_rows(
 def _sqlite_lines(conn: Any, mode: str) -> Rendered:
     import sqlite3
 
+    from sandroid.core import file_inspect as fi
+
+    # ``<fts>_content``'s ``c0`` / ``c1body`` named as the FTS table's own
+    # columns, so the masking name rule judges the shadow copy alike.
+    try:
+        content_names = fi.fts_content_columns(conn)
+    except sqlite3.Error:
+        content_names = {}
     names = [
         str(r[0])
         for r in conn.execute(
@@ -1122,8 +1143,9 @@ def _sqlite_lines(conn: Any, mode: str) -> Rendered:
             counts[name] = int(
                 conn.execute(f"SELECT count(*) FROM {_quote_ident(name)}").fetchone()[0]  # nosec B608
             )
-            info = conn.execute(f"PRAGMA table_info({_quote_ident(name)})").fetchall()
-            columns[name] = [str(c[1]) for c in info]
+            # SELECT * order: generated columns included (cells line up).
+            mapped = content_names.get(name, {})
+            columns[name] = [mapped.get(c) or c for c in fi.visible_columns(conn, name)]
         except sqlite3.Error:
             counts[name] = None
             columns[name] = []

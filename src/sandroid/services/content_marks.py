@@ -393,7 +393,7 @@ def _under_secret(path: tuple) -> bool:
     """
     from sandroid.ai import row_classifier as rc
 
-    return any(isinstance(seg, str) and rc.is_secret_name(seg) for seg in path[:-1])
+    return any(isinstance(seg, str) and rc.is_masked_name(seg) for seg in path[:-1])
 
 
 def _json_has(nodes: list[JsonNode], pattern: tuple[Segment, ...]) -> list[str]:
@@ -1211,9 +1211,10 @@ def _pk_value(value: Any) -> bool:
 
 
 def _secret(name: Any) -> bool:
+    """A masked name (:func:`~sandroid.ai.row_classifier.is_masked_name`)."""
     from sandroid.ai import row_classifier as rc
 
-    return rc.is_secret_field(name)
+    return rc.is_masked_name(name)
 
 
 @dataclass(frozen=True)
@@ -1400,11 +1401,16 @@ class FileResolver:
             self._nodes = scan_json(self.text())
         if not self._nodes:
             return _fail("the file is not JSON")
+        nodes = self._nodes
+        if self.masked:
+            # Inside a secret-named member: masked to type and length, so
+            # nothing in it resolves or is listed (as resolve_network).
+            nodes = [nd for nd in nodes if not _under_secret(nd.path)]
         pattern = parse_json_path(anchor["json"])
-        matches = json_matches(self._nodes, pattern)
+        matches = json_matches(nodes, pattern)
         if matches:
             return FileResolution(True, len(matches), anchor=dict(anchor))
-        return _fail("no such JSON field", _json_has(self._nodes, pattern))
+        return _fail("no such JSON field", _json_has(nodes, pattern))
 
     def _key(self, anchor: Mapping[str, Any]) -> FileResolution:
         if self.kind not in ("xml", "abx"):
@@ -1434,9 +1440,9 @@ class FileResolver:
                 "abx": "mark a key",
             }.get(self.kind, "mark something else")
             return _fail(f"text marks need a text file ({self.kind}): {hint}")
-        needle = str(anchor["text"])
+        needle = str(anchor["text"]).lower()
         text = self.text()
-        n = text.lower().count(needle.lower())
+        n = text.lower().count(needle)
         if not n:
             return _fail("the text is not in the file")
         if self.masked:
@@ -1444,9 +1450,11 @@ class FileResolver:
 
             # What the model is shown of the file with masking on: the
             # digest's name rule, then the tool-result pass (JSON fields,
-            # prefs entries, secrets by value).
+            # prefs entries, secrets by value). Found counts the shown
+            # text only (the raw count would tell about masked values).
             shown = rc.mask_text(rc.mask_names(text))
-            if needle.lower() not in shown.lower():
+            n = shown.lower().count(needle)
+            if not n:
                 return _fail("with masking on, the text must appear in the masked file")
         return FileResolution(True, n, anchor=dict(anchor))
 

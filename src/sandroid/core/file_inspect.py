@@ -1808,6 +1808,11 @@ class RowIdentity:
         for name in self.columns:
             i = index.get(name.casefold())
             pairs.append((name, values[i] if i is not None else None))
+        if self.rowid and any(value is None for _name, value in pairs):
+            # A rowid table's declared key may be NULL (only an INTEGER
+            # PRIMARY KEY or NOT NULL forbids it) and NULLs are never
+            # equal: such a row is named by its rowid, so keys stay unique.
+            return ("rowid", rowid)
         return ("pk", tuple(sorted(pairs, key=lambda p: p[0])))
 
 
@@ -2030,6 +2035,28 @@ class Preview:
     marked_rows: list[tuple[tuple, int, tuple]] = field(default_factory=list)
 
 
+#: ``PRAGMA table_xinfo`` ``hidden``: a hidden column of a virtual table
+#: (not in ``SELECT *``), a VIRTUAL and a STORED generated column (in it).
+XINFO_HIDDEN, XINFO_GENERATED_VIRTUAL, XINFO_GENERATED_STORED = 1, 2, 3
+
+
+def table_columns(con: sqlite3.Connection, table: str) -> list[tuple[str, int]]:
+    """``[(column, hidden)]`` of ``table`` in ``SELECT *`` order: generated
+    columns included (``hidden`` 2 / 3), a virtual table's hidden columns
+    left out (``PRAGMA table_xinfo``; ``table_info`` on an older SQLite).
+    """
+    try:
+        rows = con.execute(f"PRAGMA table_xinfo({_qi(table)})").fetchall()
+    except sqlite3.Error:
+        rows = [(*r, 0) for r in con.execute(f"PRAGMA table_info({_qi(table)})")]
+    return [(str(r[1]), int(r[6] or 0)) for r in rows if r[6] != XINFO_HIDDEN]
+
+
+def visible_columns(con: sqlite3.Connection, table: str) -> list[str]:
+    """The column names ``SELECT * FROM table`` returns, in its order."""
+    return [name for name, _hidden in table_columns(con, table)]
+
+
 def sqlite_tables(con: sqlite3.Connection) -> list[SqliteTable]:
     out = []
     for name, typ, sql in con.execute(
@@ -2040,7 +2067,7 @@ def sqlite_tables(con: sqlite3.Connection) -> list[SqliteTable]:
             continue
         virtual = (sql or "").upper().startswith("CREATE VIRTUAL")
         try:
-            cols = [r[1] for r in con.execute(f"PRAGMA table_info({_qi(name)})")]
+            cols = visible_columns(con, name)
         except sqlite3.Error:
             cols = []
         count: int | None = None
@@ -2298,8 +2325,11 @@ class TableSchema:
     name: str
     kind: str
     sql: str = ""
-    #: ``(name, type, not null, default, primary key position)``
+    #: ``(name, type, not null, default, primary key position)``, in
+    #: ``SELECT *`` order (generated columns included).
     columns: list[tuple[str, str, bool, Any, int]] = field(default_factory=list)
+    #: The generated (computed) columns among ``columns``.
+    generated: list[str] = field(default_factory=list)
     #: ``(name, unique, columns, CREATE sql)``
     indexes: list[tuple[str, bool, list[str], str]] = field(default_factory=list)
     #: ``(name, CREATE sql)``
@@ -2327,7 +2357,8 @@ _FTS_CREATE = re.compile(
     r"^\s*CREATE\s+VIRTUAL\s+TABLE\s+.*?\bUSING\s+(fts[345])\s*\((.*)\)\s*;?\s*$",
     re.IGNORECASE | re.DOTALL,
 )
-_CONTENT_COLUMN = re.compile(r"^c(\d+)")
+#: A column of ``<fts>_content``: ``c<i>`` (FTS5) or ``c<i><name>`` (FTS3/4).
+_CONTENT_COLUMN = re.compile(r"^c(\d+)(.*)$", re.DOTALL)
 
 
 def _fts_columns_from_sql(args: str) -> list[str] | None:
@@ -2363,6 +2394,71 @@ def _fts_tables(con: sqlite3.Connection) -> dict[str, list[str] | None]:
     return out
 
 
+def _fts_content_column(column: str, cols: list[str] | None) -> tuple[bool, str | None]:
+    """``(a content column, the FTS column it holds)`` for one column of
+    ``<fts>_content``. The whole name must fit: ``c<i>`` (FTS5) or
+    ``c<i><name of column i>`` (FTS3/4); a ``c<digits>...`` name that fits
+    neither (or an unknown column list) holds an unknown column (``None``).
+    ``(False, None)`` for the row id (``id`` / ``docid``) and the like.
+    """
+    match = _CONTENT_COLUMN.match(column)
+    if match is None:
+        return False, None
+    i, rest = int(match.group(1)), match.group(2)
+    name = cols[i] if cols is not None and i < len(cols) else None
+    if name is None or (rest and rest != name):
+        return True, None
+    return True, name
+
+
+def fts_content_columns(con: sqlite3.Connection) -> dict[str, dict[str, str | None]]:
+    """``{<fts>_content: {content column: FTS column (None: unknown)}}`` of
+    every full-text table: what ``c0`` / ``c1body`` hold, so masking judges
+    the shadow table by the FTS table's own column names.
+    """
+    out: dict[str, dict[str, str | None]] = {}
+    for name, cols in _fts_tables(con).items():
+        content = f"{name}_content"
+        try:
+            present = visible_columns(con, content)
+        except sqlite3.Error:
+            continue
+        mapped: dict[str, str | None] = {}
+        for column in present:
+            is_content, owner = _fts_content_column(column, cols)
+            if is_content:
+                mapped[column] = owner
+        out[content] = mapped
+    return out
+
+
+def _generated_masked(
+    con: sqlite3.Connection, read_filter: Callable[[str], bool]
+) -> dict[str, set[str]]:
+    """``{table (case-folded): its generated columns (case-folded)}`` of the
+    tables with a column *read_filter* names: a generated column may
+    compute from a masked one (``upper(password)``), so every generated
+    column of such a table is masked (the simple, safe rule).
+    """
+    out: dict[str, set[str]] = {}
+    rows = con.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table'"
+    ).fetchall()
+    for name, sql in rows:
+        if (sql or "").lstrip().upper().startswith("CREATE VIRTUAL"):
+            continue
+        with contextlib.suppress(sqlite3.Error):
+            columns = table_columns(con, name)
+            generated = {
+                c.casefold()
+                for c, hidden in columns
+                if hidden in (XINFO_GENERATED_VIRTUAL, XINFO_GENERATED_STORED)
+            }
+            if generated and any(read_filter(c) for c, _hidden in columns):
+                out[str(name).casefold()] = generated
+    return out
+
+
 def _filtered_authorizer(
     con: sqlite3.Connection,
     read_filter: Callable[[str], bool],
@@ -2378,8 +2474,12 @@ def _filtered_authorizer(
     of an FTS table with a masked (or unknown) column are refused, and so
     are ``sqlite_stat*`` (index samples) -- a ``MATCH`` on such a table
     then fails instead of probing the masked text.
+
+    Generated columns: every one of a table with a masked column reads as
+    NULL too (its expression may compute from the masked one).
     """
     fts = _fts_tables(con)
+    generated = _generated_masked(con, read_filter)
     content = {f"{name}_content": (name, cols) for name, cols in fts.items()}
     secret_fts = {
         name
@@ -2405,15 +2505,16 @@ def _filtered_authorizer(
             return sqlite3.SQLITE_DENY
         if table in content:
             owner, cols = content[table]
-            match = _CONTENT_COLUMN.match(column)
-            if match is None:
+            is_content, name = _fts_content_column(column, cols)
+            if not is_content:
                 return sqlite3.SQLITE_OK
-            i = int(match.group(1))
-            name = cols[i] if cols is not None and i < len(cols) else None
             if name is None or read_filter(name):
                 masked.add(f"{owner}.{name or column}")
                 return sqlite3.SQLITE_IGNORE
             return sqlite3.SQLITE_OK
+        if column.casefold() in generated.get(lowered, ()):
+            masked.add(f"{table}.{column}")
+            return sqlite3.SQLITE_IGNORE
         if column and read_filter(column):
             masked.add(f"{table}.{column}")
             return sqlite3.SQLITE_IGNORE
@@ -2553,10 +2654,21 @@ class SqliteBrowser:
             ).fetchone()
             out.sql = (row[0] if row else "") or ""
             with contextlib.suppress(sqlite3.Error):
-                for _cid, name, typ, notnull, default, pk in self._con.execute(
-                    f"PRAGMA table_info({_qi(table)})"
-                ):
+                try:
+                    info = self._con.execute(
+                        f"PRAGMA table_xinfo({_qi(table)})"
+                    ).fetchall()
+                except sqlite3.Error:
+                    info = [
+                        (*r, 0)
+                        for r in self._con.execute(f"PRAGMA table_info({_qi(table)})")
+                    ]
+                for _cid, name, typ, notnull, default, pk, hidden in info:
+                    if hidden == XINFO_HIDDEN:
+                        continue
                     out.columns.append((name, typ or "", bool(notnull), default, pk))
+                    if hidden in (XINFO_GENERATED_VIRTUAL, XINFO_GENERATED_STORED):
+                        out.generated.append(name)
             with contextlib.suppress(sqlite3.Error):
                 for _seq, name, unique, *_rest in self._con.execute(
                     f"PRAGMA index_list({_qi(table)})"

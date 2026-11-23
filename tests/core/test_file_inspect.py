@@ -918,6 +918,96 @@ class TestReadFilter:
         finally:
             browser.close()
 
+    def test_generated_columns_of_a_masked_table_read_as_null(self, tmp_path):
+        import sqlite3
+
+        path = tmp_path / "g.db"
+        con = sqlite3.connect(path)
+        con.executescript(
+            "CREATE TABLE g (id INTEGER PRIMARY KEY, password TEXT,"
+            " up TEXT GENERATED ALWAYS AS (upper(password)) VIRTUAL,"
+            " st TEXT GENERATED ALWAYS AS ('x' || password) STORED, note TEXT);"
+            "INSERT INTO g (password, note) VALUES ('hunter2', 'n');"
+            "CREATE TABLE plain (a TEXT, b TEXT GENERATED ALWAYS AS (a || '!'));"
+            "INSERT INTO plain (a) VALUES ('hi');"
+            "CREATE VIEW gv AS SELECT up AS u FROM g;"
+        )
+        con.commit()
+        con.close()
+        browser = fi.SqliteBrowser(path)
+        try:
+            got = browser.query("SELECT * FROM g", read_filter=_is_secret)
+            assert got.columns == ["id", "password", "up", "st", "note"]
+            assert got.rows == [(1, None, None, None, "n")]
+            assert got.masked_columns == ["g.password", "g.st", "g.up"]
+            assert (
+                browser.query(
+                    "SELECT u FROM gv WHERE u LIKE 'HUN%'", read_filter=_is_secret
+                ).rows
+                == []
+            )
+            # No masked column: its generated column stays readable.
+            assert browser.query(
+                "SELECT b FROM plain", read_filter=_is_secret
+            ).rows == [("hi!",)]
+            # Column lists line up with SELECT * (generated included).
+            assert browser.table("g").columns == got.columns
+            schema = browser.schema("g")
+            assert [c[0] for c in schema.columns] == got.columns
+            assert schema.generated == ["up", "st"]
+        finally:
+            browser.close()
+
+    def test_fts_content_columns_match_the_whole_name(self, tmp_path):
+        import sqlite3
+
+        con = sqlite3.connect(":memory:")
+        con.executescript(
+            "CREATE VIRTUAL TABLE f4 USING fts4(body, password);"
+            "CREATE VIRTUAL TABLE f5 USING fts5(body, secret);"
+        )
+        assert fi.fts_content_columns(con) == {
+            "f4_content": {"c0body": "body", "c1password": "password"},
+            "f5_content": {"c0": "body", "c1": "secret"},
+        }
+        cols = ["body", "password"]
+        assert fi._fts_content_column("c1password", cols) == (True, "password")
+        assert fi._fts_content_column("c1", cols) == (True, "password")
+        # c<digits> that fits neither form: an unknown column (masked).
+        assert fi._fts_content_column("c1body", cols) == (True, None)
+        assert fi._fts_content_column("c9", cols) == (True, None)
+        assert fi._fts_content_column("docid", cols) == (False, None)
+        # Hidden columns of a virtual table are not in SELECT *.
+        assert fi.visible_columns(con, "f5") == ["body", "secret"]
+        assert [t.columns for t in fi.sqlite_tables(con) if t.name == "f4"] == [
+            ["body", "password"]
+        ]
+
+    def test_null_keys_of_a_rowid_table_are_named_by_rowid(self, tmp_path):
+        import sqlite3
+
+        path = tmp_path / "n.db"
+        con = sqlite3.connect(path)
+        con.executescript(
+            "CREATE TABLE t (name TEXT PRIMARY KEY, v);"
+            "INSERT INTO t VALUES ('b', 1), (NULL, 2), ('a', 3), (NULL, 4);"
+        )
+        con.commit()
+        con.close()
+        browser = fi.SqliteBrowser(path)
+        try:
+            _cols, _rows, keys = browser.page_with_keys("t")
+            assert keys == [
+                ("pk", (("name", "b"),)),
+                ("rowid", 2),
+                ("pk", (("name", "a"),)),
+                ("rowid", 4),
+            ]
+            assert len(set(keys)) == 4
+            assert [browser.locate("t", k) for k in keys] == [0, 1, 2, 3]
+        finally:
+            browser.close()
+
 
 # ---------------------------------------------------------------------------
 # identify: the type of a pulled copy (libmagic, else our own list)

@@ -936,6 +936,68 @@ def test_query_database_masks_secret_columns(qdb, monkeypatch):
     assert "masked" not in cols["note"]
 
 
+def test_query_database_masks_what_the_digest_masks(env, monkeypatch):
+    """One masking predicate: names the digest masks (aes_key, session_id,
+    signature, device_key) read as NULL, and so does a generated column of
+    a table with a masked column; the schema flags them all.
+    """
+    import sqlite3
+
+    from sandroid.core import watchlist_store
+
+    device_content.close_browsers()
+    look = watchlist_store.quicklook_dir(P_DB)
+    look.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(look / "app.db")
+    con.executescript(
+        "CREATE TABLE k (id INTEGER PRIMARY KEY, aes_key TEXT, session_id TEXT,"
+        " signature TEXT, device_key TEXT, note TEXT,"
+        " up TEXT GENERATED ALWAYS AS (upper(aes_key)) VIRTUAL);"
+        "INSERT INTO k (aes_key, session_id, signature, device_key, note)"
+        " VALUES ('deadbeef', 'sess-1', 'sig-1', 'dk-1', 'hi');"
+    )
+    con.commit()
+    con.close()
+    (look / "acquisition.json").write_text(
+        json.dumps({"pulled_at": "2026-11-23T10:00:00+00:00", "trigger": "quicklook"})
+    )
+    monkeypatch.setattr("sandroid.ai.row_classifier.mask_enabled", lambda: True)
+    try:
+        out = device_content.query_database(P_DB, sql="SELECT * FROM k")
+        assert out["rows"] == [
+            {
+                "id": 1,
+                "aes_key": None,
+                "session_id": None,
+                "signature": None,
+                "device_key": None,
+                "note": "hi",
+                "up": None,
+            }
+        ]
+        assert out["masked_columns"] == [
+            "k.aes_key",
+            "k.device_key",
+            "k.session_id",
+            "k.signature",
+            "k.up",
+        ]
+        schema = device_content.query_database(P_DB)
+        (table,) = schema["tables"]
+        flags = {c["name"]: c.get("masked", False) for c in table["columns"]}
+        assert flags == {
+            "id": False,
+            "aes_key": True,
+            "session_id": True,
+            "signature": True,
+            "device_key": True,
+            "note": False,
+            "up": True,
+        }
+    finally:
+        device_content.close_browsers()
+
+
 def test_query_database_without_a_local_copy(env):
     with pytest.raises(ToolError) as err:
         device_content.query_database(P_DB)

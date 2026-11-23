@@ -1871,10 +1871,12 @@ class _Needle:
 
 
 def _sensitive(name: Any) -> bool:
-    """A name whose value masking reduces (secret or personal data)."""
+    """A name whose value masking reduces (secret or personal data; the one
+    predicate, :func:`~sandroid.ai.row_classifier.is_masked_name`).
+    """
     from sandroid.ai import row_classifier as rc
 
-    return rc.is_sensitive_name(name) or rc.is_secret_field(name)
+    return rc.is_masked_name(name)
 
 
 def _shown_as_is(value: str) -> bool:

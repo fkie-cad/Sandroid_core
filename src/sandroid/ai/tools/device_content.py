@@ -901,17 +901,24 @@ def _schema(browser: Any, masked: bool) -> dict[str, Any]:
     tables = []
     for info in browser.tables[:MAX_SCHEMA_TABLES]:
         identity = browser.identity(info.name)
+        generated: set[str] = set()
         try:
             schema = browser.schema(info.name)
             columns = [
                 {"name": name, "type": typ or ""} | ({"pk": pk} if pk else {})
                 for name, typ, _nn, _default, pk in schema.columns
             ]
+            generated = set(schema.generated)
         except Exception:
             columns = [{"name": name, "type": ""} for name in info.columns]
         if masked:
+            # The query's masking rule: masked names, and every generated
+            # column of a table that has one (it may compute from it).
+            hides = any(rc.is_masked_name(c["name"]) for c in columns)
             for column in columns:
-                if rc.is_secret_field(column["name"]):
+                if rc.is_masked_name(column["name"]) or (
+                    hides and column["name"] in generated
+                ):
                     column["masked"] = True
         entry: dict[str, Any] = {
             "name": info.name,
@@ -938,7 +945,7 @@ def _rows(
     result = browser.query(
         sql,
         max_rows=max_rows,
-        read_filter=rc.is_secret_field if masked else None,
+        read_filter=rc.is_masked_name if masked else None,
     )
     if result.error:
         raise ToolError(

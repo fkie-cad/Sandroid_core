@@ -441,6 +441,35 @@ def test_render_wal_sqlite(tmp_path):
     assert tables.digest == "sqlite tables: accounts (1 rows)"
 
 
+def test_sqlite_digest_names_fts_shadow_columns_and_generated_ones(tmp_path):
+    """``<fts>_content``'s c0/c1 carry the FTS table's column names, so the
+    masked digest reduces the shadow copy too; generated columns keep the
+    cells lined up with their names.
+    """
+    db = tmp_path / "f.db"
+    con = sqlite3.connect(db)
+    con.executescript(
+        "CREATE VIRTUAL TABLE n5 USING fts5(body, secret);"
+        "INSERT INTO n5 VALUES ('hello five', 'fivesecret');"
+        "CREATE VIRTUAL TABLE n4 USING fts4(body, password);"
+        "INSERT INTO n4 VALUES ('hello four', 'pw4secret');"
+        "CREATE TABLE g (password TEXT, up TEXT GENERATED ALWAYS AS"
+        " (upper(password)) VIRTUAL, note TEXT);"
+        "INSERT INTO g (password, note) VALUES ('hunter2', 'plain');"
+    )
+    con.commit()
+    con.close()
+    r = rc.render_content("/data/data/com.x/databases/f.db", db=db)
+    assert "n5_content: id, body, secret" in r.digest
+    assert "n4_content: docid, body, password" in r.digest
+    assert "g: password, up, note" in r.digest
+    assert "password=hunter2; up=HUNTER2; note=plain" in r.digest
+    masked = rc._mask(rc.mask_names(r.digest))
+    for secret in ("fivesecret", "pw4secret", "hunter2"):
+        assert secret not in masked
+    assert "body=hello five" in masked
+
+
 # --------------------------------------------------------------------------
 # read_into_cache + cache
 # --------------------------------------------------------------------------

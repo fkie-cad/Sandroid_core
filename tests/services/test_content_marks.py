@@ -561,6 +561,54 @@ def test_resolve_masked_rows_by_rowid_only(tmp_path):
     ).ok
 
 
+def test_resolve_masked_keys_use_the_digest_name_rule(tmp_path):
+    """A key the digest masks (session_id, device_key) is no row name and
+    no oracle: a guess of its value gets the same refusal as any other.
+    """
+    import sqlite3
+
+    db = tmp_path / "k.db"
+    con = sqlite3.connect(db)
+    con.executescript(
+        "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, user TEXT);"
+        "INSERT INTO sessions VALUES ('sess-abcdef123456', 'bob');"
+        "CREATE TABLE devkeys (device_key TEXT PRIMARY KEY, v) WITHOUT ROWID;"
+        "INSERT INTO devkeys VALUES ('K3Y-VALUE-998877', 'x');"
+    )
+    con.commit()
+    con.close()
+    by_rowid = _resolve({"table": "sessions", "row": {"rowid": 1}}, db, True)
+    assert by_rowid.anchor["row"] == {"rowid": 1}  # never the session id
+    right = {"table": "devkeys", "row": {"pk": {"device_key": "K3Y-VALUE-998877"}}}
+    wrong = {"table": "devkeys", "row": {"pk": {"device_key": "nope"}}}
+    assert not _resolve(right, db, True).ok
+    assert _resolve(right, db, True) == _resolve(wrong, db, True)
+    assert _resolve(right, db).ok  # unmasked: the key names the row
+
+
+def test_resolve_masked_json_hides_members_inside_secret_ones(tmp_path):
+    js = tmp_path / "c.json"
+    js.write_text(
+        json.dumps({"user": "a", "auth_token": {"tok_9f8e7d6c5b4a": {"exp": 1}}})
+    )
+    inner = {"json": "$.auth_token.tok_9f8e7d6c5b4a"}
+    made_up = {"json": "$.auth_token.nope"}
+    assert _resolve(inner, js).ok
+    hidden = _resolve(inner, js, masked=True)
+    assert not hidden.ok
+    assert hidden == _resolve(made_up, js, masked=True)
+    assert "tok_9f8e7d6c5b4a" not in hidden.has
+    assert _resolve({"json": "$.auth_token"}, js, masked=True).ok
+
+
+def test_resolve_masked_text_counts_the_shown_text(tmp_path):
+    js = tmp_path / "c.json"
+    js.write_text(json.dumps({"password": "abc-xyz-1", "note": "abc-xyz-1 again"}))
+    assert _resolve({"text": "abc-xyz-1"}, js).found == 2
+    # Masked: the password's value is shown as its type and length only.
+    assert _resolve({"text": "abc-xyz-1"}, js, masked=True).found == 1
+
+
 def test_resolve_json_keys_lines_text(tmp_path):
     js = tmp_path / "c.json"
     js.write_text(json.dumps({"user": {"email": "a@x.org", "token": "abc123xyz"}}))

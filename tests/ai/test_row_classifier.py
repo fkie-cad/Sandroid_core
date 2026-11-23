@@ -1089,3 +1089,27 @@ def test_r2_b2_digest_keeps_placeholders_whole():
     for leaked in ("SECRETTOKEN123", "anna.r2@example.org"):
         assert leaked not in text
     assert rc.mask_tool_result(text) == text
+
+
+@pytest.mark.parametrize(
+    ("name", "masked"),
+    [
+        ("aes_key", True),
+        ("session_id", True),
+        ("signature", True),
+        ("device_key", True),
+        ("email", True),
+        ("auth_token", True),
+        ("pwd", True),
+        ("note", False),
+        ("body", False),
+        ("c0", False),
+    ],
+)
+def test_is_masked_name_is_the_union_of_the_name_rules(name, masked):
+    assert rc.is_masked_name(name) is masked
+    assert rc.is_masked_name(name) == (
+        rc.is_secret_name(name)
+        or rc.is_sensitive_name(name)
+        or rc.is_secret_field(name)
+    )
