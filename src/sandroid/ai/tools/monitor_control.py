@@ -26,14 +26,13 @@ import-time dependency of this package).
   no resource claimed: it adds the path to the watchlist and keeps a version.
 
 ``get_file_diff`` is the odd one out: it does not touch ``MonitorController``
-at all. It drives the existing Files-tab Watchlist mechanism instead (see
-``tui/widgets/watchlist_view.py``'s ``_pull_and_diff_one``, which this
-mirrors) -- the on-demand "diff this one file" need is already exactly what
-Watchlist's previous/current pull-and-cache does, so this reuses it rather
-than building a second cache.
+at all. It runs the Files lens's own pull core instead
+(:func:`sandroid.core.watch_pull.pull_version`, the same code the lens's
+watch pulls use), so its versions, records, checks and timeline lines are
+the lens's.
 """
 
-import os
+import time
 from typing import Any
 
 from sandroid.ai.arbiter import ResourceId
@@ -369,29 +368,27 @@ def get_recent_file_changes(
     can_remember_choice=True,
 )
 def get_file_diff(path: str) -> dict[str, Any]:
-    """Pull one on-device file and diff it against its watchlist baseline.
+    """Pull one on-device file and diff it against its newest version.
 
-    Mirrors ``watchlist_view.py``'s ``_pull_and_diff_one`` exactly (same
-    pull call, same best-effort SQLite ``-wal``/``-journal`` companion pull,
-    same promote-after-diff step) rather than reaching into the widget
-    itself -- that method runs on the widget's own background thread and
-    reports back via Textual message-posting, neither of which applies to a
-    synchronous AI-tool dispatch. The version is kept through the shared
-    :func:`sandroid.core.watchlist_store.keep_version` (the same structured
-    diff, ``diff.json`` and plain ``diff.txt`` as the Files lens's pulls), so
-    the returned ``diff`` is that plain text.
-
-    Deliberately passes ``file_extraction_service.is_sqlite_file`` (a plain,
-    uncached magic-header read) as the sqlite check, NOT
-    ``file_diff.is_sqlite_file`` -- that module keeps a process-lifetime
-    cache keyed by path string with no invalidation, which would go stale
-    here: this path's ``current``/``previous`` files get overwritten in
-    place on every call.
+    Runs the Files lens's own pull (:func:`sandroid.core.watch_pull.
+    pull_version`, ``trigger: "ai"``): the same ``acquisition.json`` (device
+    and local sha256, pull time, device clock, file type), the same
+    on-device hash check (an unchanged file is one ``checks.jsonl`` line,
+    no new version), the same ``files/pull`` timeline line (actor ``ai``)
+    and the same pull signal, so the Files lens updates the ★ row. Every
+    step talks to ONE device: the selected one, pinned for this thread
+    with ``Adb.targeting``. The file (and its ``-wal``/``-journal``) is
+    stat'ed first: a missing file, a folder or a set over
+    :data:`MAX_PULL_BYTES` is refused before anything is pulled or
+    watched. Ctrl+X, the tool deadline and a WORLD lease (snapshot
+    restore, emulator restart) stop it between the steps, with nothing
+    kept. Its own reads are noted (``note_tool_read``), so the file
+    monitor does not show them as the app's file activity.
 
     Raises:
         ToolExecutionError: *path* is empty/relative/contains a wildcard,
-            or the device pull failed
-            (e.g. file not found, permission denied).
+            no device is selected, the device is busy, the file is missing /
+            a folder / too big, or the pull failed.
 
     Returns:
         ``{"path": str, "baseline": bool, "changed": bool | None, "message":
@@ -410,52 +407,107 @@ def get_file_diff(path: str) -> dict[str, Any]:
             f"or control characters, got {path!r}"
         )
 
-    from sandroid.core import watchlist_store
+    from sandroid.ai import device_files as df
+    from sandroid.core import watch_pull
     from sandroid.core.adb import Adb
-    from sandroid.services import get_forensic_service
+    from sandroid.core.adb_utils import canonical_device_path
 
-    get_forensic_service().add_spotlight_file(path, adb=Adb)
+    path = canonical_device_path(path)
+    if df.world_busy():
+        raise ToolExecutionError(
+            "busy: a snapshot restore or emulator restart is running; try "
+            "again when it has finished"
+        )
+    serial = df.selected_serial()
+    if not serial:
+        raise ToolExecutionError("no device is selected, so there is nothing to pull")
+    should_stop = _stop_check()
+    members = [path, *(path + s for s in watch_pull.SQLITE_COMPANIONS)]
+    t0 = time.time()
+    try:
+        with Adb.targeting(serial):
+            _check_pullable(path, members, watch_pull.device_stat(members))
+            from sandroid.services import get_forensic_service
 
-    # One pull of a file at a time: the Files lens may be pulling it too.
-    with watchlist_store.pull_lock(path):
-        return _pull_and_keep(path)
+            get_forensic_service().add_spotlight_file(path, adb=Adb)
+            outcome = watch_pull.pull_version(
+                path,
+                access=watch_pull.default_access(should_stop),
+                trigger="ai",
+                actor="ai",
+            )
+    finally:
+        t1 = time.time()
+        for member in members:
+            df.note_tool_read(member, serial, t0, t1)
+    return _diff_result(outcome)
 
 
-def _pull_and_keep(path: str) -> dict:
-    """The locked part of the pull above (staging -> kept version)."""
-    from sandroid.core import watchlist_store
-    from sandroid.services import get_file_extraction_service
-    from sandroid.services.file_extraction_service import is_sqlite_file
+#: The file plus its ``-wal``/``-journal`` larger than this is not pulled.
+MAX_PULL_BYTES = 64 * 1024 * 1024
 
-    had_previous = watchlist_store.has_baseline(path)
-    current_dir = watchlist_store.reset_current(path)
-    basename = os.path.basename(path.rstrip("/")) or "pulled_file"
-    current_main = current_dir / basename
 
-    fx = get_file_extraction_service()
-    result = fx.pull_file(path, str(current_main))
-    if not result.success:
-        watchlist_store.discard_current(path)  # no empty .current/ left
-        raise ToolExecutionError(result.error or f"Failed to pull {path!r}")
+def _stop_check():
+    """``() -> reason or None``: Ctrl+X, the tool deadline, a WORLD lease."""
+    from sandroid.ai import device_files as df
+    from sandroid.ai.loop import current_run_context, tool_time_remaining
 
-    # Best-effort SQLite companions, same as _pull_and_diff_one -- pulled
-    # directly (not via FileExtractionService's private companion-pull
-    # helper) so the destination stays inside our own current/ cache dir.
-    # A missing one is normal (WAL mode has no -journal): no warning.
-    if is_sqlite_file(str(current_main)):
-        from sandroid.core.adb_utils import quiet_adb_warnings
+    cancel = getattr(current_run_context(), "cancel_event", None)
+    left = tool_time_remaining()
+    deadline = (
+        None
+        if left is None
+        else time.monotonic() + max(0.0, left - df.DEADLINE_MARGIN_S)
+    )
 
-        with quiet_adb_warnings():
-            for suffix in ("-wal", "-journal"):
-                fx.pull_file(f"{path}{suffix}", f"{current_main}{suffix}")
+    def should_stop() -> str | None:
+        if cancel is not None and cancel.is_set():
+            return "cancelled"
+        if deadline is not None and time.monotonic() > deadline:
+            return "deadline"
+        if df.world_busy():
+            return "busy"
+        return None
 
-    # Kept as a new version with diff.json + the plain diff.txt rendered from
-    # it, like the Files lens's pulls.
-    kept = watchlist_store.keep_version(path)
-    from sandroid.services.privacy_scan import submit_pulled_version
+    return should_stop
 
-    submit_pulled_version(path, kept.dir, None)
-    if not had_previous:
+
+def _check_pullable(path: str, members: list[str], stat: dict | None) -> None:
+    """Refuse a missing file, a folder or a set over :data:`MAX_PULL_BYTES`."""
+    if stat is None:
+        raise ToolExecutionError(f"the device did not answer the stat of {path!r}")
+    main = stat.get(path)
+    if main is None:
+        raise ToolExecutionError(f"{path!r} is not on the device")
+    if not str(main.get("type") or "").startswith("regular"):
+        raise ToolExecutionError(
+            f"{path!r} is not a regular file ({main.get('type') or 'unknown'})"
+        )
+    total = sum(int((stat.get(m) or {}).get("size") or 0) for m in members)
+    if total > MAX_PULL_BYTES:
+        raise ToolExecutionError(
+            f"{path!r} is too big to pull ({total} bytes with its -wal/-journal; "
+            f"at most {MAX_PULL_BYTES})"
+        )
+
+
+def _diff_result(outcome: Any) -> dict[str, Any]:
+    """The tool result for one :class:`~sandroid.core.watch_pull.PullOutcome`."""
+    from sandroid.core import watch_pull
+
+    path = outcome.path
+    if outcome.kind == watch_pull.KIND_ERROR:
+        raise ToolExecutionError(outcome.error or f"Failed to pull {path!r}")
+    if outcome.kind == watch_pull.KIND_CHECK:
+        same = (outcome.check or {}).get("same_as") or outcome.version
+        return {
+            "path": path,
+            "baseline": False,
+            "changed": False,
+            "message": f"No changes since last pull (same as {same}; nothing kept).",
+            "diff": None,
+        }
+    if outcome.baseline:
         return {
             "path": path,
             "baseline": True,
@@ -463,11 +515,16 @@ def _pull_and_keep(path: str) -> dict:
             "message": "Baseline captured, no prior version to diff against.",
             "diff": None,
         }
-    changed = kept.changed
+    changed = bool(outcome.changed)
     return {
         "path": path,
         "baseline": False,
         "changed": changed,
-        "message": None if changed else "No changes since last pull.",
-        "diff": kept.text if changed else None,
+        "message": (
+            None
+            if changed
+            else "No content change since last pull (the bytes changed; kept as "
+            "a version)."
+        ),
+        "diff": outcome.diff_text if changed else None,
     }

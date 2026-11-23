@@ -278,21 +278,87 @@ class _FakeForensicService:
         return True
 
 
-class _FakeExtractionResult:
-    def __init__(self, success: bool, error: str | None = None) -> None:
-        self.success = success
-        self.error = error
+SERIAL = "emulator-5560"
+PREFS = "/data/data/com.example/shared_prefs/prefs.xml"
+NOTES = "/data/data/com.example/files/notes.txt"
+DB = "/data/data/com.example/databases/app.db"
 
 
-class _FakeFileExtractionService:
-    def __init__(self, success: bool = True, error: str | None = None) -> None:
-        self.success = success
-        self.error = error
-        self.pull_calls: list[tuple[str, str]] = []
+class _AiDevice:
+    """A fake device behind ``get_file_diff``'s pull core: file contents,
+    the serial every step ran on, the pulls made.
+    """
 
-    def pull_file(self, remote_path: str, local_path: str):
-        self.pull_calls.append((remote_path, local_path))
-        return _FakeExtractionResult(self.success, self.error)
+    def __init__(self) -> None:
+        self.files: dict[str, str] = {}
+        self.dirs: set[str] = set()
+        self.pulls: list[tuple[str, str | None]] = []
+        self.fact_calls: list[tuple[list[str], str | None]] = []
+        self.pull_error: str | None = None
+        self.forensic = _FakeForensicService()
+
+    @staticmethod
+    def _target() -> str | None:
+        from sandroid.core.adb import Adb
+
+        return Adb.get_target_device()
+
+    def stat(self, paths, adb=None):
+        out = {}
+        for p in paths:
+            if p in self.dirs:
+                out[p] = {"size": 4096, "type": "directory"}
+            elif p in self.files:
+                out[p] = {"size": len(self.files[p]), "type": "regular file"}
+        return out
+
+    def facts(self, paths, adb=None):
+        import hashlib
+
+        self.fact_calls.append((list(paths), self._target()))
+        return {
+            p: {
+                "mtime": 1763473501,
+                "size": len(self.files[p]),
+                "sha256": hashlib.sha256(self.files[p].encode()).hexdigest(),
+            }
+            for p in paths
+            if p in self.files
+        }
+
+    def pull_file(self, remote, local):
+        from pathlib import Path
+
+        self.pulls.append((remote, self._target()))
+        ok = remote in self.files and self.pull_error is None
+        if ok:
+            Path(local).parent.mkdir(parents=True, exist_ok=True)
+            Path(local).write_text(self.files[remote], encoding="utf-8")
+        error = self.pull_error or "File not found on device"
+        return type("R", (), {"success": ok, "error": None if ok else error})()
+
+
+@pytest.fixture
+def device(monkeypatch):
+    """``get_file_diff`` on a fake device, selected serial ``SERIAL``."""
+    from sandroid.ai import device_files as df
+    from sandroid.core import watch_pull
+
+    dev = _AiDevice()
+    monkeypatch.setattr(df, "world_busy", lambda: False)
+    monkeypatch.setattr(df, "selected_serial", lambda: SERIAL)
+    monkeypatch.setattr(watch_pull, "device_stat", dev.stat)
+    monkeypatch.setattr(watch_pull, "device_facts", dev.facts)
+    monkeypatch.setattr(watch_pull, "device_clock_sample", lambda: None)
+    monkeypatch.setattr(
+        "sandroid.services.get_file_extraction_service",
+        lambda: type(
+            "Fx", (), {"pull_file": staticmethod(lambda r, l: dev.pull_file(r, l))}
+        )(),
+    )
+    monkeypatch.setattr("sandroid.services.get_forensic_service", lambda: dev.forensic)
+    monkeypatch.setattr(file_extraction_service, "is_sqlite_file", lambda p: False)
+    return dev
 
 
 def test_get_file_diff_rejects_empty_path():
@@ -300,188 +366,178 @@ def test_get_file_diff_rejects_empty_path():
         monitor_control.get_file_diff("")
 
 
-def test_get_file_diff_raises_on_pull_failure(monkeypatch, tmp_path):
-    forensic = _FakeForensicService()
-    fx = _FakeFileExtractionService(success=False, error="device offline")
+def test_get_file_diff_first_pull_is_a_full_version_on_the_pinned_device(device):
+    """The AI pull is the lens's pull: acquisition.json (trigger ai, serial,
+    type), a files/pull timeline line by the AI on the pinned device.
+    """
+    from sandroid.core import timeline
 
-    monkeypatch.setattr(watchlist_store, "has_baseline", lambda path: False)
-    monkeypatch.setattr(
-        watchlist_store, "reset_current", lambda path: tmp_path / "current"
-    )
-    (tmp_path / "current").mkdir()
-    discarded: list[str] = []
-    monkeypatch.setattr(watchlist_store, "discard_current", discarded.append)
-    monkeypatch.setattr("sandroid.services.get_forensic_service", lambda: forensic)
-    monkeypatch.setattr("sandroid.services.get_file_extraction_service", lambda: fx)
+    device.files[PREFS] = "<map />\n"
+    with timeline.capture() as lines:
+        result = monitor_control.get_file_diff(PREFS)
 
-    with pytest.raises(ToolExecutionError, match="device offline"):
-        monitor_control.get_file_diff("/data/data/com.example/prefs.xml")
-
-    assert forensic.added == ["/data/data/com.example/prefs.xml"]
-    # N1-B9: no empty staging folder left behind by the failed pull.
-    assert discarded == ["/data/data/com.example/prefs.xml"]
-
-
-def test_get_file_diff_first_pull_reports_baseline(monkeypatch, tmp_path):
-    forensic = _FakeForensicService()
-    fx = _FakeFileExtractionService(success=True)
-    current_dir = tmp_path / "current"
-    current_dir.mkdir()
-
-    promoted: list[str] = []
-    monkeypatch.setattr(watchlist_store, "has_baseline", lambda path: False)
-    monkeypatch.setattr(watchlist_store, "reset_current", lambda path: current_dir)
-    monkeypatch.setattr(
-        watchlist_store,
-        "keep_version",
-        lambda path: promoted.append(path) or watchlist_store.KeptVersion(tmp_path),
-    )
-    monkeypatch.setattr("sandroid.services.get_forensic_service", lambda: forensic)
-    monkeypatch.setattr("sandroid.services.get_file_extraction_service", lambda: fx)
-    monkeypatch.setattr(file_extraction_service, "is_sqlite_file", lambda p: False)
-
-    result = monitor_control.get_file_diff("/data/data/com.example/prefs.xml")
-
-    assert result["baseline"] is True
-    assert result["changed"] is None
-    assert result["diff"] is None
-    assert promoted == ["/data/data/com.example/prefs.xml"]
-    # Pulled exactly the requested file, no sqlite companions.
-    assert len(fx.pull_calls) == 1
+    assert result == {
+        "path": PREFS,
+        "baseline": True,
+        "changed": None,
+        "message": "Baseline captured, no prior version to diff against.",
+        "diff": None,
+    }
+    assert device.forensic.added == [PREFS]
+    (version,) = watchlist_store.version_dirs(PREFS)
+    record = watchlist_store.version_record(version)
+    assert record["trigger"] == "ai"
+    assert record["serial"] == SERIAL
+    assert record["device"]["sha256"] == record["local"]["sha256"]
+    assert record["sha256_match"] is True
+    assert record["type"] is not None
+    # Every step ran on the selected device (Adb.targeting), none elsewhere.
+    assert {serial for _p, serial in device.pulls} == {SERIAL}
+    assert {serial for _p, serial in device.fact_calls} == {SERIAL}
+    (pull,) = [x for x in lines if x["src"] == "files"]
+    assert (pull["kind"], pull["actor"], pull["dev"]) == ("pull", "ai", SERIAL)
+    assert pull["data"]["trigger"] == "ai"
+    assert pull["ref"]["path"].endswith("acquisition.json")
 
 
-def test_get_file_diff_changed(monkeypatch, tmp_path):
-    forensic = _FakeForensicService()
-    fx = _FakeFileExtractionService(success=True)
-    current_dir = tmp_path / "current"
-    current_dir.mkdir()
-    previous_dir = tmp_path / "previous"
-    previous_dir.mkdir()
+def test_get_file_diff_identical_device_hash_is_a_check_not_a_version(device):
+    from sandroid.core import timeline
 
-    from sandroid.core.file_inspect import KeyChange, StructuredDiff
-
-    kept_paths: list[str] = []
-    changed = StructuredDiff(kind="xml", keys=[KeyChange("k", "added", new="1")])
-
-    def fake_keep_version(path):
-        kept_paths.append(path)
-        return watchlist_store.KeptVersion(tmp_path, changed, "some diff text")
-
-    monkeypatch.setattr(watchlist_store, "has_baseline", lambda path: True)
-    monkeypatch.setattr(watchlist_store, "reset_current", lambda path: current_dir)
-    monkeypatch.setattr(watchlist_store, "previous_dir", lambda path: previous_dir)
-    monkeypatch.setattr(watchlist_store, "keep_version", fake_keep_version)
-    monkeypatch.setattr("sandroid.services.get_forensic_service", lambda: forensic)
-    monkeypatch.setattr("sandroid.services.get_file_extraction_service", lambda: fx)
-    monkeypatch.setattr(file_extraction_service, "is_sqlite_file", lambda p: False)
-
-    result = monitor_control.get_file_diff("/data/data/com.example/prefs.xml")
+    device.files[PREFS] = "<map />\n"
+    monitor_control.get_file_diff(PREFS)
+    pulls = len(device.pulls)
+    with timeline.capture() as lines:
+        result = monitor_control.get_file_diff(PREFS)
 
     assert result["baseline"] is False
-    assert result["changed"] is True
-    assert result["diff"] == "some diff text"
-    # The pull is kept as a version (diff.json + diff.txt) through the store.
-    assert kept_paths == ["/data/data/com.example/prefs.xml"]
+    assert result["changed"] is False
+    assert result["diff"] is None
+    assert "v001" in result["message"]
+    assert len(device.pulls) == pulls  # nothing pulled again
+    assert len(watchlist_store.version_dirs(PREFS)) == 1
+    (check,) = watchlist_store.version_checks(PREFS)
+    assert (check["trigger"], check["same_as"]) == ("ai", "v001")
+    (line,) = [x for x in lines if x["src"] == "files"]
+    assert (line["kind"], line["actor"], line["dev"]) == ("check", "ai", SERIAL)
 
 
-def test_get_file_diff_keeps_a_real_version_with_diff_json(monkeypatch, tmp_path):
+def test_get_file_diff_keeps_a_real_version_with_diff_json(device):
     """End to end through the real store: plain diff text, diff.json written."""
-    forensic = _FakeForensicService()
-    contents = iter(["a\n", "a\nb\n"])
-
-    class _Fx:
-        def pull_file(self, remote, local):
-            from pathlib import Path
-
-            Path(local).write_text(next(contents), encoding="utf-8")
-            return type("R", (), {"success": True, "error": None})()
-
-    monkeypatch.setattr("sandroid.services.get_forensic_service", lambda: forensic)
-    monkeypatch.setattr("sandroid.services.get_file_extraction_service", _Fx)
-    monkeypatch.setattr(file_extraction_service, "is_sqlite_file", lambda p: False)
-
-    path = "/data/data/com.example/notes.txt"
-    first = monitor_control.get_file_diff(path)
-    second = monitor_control.get_file_diff(path)
+    device.files[NOTES] = "a\n"
+    first = monitor_control.get_file_diff(NOTES)
+    device.files[NOTES] = "a\nb\n"
+    second = monitor_control.get_file_diff(NOTES)
 
     assert first["baseline"] is True
     assert second["changed"] is True
     assert "+b" in second["diff"]
     assert "[success]" not in second["diff"]
-    newest = watchlist_store.version_dirs(path)[-1]
+    newest = watchlist_store.version_dirs(NOTES)[-1]
     assert watchlist_store.version_diff_doc(newest)["kind"] == "text"
+    assert watchlist_store.version_record(newest)["trigger"] == "ai"
 
 
-def test_get_file_diff_unchanged(monkeypatch, tmp_path):
-    forensic = _FakeForensicService()
-    fx = _FakeFileExtractionService(success=True)
-    current_dir = tmp_path / "current"
-    current_dir.mkdir()
-    previous_dir = tmp_path / "previous"
-    previous_dir.mkdir()
-
-    monkeypatch.setattr(watchlist_store, "has_baseline", lambda path: True)
-    monkeypatch.setattr(watchlist_store, "reset_current", lambda path: current_dir)
-    monkeypatch.setattr(watchlist_store, "previous_dir", lambda path: previous_dir)
-    from sandroid.core.file_inspect import StructuredDiff
-
-    monkeypatch.setattr(
-        watchlist_store,
-        "keep_version",
-        lambda path: watchlist_store.KeptVersion(
-            tmp_path, StructuredDiff(kind="text"), "No change.\n"
-        ),
-    )
-    monkeypatch.setattr("sandroid.services.get_forensic_service", lambda: forensic)
-    monkeypatch.setattr("sandroid.services.get_file_extraction_service", lambda: fx)
-    monkeypatch.setattr(file_extraction_service, "is_sqlite_file", lambda p: False)
-
-    result = monitor_control.get_file_diff("/data/data/com.example/prefs.xml")
-
-    assert result["changed"] is False
-    assert result["diff"] is None
-    assert result["message"] == "No changes since last pull."
+def test_get_file_diff_refuses_before_pulling_or_watching(device, monkeypatch):
+    """Stat first: a missing file, a folder or a too-big set is refused
+    with nothing pulled and nothing added to the watchlist.
+    """
+    with pytest.raises(ToolExecutionError, match="not on the device"):
+        monitor_control.get_file_diff(PREFS)
+    device.dirs.add("/data/data/com.example/files")
+    with pytest.raises(ToolExecutionError, match="not a regular file"):
+        monitor_control.get_file_diff("/data/data/com.example/files")
+    device.files[DB] = "x"
+    device.files[DB + "-wal"] = "y" * 10
+    monkeypatch.setattr(monitor_control, "MAX_PULL_BYTES", 10)
+    with pytest.raises(ToolExecutionError, match="too big"):
+        monitor_control.get_file_diff(DB)
+    assert device.pulls == []
+    assert device.forensic.added == []
 
 
-def test_get_file_diff_pulls_sqlite_companions(monkeypatch, tmp_path):
-    forensic = _FakeForensicService()
-    fx = _FakeFileExtractionService(success=True)
-    current_dir = tmp_path / "current"
-    current_dir.mkdir()
+def test_get_file_diff_raises_on_pull_failure(device):
+    device.files[PREFS] = "<map />\n"
+    device.pull_error = "device offline"
 
-    monkeypatch.setattr(watchlist_store, "has_baseline", lambda path: False)
-    monkeypatch.setattr(watchlist_store, "reset_current", lambda path: current_dir)
-    monkeypatch.setattr(
-        watchlist_store,
-        "keep_version",
-        lambda path: watchlist_store.KeptVersion(tmp_path),
-    )
-    monkeypatch.setattr("sandroid.services.get_forensic_service", lambda: forensic)
-    monkeypatch.setattr("sandroid.services.get_file_extraction_service", lambda: fx)
+    with pytest.raises(ToolExecutionError, match="device offline"):
+        monitor_control.get_file_diff(PREFS)
+
+    # N1-B9: no staging folder left behind by the failed pull.
+    assert not (watchlist_store.row_dir(PREFS) / ".current").exists()
+    assert watchlist_store.version_dirs(PREFS) == []
+
+
+def test_get_file_diff_stops_between_steps(device, monkeypatch):
+    """Ctrl+X / the deadline / a WORLD lease stop the pull, nothing kept."""
+    device.files[PREFS] = "<map />\n"
+    monkeypatch.setattr(monitor_control, "_stop_check", lambda: lambda: "cancelled")
+
+    with pytest.raises(ToolExecutionError, match="cancelled"):
+        monitor_control.get_file_diff(PREFS)
+    assert device.pulls == []
+    assert watchlist_store.version_dirs(PREFS) == []
+
+
+def test_get_file_diff_is_busy_while_the_world_is_replaced(device, monkeypatch):
+    from sandroid.ai import device_files as df
+
+    monkeypatch.setattr(df, "world_busy", lambda: True)
+    with pytest.raises(ToolExecutionError, match="busy"):
+        monitor_control.get_file_diff(PREFS)
+
+
+def test_get_file_diff_notes_its_own_reads_and_signals_once(device):
+    """The monitor must not show the AI's stat/sha256sum/pull as app
+    activity, and the Files lens hears of the pull once.
+    """
+    from sandroid.ai import device_files as df
+    from sandroid.core import watch_pull
+
+    device.files[PREFS] = "<map />\n"
+    heard: list[tuple[str, object]] = []
+
+    def listener(path, outcome):
+        heard.append((path, outcome))
+
+    watchlist_store.subscribe_pulls(listener)
+    try:
+        monitor_control.get_file_diff(PREFS)
+    finally:
+        watchlist_store.unsubscribe_pulls(listener)
+
+    assert df.tool_read_at(PREFS, serial=SERIAL)
+    assert df.is_own_read_process("sha256sum")
+    ((path, outcome),) = heard
+    assert path == PREFS
+    assert outcome.kind == watch_pull.KIND_VERSION
+    assert (outcome.trigger, outcome.actor, outcome.serial) == ("ai", "ai", SERIAL)
+
+
+def test_get_file_diff_pulls_sqlite_companions(device, monkeypatch):
+    device.files[DB] = "SQLite format 3"
+    device.files[DB + "-wal"] = "wal"
     monkeypatch.setattr(file_extraction_service, "is_sqlite_file", lambda p: True)
 
     from sandroid.core import adb_utils
 
     quiet: list[int] = []
-    pull = fx.pull_file
+    pull = device.pull_file
 
     def _pull(remote_path, local_path):
         quiet.append(getattr(adb_utils._quiet, "depth", 0))
         return pull(remote_path, local_path)
 
-    fx.pull_file = _pull
+    device.pull_file = _pull
 
-    monitor_control.get_file_diff("/data/data/com.example/app.db")
+    monitor_control.get_file_diff(DB)
 
-    remote_paths = [call[0] for call in fx.pull_calls]
-    assert remote_paths == [
-        "/data/data/com.example/app.db",
-        "/data/data/com.example/app.db-wal",
-        "/data/data/com.example/app.db-journal",
-    ]
+    assert [p for p, _s in device.pulls] == [DB, DB + "-wal", DB + "-journal"]
     # e2e3 bug 10: a missing companion is no WARNING (quiet adb), the main
     # file's pull still warns.
     assert quiet == [0, 1, 1]
+    (version,) = watchlist_store.version_dirs(DB)
+    record = watchlist_store.version_record(version)
+    assert record["set"]["members"] == ["app.db", "app.db-wal"]
 
 
 def test_get_file_diff_asks_for_approval():
