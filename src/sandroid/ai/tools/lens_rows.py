@@ -9,7 +9,10 @@ Network and Files lenses show) and without a device resource:
 * ``classify_rows`` -- judgement queries ("personal data"): the batched model
   classifier of :mod:`sandroid.ai.row_classifier`, run through the chat
   session's client (non-reserved gateway slots), rows lighting up per batch.
-* ``highlight_rows`` / ``clear_highlights`` -- manual set edits.
+* ``highlight_rows`` / ``clear_highlights`` -- manual set edits;
+  ``highlight_rows`` also marks places *inside* Network rows (``marks``:
+  headers, query parameters, JSON / form fields, text; see
+  :mod:`sandroid.services.content_marks`).
 * ``get_rows`` (deferred) -- compact digests for spot checks.
 
 ``classify_rows``, ``highlight_rows`` and ``clear_highlights`` (and
@@ -74,6 +77,17 @@ MAX_KEYS_ARG = 2000
 MAX_HIGHLIGHT_KEYS = 500
 MAX_GET_KEYS = 20
 MAX_GET_LIMIT = 50
+#: Content marks per ``highlight_rows`` call.
+MAX_MARKS_ARG = 500
+#: Unresolved marks listed in a result (the rest are counted).
+MAX_UNRESOLVED = 50
+#: Marks listed per row by ``get_rows``.
+MAX_ROW_MARKS = 30
+#: Why a Files mark is refused in this version.
+FILES_MARKS_LATER = (
+    "file marks arrive in a later version; mark Network rows, or highlight "
+    "the Files rows without marks"
+)
 #: Sampled reasons in a ``classify_rows`` result.
 MAX_SAMPLES = 12
 #: Verdicts in a ``classify_rows`` result (the set keeps all matches).
@@ -169,6 +183,54 @@ _SHORT_PROP = {
 _REGEX_PROP = {
     "type": "boolean",
     "description": "Alias of where.regex (text/*_contains as regular expressions).",
+}
+
+_MARK_ITEM = {
+    "type": "object",
+    "description": "One place in the row plus why.",
+    "properties": {
+        "part": {
+            "type": "string",
+            "enum": ["url", "query", "header", "body"],
+            "description": "Where in the flow.",
+        },
+        "side": {
+            "type": "string",
+            "enum": ["request", "response"],
+            "description": "header / body: which side.",
+        },
+        "name": {
+            "type": "string",
+            "description": "query parameter or header name.",
+        },
+        "index": {
+            "type": "integer",
+            "description": "Which one of repeated names (0 = first; omit: all).",
+        },
+        "json": {
+            "type": "string",
+            "description": (
+                'body: JSON path ($.user.email, $.items[0].id, $["a-b"], [*]).'
+            ),
+        },
+        "form": {"type": "string", "description": "body: form field name."},
+        "text": {
+            "type": "string",
+            "description": "body: literal text, 3-200 characters.",
+        },
+        "reason": {"type": "string", "description": "Why, a few words."},
+    },
+    "required": ["part"],
+}
+
+_MARKS_PROP = {
+    "type": "object",
+    "description": (
+        "Network only: {row key: [place, ...]} (<=500 places a call). Read the "
+        "flow first (get_flow_detail / get_rows) and name the structure "
+        "(header, JSON path) rather than text."
+    ),
+    "additionalProperties": {"type": "array", "items": _MARK_ITEM},
 }
 
 _HID_PROP = {
@@ -2445,7 +2507,9 @@ def classify_rows(
         "set between highlight and filter (mode). Without highlight_id it "
         "creates a set (label, short and keys; short = 1-3 words for the lens "
         "column). Keys the lens does not have are returned, not stored. For "
-        "many rows use find_rows/classify_rows with apply instead."
+        "many rows use find_rows/classify_rows with apply instead. marks "
+        "colour places inside Network rows (a header, query parameter, JSON "
+        "or form field, text) in the Inspector; a marked row joins the set."
     ),
     parameters={
         "type": "object",
@@ -2477,6 +2541,16 @@ def classify_rows(
                 "description": "What to do with keys (default add).",
                 "default": "add",
             },
+            "marks": _MARKS_PROP,
+            "mark_action": {
+                "type": "string",
+                "enum": ["add", "remove", "replace"],
+                "description": (
+                    "What to do with marks (default add; replace = the set's "
+                    "marks become exactly these; remove needs highlight_id)."
+                ),
+                "default": "add",
+            },
         },
         "required": ["lens"],
     },
@@ -2492,12 +2566,17 @@ def highlight_rows(
     highlight_id: str | None = None,
     action: str = "add",
     short: str | None = None,
+    marks: dict | None = None,
+    mark_action: str = "add",
 ) -> dict[str, Any]:
     """Manual highlight edits; see the tool description."""
     _require_orchestrator("highlight_rows")
     lens = _check_lens(lens)
     if action not in ("add", "remove", "replace"):
         raise _invalid("action must be add, remove or replace")
+    if mark_action not in ("add", "remove", "replace"):
+        raise _invalid("mark_action must be add, remove or replace")
+    mark_req = _parse_marks(lens, marks, action, mark_action, highlight_id)
     if mode not in (None, "highlight", "filter"):
         raise _invalid("mode must be highlight or filter")
     key_list = [normalize_key(lens, k) for k in _as_list(keys) if str(k).strip()]
@@ -2521,7 +2600,7 @@ def highlight_rows(
     store = _store()
     gen = store.generation
     existing = _existing_set(store, lens, highlight_id) if highlight_id else None
-    if existing is None and not key_list:
+    if existing is None and not key_list and not mark_req.wanted:
         raise _invalid("give keys (and a label) to create a highlight set")
 
     unknown: list[str] = []
@@ -2530,12 +2609,17 @@ def highlight_rows(
     if action == "remove" and existing is not None:
         known = [k for k in key_list if k in existing.reasons]
         unknown = [k for k in key_list if k not in existing.reasons]
-    elif key_list:
+    elif key_list or mark_req.needs_rows:
         rows, _source = collect_rows(lens)
         by_key = {r["key"]: r for r in rows}
         known = [k for k in key_list if k in by_key]
         unknown = [k for k in key_list if k not in by_key]
+    # Resolve the marks outside the store lock (flow details are file reads).
+    mark_req.resolve(by_key)
     applied = {k: reason_map.get(k) or "picked by the assistant" for k in known}
+    if existing is None:
+        for key, reason in mark_req.row_reasons().items():
+            applied.setdefault(key, reason_map.get(key) or reason)
     if action in ("remove", "replace") and not known:
         where_ = f"set {highlight_id}" if action == "remove" else "the lens"
         raise _invalid(
@@ -2549,10 +2633,11 @@ def highlight_rows(
     note: str | None = None
     dropped = 0
     set_id: str | None
+    mark_out: dict[str, int] = {}
     try:
         if existing is None:
             if not applied:
-                return {
+                result = {
                     "highlight_id": None,
                     "applied": 0,
                     "unknown_keys": unknown[:MAX_RETURNED_KEYS],
@@ -2561,6 +2646,9 @@ def highlight_rows(
                     "hidden_by_lens_filters": 0,
                     "note": "none of the keys is a row of the lens; nothing created",
                 }
+                if mark_req.wanted:
+                    result["marks"] = mark_req.summary({})
+                return result
             set_id = _create_set(
                 store,
                 lens,
@@ -2593,6 +2681,16 @@ def highlight_rows(
                 store.set_filter(lens, set_id, generation=gen)
             elif mode == "highlight" and store.filter_set(lens) == set_id:
                 store.set_filter(lens, None, generation=gen)
+        if mark_req.wanted and set_id is not None:
+            mark_out = store.apply_marks(
+                set_id,
+                mark_req.stored,
+                action=mark_action,
+                reasons=reason_map,
+                generation=gen,
+            )
+            current = store.get(set_id)
+            total = current.count if current is not None else total
     except HighlightError as exc:
         if store.generation == gen and (
             existing is None or store.get(existing.id) is not None
@@ -2616,6 +2714,8 @@ def highlight_rows(
         "unknown_count": len(unknown),
         "hidden_by_lens_filters": hidden,
     }
+    if mark_req.wanted:
+        result["marks"] = mark_req.summary(mark_out)
     if dropped:
         result["truncated_by_cap"] = dropped
         result["summary"] = (
@@ -2627,9 +2727,153 @@ def highlight_rows(
         return result
     _audit(
         f"highlight_rows {result['action']} {set_id}: {result['applied']} row(s)",
-        {"lens": lens, "set": set_id, "action": result["action"], "total": total},
+        {
+            "lens": lens,
+            "set": set_id,
+            "action": result["action"],
+            "total": total,
+            "marks": mark_out.get("applied", 0),
+        },
     )
     return result
+
+
+class _MarkRequest:
+    """The ``marks`` of one ``highlight_rows`` call: parsed, then resolved."""
+
+    def __init__(self, mark_action: str) -> None:
+        self.action = mark_action
+        #: Marks were given (or a replace / remove of marks was asked for).
+        self.wanted = False
+        #: key -> [(anchor, reason)] (canonical, not yet resolved).
+        self.places: dict[str, list[tuple[dict, str]]] = {}
+        #: key -> stored marks (resolved; for remove: anchors).
+        self.stored: dict[str, list[dict]] = {}
+        self.unresolved: list[dict[str, Any]] = []
+        self.unresolved_count = 0
+        self.masked = False
+
+    @property
+    def needs_rows(self) -> bool:
+        return bool(self.places) and self.action != "remove"
+
+    def fail(self, key: str, where: str, why: str, has: Any = ()) -> None:
+        self.unresolved_count += 1
+        if len(self.unresolved) < MAX_UNRESOLVED:
+            item: dict[str, Any] = {"key": key, "where": where, "why": why}
+            if has:
+                item["has"] = list(has)[:20]
+            self.unresolved.append(item)
+
+    def row_reasons(self) -> dict[str, str]:
+        """Rows the resolved marks add, with the first mark's reason."""
+        if self.action == "remove":
+            return {}
+        return {
+            key: next((m["reason"] for m in marks if m.get("reason")), "")
+            or "marked by the assistant"
+            for key, marks in self.stored.items()
+        }
+
+    def resolve(self, by_key: Mapping[str, dict]) -> None:
+        """Resolve every place against its flow (outside the store lock)."""
+        from sandroid.services import content_marks as cm
+
+        if self.action == "remove":
+            for key, items in self.places.items():
+                self.stored[key] = [anchor for anchor, _r in items]
+            return
+        if not self.places:
+            return
+        details = _Details(masked=self.masked)
+        now = time.time()
+        for key, items in self.places.items():
+            row = by_key.get(key)
+            for anchor, reason in items:
+                where = cm.mark_words(anchor)
+                if row is None:
+                    self.fail(key, where, "not a row of the lens")
+                    continue
+                ok, found, why, has = cm.resolve_network(
+                    anchor, details.flow(row), row, self.masked
+                )
+                if not ok:
+                    self.fail(key, where, why, has)
+                    continue
+                self.stored.setdefault(key, []).append(
+                    cm.make_mark(
+                        anchor,
+                        reason or "marked by the assistant",
+                        found=found,
+                        at=now,
+                    )
+                )
+
+    def summary(self, out: Mapping[str, int]) -> dict[str, Any]:
+        return {
+            "applied": int(out.get("applied", 0)),
+            "removed": int(out.get("removed", 0)),
+            "rows": int(out.get("rows", 0)),
+            "capped": int(out.get("capped", 0)),
+            "unresolved": self.unresolved,
+            "unresolved_count": self.unresolved_count,
+        }
+
+
+def _parse_marks(
+    lens: str,
+    marks: Any,
+    action: str,
+    mark_action: str,
+    highlight_id: str | None,
+) -> _MarkRequest:
+    """Validate ``marks`` (shape, grammar, limits) into a :class:`_MarkRequest`."""
+    from sandroid.ai import row_classifier as rc
+    from sandroid.services import content_marks as cm
+
+    req = _MarkRequest(mark_action)
+    if marks is not None and not isinstance(marks, dict):
+        raise _invalid("marks must be an object {row key: [place, ...]}")
+    if marks is None and mark_action == "add":
+        return req
+    if lens == "files":
+        raise _invalid(FILES_MARKS_LATER)
+    if action == "remove" and marks:
+        raise _invalid(
+            "action=remove removes rows and takes no marks",
+            hint="To remove marks pass mark_action='remove' (action add).",
+        )
+    if mark_action in ("remove", "replace") and not highlight_id:
+        raise _invalid(
+            f"mark_action={mark_action} needs highlight_id (the set to change)"
+        )
+    if mark_action == "remove" and not marks:
+        raise _invalid("mark_action=remove needs marks (the places to unmark)")
+    req.wanted = True
+    req.masked = rc.mask_enabled()
+    count = 0
+    for raw_key, items in dict(marks or {}).items():
+        key = normalize_key(lens, raw_key)
+        if not key:
+            continue
+        for item in items if isinstance(items, list | tuple) else [items]:
+            count += 1
+            if count > MAX_MARKS_ARG:
+                raise _invalid(
+                    f"at most {MAX_MARKS_ARG} marks per call",
+                    hint="Split the marks over several calls.",
+                )
+            try:
+                place, reason = cm.split_place(item)
+                if cm.is_files_place(place):
+                    raise cm.MarkError(FILES_MARKS_LATER)
+                anchor = cm.canonical_network_anchor(place)
+            except cm.MarkError as exc:
+                part = item.get("part") if isinstance(item, Mapping) else None
+                req.fail(key, str(part or "place"), str(exc))
+                continue
+            req.places.setdefault(key, []).append((anchor, reason))
+    return req
 
 
 @sandroid_tool(
@@ -2733,6 +2977,21 @@ def clear_highlights(
     risk=RiskTier.READ_ONLY,
     category="lens_rows",
 )
+def _row_marks(item: dict[str, Any], lens: str, key: str) -> None:
+    """``marks`` (set, where, reason; at most 30) of one ``get_rows`` row."""
+    from sandroid.services.content_marks import mark_words
+
+    placed = _store().marks_for(lens, key)
+    if not placed:
+        return
+    item["marks"] = [
+        {"highlight_id": m.group, "where": mark_words(m.anchor), "reason": m.reason}
+        for m in placed[:MAX_ROW_MARKS]
+    ]
+    if len(placed) > MAX_ROW_MARKS:
+        item["marks_more"] = len(placed) - MAX_ROW_MARKS
+
+
 def get_rows(
     lens: str,
     keys: list[str] | None = None,
@@ -2797,6 +3056,7 @@ def get_rows(
         hl = _store().lookup(lens, row["key"])
         if hl:
             item["highlights"] = [e[0] for e in hl]
+        _row_marks(item, lens, row["key"])
         out.append(item)
     hidden = sum(1 for r in got.rows if not r.get("shown"))
     result: dict[str, Any] = {

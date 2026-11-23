@@ -798,9 +798,8 @@ def test_classify_rows_reports_rows_it_could_not_judge(
     assert result["skipped"] == {"errors": 1, "not_reached": 0, "unknown_ids": 0}
     assert result["partial"] is True
     assert result["backend_error"] == "HTTP 500 boom"
-    assert (
-        "1 rows could not be judged (backend error: HTTP 500 boom)"
-        in (result["summary"])
+    assert "1 rows could not be judged (backend error: HTTP 500 boom)" in (
+        result["summary"]
     )
     hs = store.get(result["highlight_id"])
     assert hs.complete is False
@@ -1776,3 +1775,155 @@ def test_mask_on_row_line_is_mains_reduced_summary_unmasked():
     assert line == rc.network_summary(row, reduce=True)
     assert "token=abcdef" not in line
     assert lens_rows._row_line("network", row) == rc.network_summary(row)
+
+
+# -- content marks (highlight_rows marks / mark_action, get_rows) ----------------------------
+
+
+def test_highlight_rows_marks_create_a_set_and_resolve(store, flow_dir):
+    out = lens_rows.highlight_rows(
+        "network",
+        label="auth",
+        marks={
+            "a1": [
+                {
+                    "part": "header",
+                    "side": "request",
+                    "name": "Authorization",
+                    "reason": "bearer token",
+                },
+                {
+                    "part": "body",
+                    "side": "request",
+                    "json": "$.email",
+                    "reason": "e-mail",
+                },
+                {"part": "query", "name": "imei", "reason": "device id"},
+                {"part": "body", "side": "request", "json": "$.phone"},
+                {"part": "bogus"},
+            ],
+            "a3": [{"part": "body", "side": "request", "form": "pass"}],
+            "zz": [{"part": "url"}],
+        },
+    )
+    hid = out["highlight_id"]
+    assert hid
+    marks = out["marks"]
+    assert marks["applied"] == 4
+    assert marks["unresolved_count"] == 3
+    by_where = {u["where"]: u for u in marks["unresolved"]}
+    assert by_where["request body $.phone"]["has"] == ["email"]
+    assert "not a row" in by_where["URL"]["why"]
+    assert "part must be" in by_where["bogus"]["why"]
+    # Marked rows join the set, with the first mark's reason.
+    assert store.get(hid).reasons == {
+        "a1": "bearer token",
+        "a3": "marked by the assistant",
+    }
+    placed = store.marks_for("network", "a1")
+    assert [m.anchor["part"] for m in placed] == ["header", "body", "query"]
+    assert placed[0].anchor["name"] == "authorization"
+
+
+def test_highlight_rows_mark_actions(store, flow_dir):
+    hid = lens_rows.highlight_rows(
+        "network",
+        label="auth",
+        marks={"a1": [{"part": "url"}, {"part": "query", "name": "imei"}]},
+    )["highlight_id"]
+    removed = lens_rows.highlight_rows(
+        "network",
+        highlight_id=hid,
+        mark_action="remove",
+        marks={"a1": [{"part": "url"}]},
+    )
+    assert removed["marks"]["removed"] == 1
+    assert [m.anchor["part"] for m in store.marks_for("network", "a1")] == ["query"]
+    replaced = lens_rows.highlight_rows(
+        "network",
+        highlight_id=hid,
+        mark_action="replace",
+        marks={"a3": [{"part": "header", "side": "request", "name": "content-type"}]},
+    )
+    assert replaced["marks"]["removed"] == 1
+    assert replaced["marks"]["applied"] == 1
+    assert store.marks_for("network", "a1") == ()
+    assert replaced["total"] == 2  # a3 joined the set
+    with pytest.raises(ToolError, match="takes no marks"):
+        lens_rows.highlight_rows(
+            "network",
+            keys=["a1"],
+            highlight_id=hid,
+            action="remove",
+            marks={"a1": [{"part": "url"}]},
+        )
+    with pytest.raises(ToolError, match="needs highlight_id"):
+        lens_rows.highlight_rows(
+            "network", mark_action="remove", marks={"a1": [{"part": "url"}]}
+        )
+    with pytest.raises(ToolError, match="mark_action"):
+        lens_rows.highlight_rows("network", highlight_id=hid, mark_action="x")
+
+
+def test_highlight_rows_refuses_file_marks(store, flow_dir):
+    with pytest.raises(ToolError, match="file marks arrive in a later version"):
+        lens_rows.highlight_rows(
+            "files", keys=["/sdcard/x"], marks={"/sdcard/x": [{"key": "a"}]}
+        )
+    out = lens_rows.highlight_rows(
+        "network", label="x", marks={"a1": [{"table": "users"}]}
+    )
+    assert "later version" in out["marks"]["unresolved"][0]["why"]
+
+
+def test_highlight_rows_marks_limit_tls_binary_and_mask(store, flow_dir, monkeypatch):
+    with pytest.raises(ToolError, match="at most 500 marks"):
+        lens_rows.highlight_rows(
+            "network",
+            label="x",
+            marks={"a1": [{"part": "url"}] * (lens_rows.MAX_MARKS_ARG + 1)},
+        )
+    out = lens_rows.highlight_rows(
+        "network",
+        label="x",
+        marks={
+            rh.tls_row_key(flow_dir, "tls-4"): [
+                {"part": "header", "side": "request", "name": "x"}
+            ],
+            "a2": [{"part": "body", "side": "response", "text": "iVBOR"}],
+        },
+    )
+    whys = [u["why"] for u in out["marks"]["unresolved"]]
+    assert any("TLS" in w for w in whys)
+    assert any("binary" in w for w in whys)
+    monkeypatch.setattr("sandroid.ai.row_classifier.mask_enabled", lambda: True)
+    masked = lens_rows.highlight_rows(
+        "network",
+        label="y",
+        marks={"a1": [{"part": "body", "side": "request", "text": "alice@"}]},
+    )
+    assert masked["marks"]["applied"] == 0
+    assert "masked" in masked["marks"]["unresolved"][0]["why"]
+
+
+def test_get_rows_lists_marks(store, flow_dir):
+    lens_rows.highlight_rows(
+        "network",
+        label="auth",
+        marks={
+            "a1": [
+                {
+                    "part": "header",
+                    "side": "request",
+                    "name": "authorization",
+                    "reason": "token",
+                }
+            ]
+        },
+    )
+    rows = lens_rows.get_rows("network", keys=["a1", "a2"], include_content=False)
+    first = rows["rows"][0]
+    assert first["marks"] == [
+        {"highlight_id": "h1", "where": "header authorization", "reason": "token"}
+    ]
+    assert "marks" not in rows["rows"][1]
