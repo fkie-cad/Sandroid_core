@@ -19,7 +19,6 @@ from textual.widgets import ContentSwitcher, DataTable, OptionList, Static
 
 from sandroid.core.menu_controller import MenuController
 from sandroid.services import get_frida_session_service, get_ui_service
-from sandroid.tui.key_display import key_words
 from sandroid.tui.widgets import (
     ActivityLog,
     FilesPanel,
@@ -160,8 +159,8 @@ def focus_takes_text(widget: Widget | None) -> bool:
 def inspector_cols(width: int) -> int:
     """Width of the open Inspector in a window ``width`` columns wide.
 
-    Mirrors the ``#side-slot`` CSS: 40 % (at least 56) normally, 45 % below
-    :data:`NARROW_WIDTH`.
+    Mirrors the ``#side-slot`` CSS: 40 % of the window (at least 56)
+    normally, 45 % below :data:`NARROW_WIDTH`.
     """
     if width < NARROW_WIDTH:
         return int(width * 0.45)
@@ -251,7 +250,13 @@ def snap_chat_ratio(ratio: float) -> float:
 
 
 class _LeftCol(Vertical):
-    """``#left-col``: the lens above the chat dock; re-sizes the dock."""
+    """``#left-col``: the lens, the chat dock under it and the Inspector.
+
+    The Inspector (``#side-slot``) is a ``split: right`` child: it takes the
+    right-hand side at full height and the lens and the chat share the rest.
+    While the chat is wide (``-chat-wide``) the dock is ``split: bottom``
+    first, so it spans the Inspector's column too. Re-sizes the dock.
+    """
 
     def on_resize(self, _event) -> None:
         apply = getattr(self.screen, "_apply_chat_layout", None)
@@ -278,9 +283,33 @@ class ChatDock(Vertical):
 
     Holds the one ``ChatPanel`` (composed once, never unmounted). Dragging
     the top border resizes the split (snapping to the presets on release);
-    a double-click on it toggles max. All state lives on ``MainScreen``
-    (``chat_mode`` / ``chat_ratio``); this widget only forwards the mouse.
+    a double-click on it toggles max. Shift+Right / Shift+Left (while the
+    focus is in the dock, the input included) make the chat wide (under the
+    Inspector too) or narrow again. All state lives on ``MainScreen``
+    (``chat_mode`` / ``chat_ratio`` / ``chat_wide``); this widget only
+    forwards the mouse and those two keys.
     """
+
+    #: Priority: they win over the chat input's Shift+Arrow text selection
+    #: and the lens switching of ``_LensHost`` / ``MainScreen``. They are in
+    #: the binding chain only while the focus is inside the dock, so
+    #: elsewhere Shift+Left / Shift+Right keep switching lenses.
+    BINDINGS = [
+        Binding(
+            "shift+right",
+            "chat_wide(True)",
+            "Wide: the chat also under the Inspector",
+            show=False,
+            priority=True,
+        ),
+        Binding(
+            "shift+left",
+            "chat_wide(False)",
+            "Narrow: the chat beside the Inspector",
+            show=False,
+            priority=True,
+        ),
+    ]
 
     DEFAULT_CSS = """
     ChatDock {
@@ -335,6 +364,12 @@ class ChatDock(Vertical):
             self.screen.toggle_chat_max()
             event.stop()
 
+    def action_chat_wide(self, wide: bool) -> None:
+        """Shift+Right (wide) / Shift+Left (narrow); sticky, remembered."""
+        setter = getattr(self.screen, "set_chat_wide", None)
+        if setter is not None:
+            setter(bool(wide))
+
 
 class MainScreen(Screen):
     """Main screen: header, lens bar, lens + AI chat dock, Inspector slot.
@@ -342,7 +377,8 @@ class MainScreen(Screen):
     Global keys live on the app; this screen only adds the Shift+Arrow
     fallback while NOTHING has focus (normally ``_LensHost`` catches them),
     Enter → Inspector for lenses that implement ``inspect_selected`` and
-    Shift+Up/Down (chat size) while the chat is open.
+    Shift+Up/Down (chat size) while the chat is open. Shift+Left/Right
+    in the chat (wide / narrow) are ``ChatDock`` bindings.
     """
 
     BINDINGS = [
@@ -453,14 +489,14 @@ class MainScreen(Screen):
             return self.scope_run is not None
         if action == "inspector_key":
             content = self.inspector_content
-            if not (self.inspector_is_open and content is not None):
+            if not (self.inspector_is_shown and content is not None):
                 return False
             if not parameters or parameters[0] not in (content.keys or {}):
                 return False
             return not focus_takes_text(self.focused)
         if action in ("inspector_tab", "inspector_arrow"):
             content = self.inspector_content
-            if not (self.inspector_is_open and content and content.tabs):
+            if not (self.inspector_is_shown and content and content.tabs):
                 return False
             # A text input keeps ←/→ (caret) and [ / ] (typed characters);
             # so does the focused device screen (keys go to the phone).
@@ -567,15 +603,28 @@ class MainScreen(Screen):
     MainScreen #left-col.-chat-max > #chat-dock {
         height: 1fr;
     }
+    /* The Inspector: the right-hand side of #left-col at full height (the
+       lens and a narrow chat share the rest). Widths in vw (of the window,
+       not of #left-col): inspector_cols() and _fit_device_col rely on it. */
     MainScreen #side-slot {
         display: none;
-        width: 40%;
+        split: right;
+        width: 40vw;
         min-width: 56;
         height: 1fr;
     }
     MainScreen.-narrow #side-slot {
-        width: 45%;
+        width: 45vw;
         min-width: 0;
+    }
+    /* Wide chat (Shift+Right in the chat): the dock is split off the bottom
+       before the Inspector, so it spans the lens and the Inspector. */
+    MainScreen #left-col.-chat-wide > #chat-dock {
+        split: bottom;
+    }
+    /* Max + wide: the chat covers the lens and the Inspector. */
+    MainScreen #left-col.-chat-wide-max > #side-slot {
+        display: none;
     }
     MainScreen #side-slot.-open {
         display: block;
@@ -640,6 +689,12 @@ class MainScreen(Screen):
         self._chat_mode = "closed"
         self._chat_ratio = CHAT_DEFAULT_RATIO
         self._chat_max_pref = False
+        # Wide chat (Shift+Right in the chat): a sticky, remembered choice;
+        # it shows only while the chat and the Inspector are both open.
+        self._chat_wide = False
+        # Whether the Inspector was shown at the last _apply_chat_layout
+        # (max + wide hides it; the device column re-fits on a change).
+        self._inspector_was_shown = False
         self._chat_opened_once = False
         # Rows of the dock while its border is dragged (None: no drag).
         self._chat_drag_rows: int | None = None
@@ -686,8 +741,10 @@ class MainScreen(Screen):
                 # the dock's classes / height change (see _apply_chat_layout).
                 with ChatDock(id="chat-dock"):
                     yield self._make_chat_panel()
-            with Vertical(id="side-slot"):
-                yield Inspector(id="inspector")
+                # The Inspector: split off the right of #left-col (after the
+                # dock, so a wide chat's bottom split comes first).
+                with Vertical(id="side-slot"):
+                    yield Inspector(id="inspector")
             # Empty until the first Ctrl+G (see open_device).
             yield _DeviceCol(id="device-col")
         yield LogTicker(id="log-ticker")
@@ -1137,6 +1194,7 @@ class MainScreen(Screen):
         slot.set_class(mode is not None, "-open")
         slot.set_class(mode == "inspector", "-inspector")
         self.refresh_bindings()
+        self._apply_chat_layout()
         self._fit_device_col()
 
     @property
@@ -1146,7 +1204,15 @@ class MainScreen(Screen):
 
     @property
     def inspector_is_open(self) -> bool:
+        """The Inspector is open (it may be hidden: see ``inspector_is_shown``)."""
         return self._side_mode == "inspector"
+
+    @property
+    def inspector_is_shown(self) -> bool:
+        """The Inspector is open and visible (a max + wide chat hides it)."""
+        return self.inspector_is_open and not (
+            self.chat_is_wide and self.chat_is_maximized
+        )
 
     @property
     def inspector_content(self) -> InspectorContent | None:
@@ -1157,21 +1223,37 @@ class MainScreen(Screen):
             return None
 
     def open_inspector(self, content: InspectorContent) -> None:
-        """Show ``content`` in the right-hand Inspector (the chat stays open)."""
+        """Show ``content`` in the right-hand Inspector (the chat stays open).
+
+        A chosen max of a wide chat (which covers the Inspector) goes back
+        to the split, so the Inspector is visible.
+        """
+        if not self._show_inspector(content):
+            return
+        if self.chat_is_wide and self._chat_mode == "max":
+            self._chat_mode = "split"
+            self._apply_chat_layout()
+
+    def _show_inspector(self, content: InspectorContent) -> bool:
+        """Put ``content`` into the Inspector and open it; False: no Inspector."""
         try:
             inspector = self.query_one("#inspector", Inspector)
         except Exception:
-            return
+            return False
         if content.lens is None:
             content.lens = self.active_lens
         inspector.show(content)
         if self._side_mode != "inspector":
             self._set_side_mode("inspector")
+        return True
 
     def update_inspector(self, content: InspectorContent) -> None:
-        """Replace the Inspector content in place -- only if it is open."""
+        """Replace the Inspector content in place -- only if it is open.
+
+        A hidden Inspector (max + wide chat) stays hidden.
+        """
         if self.inspector_is_open:
-            self.open_inspector(content)
+            self._show_inspector(content)
 
     def close_inspector(self) -> None:
         """Close the Inspector (no-op if it is not open)."""
@@ -1295,7 +1377,8 @@ class MainScreen(Screen):
             ):
                 return True
             return False
-        if self._side_mode is not None:
+        if self.inspector_is_shown:
+            # A hidden Inspector (max + wide chat) is skipped.
             self.close_side_slot()
             return True
         if self.log_drawer_is_open:
@@ -1370,6 +1453,16 @@ class MainScreen(Screen):
         return self._chat_mode != "closed"
 
     @property
+    def chat_wide(self) -> bool:
+        """The wide choice (Shift+Right in the chat), shown or not."""
+        return self._chat_wide
+
+    @property
+    def chat_is_wide(self) -> bool:
+        """The chat is shown wide: open, wide and an Inspector is open."""
+        return self.chat_is_open and self._chat_wide and self.inspector_is_open
+
+    @property
     def chat_is_maximized(self) -> bool:
         """The dock fills the left column (chosen max or a short window)."""
         if not self.chat_is_open:
@@ -1398,15 +1491,25 @@ class MainScreen(Screen):
         )
 
     def _apply_chat_layout(self) -> None:
-        """Sync the dock's classes, height and subtitle to the chat state."""
+        """Sync the dock's classes, height and subtitle to the chat state.
+
+        Wide (``-chat-wide``): the dock spans the Inspector's column too.
+        Max + wide (``-chat-wide-max``): the chat covers the lens and the
+        Inspector; a focus inside the hidden Inspector moves to the chat.
+        The device column re-fits when the Inspector shows or hides.
+        """
         col, dock = self._left_col(), self._chat_dock()
         if col is None or dock is None:
             return
         is_open = self.chat_is_open
         maxed = self.chat_is_maximized
+        wide = self.chat_is_wide
         col.set_class(is_open, "-chat")
         col.set_class(maxed, "-chat-max")
+        col.set_class(wide and not maxed, "-chat-wide")
+        col.set_class(wide and maxed, "-chat-wide-max")
         self.set_class(is_open, "-chat-open")
+        self._sync_inspector_shown()
         if not is_open:
             return
         if maxed:
@@ -1417,18 +1520,42 @@ class MainScreen(Screen):
             if rows is None:
                 rows = chat_rows(col.size.height, self._chat_ratio)
             dock.styles.height = rows
-        dock.border_subtitle = self._chat_subtitle()
+        dock.border_subtitle = self._chat_drag_hint()
 
-    def _chat_subtitle(self) -> str:
-        if self._chat_drag_rows is not None:
-            col = self._left_col()
-            height = max(1, col.size.height if col is not None else 1)
-            return f"{round(100 * self._chat_drag_rows / height)}% · release to snap"
-        if self._chat_mode == "max":
-            return key_words("max · ⇧↓ restore · Ctrl+Y close")
-        if self._chat_too_short():
-            return key_words("small window · ^Y close")
-        return key_words(f"{round(self._chat_ratio * 100)}% · ⇧↑/↓ size · ^Y close")
+    def _sync_inspector_shown(self) -> None:
+        """After the Inspector showed / hid: focus, key bindings, device column."""
+        shown = self.inspector_is_shown
+        if shown == self._inspector_was_shown:
+            return
+        self._inspector_was_shown = shown
+        if self.inspector_is_open and not shown:
+            slot, focused = self._side_slot(), self.focused
+            if focused is not None and slot is not None and slot in focused.ancestors:
+                self._focus_chat_input()
+        self.refresh_bindings()
+        self._fit_device_col()
+
+    def _chat_drag_hint(self) -> str:
+        """The dock's bottom line: ``NN% · release to snap`` while dragging."""
+        if self._chat_drag_rows is None:
+            return ""
+        col = self._left_col()
+        height = max(1, col.size.height if col is not None else 1)
+        return f"{round(100 * self._chat_drag_rows / height)}% · release to snap"
+
+    def set_chat_wide(self, wide: bool) -> None:
+        """Shift+Right (wide) / Shift+Left (narrow) in the chat.
+
+        Sticky and remembered: wide shows while the chat and the Inspector
+        are both open. Without an Inspector nothing visible changes (and
+        nothing is said); the choice applies when one opens.
+        """
+        wide = bool(wide)
+        if wide == self._chat_wide:
+            return
+        self._chat_wide = wide
+        self._apply_chat_layout()
+        self._persist_chat_dock()
 
     def open_chat(self, focus: bool = True, *, split: bool = False) -> None:
         """Open the chat dock (max if that was the last choice).
@@ -1611,27 +1738,34 @@ class MainScreen(Screen):
         if not isinstance(prefs, dict):
             try:
                 cfg = self.app.sandroid_config.tui.chat_dock
-                prefs = {"ratio": cfg.ratio, "maximized": cfg.maximized}
+                prefs = {
+                    "ratio": cfg.ratio,
+                    "maximized": cfg.maximized,
+                    "wide": cfg.wide,
+                }
             except Exception:
                 return
         try:
             self._chat_ratio = snap_chat_ratio(float(prefs.get("ratio", 0.5)))
             self._chat_max_pref = bool(prefs.get("maximized", False))
+            self._chat_wide = bool(prefs.get("wide", False))
         except Exception:
             logger.debug("bad chat dock state", exc_info=True)
 
     def _persist_chat_dock(self) -> None:
-        """Remember the dock size (off the UI thread)."""
-        ratio, maximized = self._chat_ratio, self._chat_mode == "max"
-        self._chat_max_pref = maximized
+        """Remember the dock size and the wide choice (off the UI thread)."""
+        if self.chat_is_open:
+            self._chat_max_pref = self._chat_mode == "max"
+        ratio, maximized = self._chat_ratio, self._chat_max_pref
+        wide = self._chat_wide
         self.run_worker(
-            lambda: self._write_chat_dock_prefs(ratio, maximized),
+            lambda: self._write_chat_dock_prefs(ratio, maximized, wide),
             thread=True,
             group="chat-dock-prefs",
             exit_on_error=False,
         )
 
-    def _write_chat_dock_prefs(self, ratio: float, maximized: bool) -> None:
+    def _write_chat_dock_prefs(self, ratio: float, maximized: bool, wide: bool) -> None:
         """Save the dock size to the UI-state file (runs on a worker thread).
 
         Never through the config loader: that path rewrote a config file
@@ -1640,7 +1774,9 @@ class MainScreen(Screen):
         try:
             from sandroid.config.ui_state import update_ui_state
 
-            update_ui_state("chat_dock", {"ratio": ratio, "maximized": maximized})
+            update_ui_state(
+                "chat_dock", {"ratio": ratio, "maximized": maximized, "wide": wide}
+            )
         except Exception as exc:
             logger.warning(f"Could not save the chat dock size: {exc}")
 
@@ -1849,16 +1985,18 @@ class MainScreen(Screen):
             widget.preferred_cols(max(2, height - DEVICE_CHROME_ROWS))
             + DEVICE_CHROME_COLS
         )
-        beside = inspector_cols(width) if self.inspector_is_open else 0
+        # A hidden Inspector (max + wide chat) takes no room.
+        shown = self.inspector_is_shown
+        beside = inspector_cols(width) if shown else 0
         limit = min(width - beside - LENS_MIN_COLS, int(width * DEVICE_MAX_SHARE))
         cols = min(want, limit)
         if want > limit and limit - DEVICE_CHROME_COLS < DEVICE_MIN_COLS:
-            if self.inspector_is_open and self._inspector_seq < self._device_seq:
+            if shown and self._inspector_seq < self._device_seq:
                 self._log_to_activity(
                     "Inspector closed: not enough room beside the device screen."
                 )
                 self.close_side_slot()  # re-fits through _set_side_mode
-            elif self.inspector_is_open:
+            elif shown:
                 self._log_to_activity(
                     "Device screen closed: not enough room beside the Inspector."
                 )

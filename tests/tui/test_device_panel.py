@@ -755,7 +755,7 @@ async def test_inspector_and_device_side_by_side_keep_the_lens(fake) -> None:
         col, slot, left = (
             _col(ms),
             ms.query_one("#side-slot"),
-            ms.query_one("#left-col"),
+            ms.query_one("#lens-host"),
         )
         assert ms.inspector_is_open
         assert ms.device_is_open
@@ -777,7 +777,7 @@ async def test_narrow_window_shrinks_the_phone_then_a_column_yields(
         ms.open_inspector(InspectorContent(title="t", tabs=TABS))
         await settle(pilot)
         await _open(pilot, ms)
-        col, left = _col(ms), ms.query_one("#left-col")
+        col, left = _col(ms), ms.query_one("#lens-host")
         limit = 120 - inspector_cols(120) - LENS_MIN_COLS
         assert _want(ms) > limit  # the phone would like more ...
         assert col.outer_size.width == limit  # ... and shrinks
@@ -790,7 +790,7 @@ async def test_narrow_window_shrinks_the_phone_then_a_column_yields(
         await until(pilot, lambda: not ms.inspector_is_open)
         assert ms.device_is_open
         await until(pilot, lambda: col.outer_size.width == min(_want(ms), 60))
-        assert ms.query_one("#left-col").outer_size.width >= LENS_MIN_COLS
+        assert ms.query_one("#lens-host").outer_size.width >= LENS_MIN_COLS
 
         # Opening the Inspector now closes the device column instead.
         ms.open_inspector(InspectorContent(title="t", tabs=TABS))
@@ -798,6 +798,50 @@ async def test_narrow_window_shrinks_the_phone_then_a_column_yields(
         assert ms.inspector_is_open
         assert not ms.device_is_open
         assert 100 - inspector_cols(100) - LENS_MIN_COLS - 2 < DEVICE_MIN_COLS
+
+
+async def test_max_wide_chat_hides_the_inspector_and_the_phone_refits(
+    fake, monkeypatch
+) -> None:
+    """Max + wide chat: the hidden Inspector takes no room beside the phone;
+    when it shows again the column re-fits (or, too narrow, one yields).
+    """
+    monkeypatch.setattr(MainScreen, "device_cell_px", (5.0, 16.0))  # wide phone
+    app = _app()
+    async with app.run_test(size=(120, 40)) as pilot:
+        ms = await boot(app, pilot)
+        ms.open_inspector(InspectorContent(title="t", tabs=TABS))
+        await settle(pilot)
+        await _open(pilot, ms)
+        col = _col(ms)
+        limit = 120 - inspector_cols(120) - LENS_MIN_COLS
+        assert col.outer_size.width == limit
+        ms.open_chat()
+        ms.set_chat_wide(True)
+        ms.toggle_chat_max()
+        await settle(pilot)
+        assert not ms.inspector_is_shown
+        assert ms.inspector_is_open
+        free = min(_want(ms), 120 - LENS_MIN_COLS, int(120 * 0.6))
+        await until(pilot, lambda: col.outer_size.width == free)
+        assert free > limit
+        assert ms.query_one("#chat-dock").outer_size.width == 120 - free
+        ms.toggle_chat_max()  # split again: the Inspector shows
+        await settle(pilot)
+        assert ms.inspector_is_shown
+        await until(pilot, lambda: col.outer_size.width == limit)
+
+        # Too narrow for both: hidden, the Inspector does not count; shown
+        # again, the one opened earlier (the Inspector) yields.
+        ms.toggle_chat_max()
+        await settle(pilot)
+        await pilot.resize_terminal(100, 40)
+        await settle(pilot)
+        assert ms.inspector_is_open
+        assert ms.device_is_open
+        ms.toggle_chat_max()
+        await until(pilot, lambda: not ms.inspector_is_open)
+        assert ms.device_is_open
 
 
 async def test_column_refits_when_the_log_drawer_opens(fake) -> None:

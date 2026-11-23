@@ -918,6 +918,11 @@ class ChatDockConfig(BaseModel):
         default=False,
         description="Open the chat maximized (lens hidden).",
     )
+    wide: bool = Field(
+        default=False,
+        description="Wide chat: while an Inspector is open the chat spans its "
+        "column too (Shift+Right / Shift+Left in the chat).",
+    )
 
     @field_validator("ratio")
     @classmethod
@@ -1101,7 +1106,8 @@ class TUIConfig(BaseModel):
     )
     chat_dock: ChatDockConfig = Field(
         default_factory=ChatDockConfig,
-        description="AI chat dock size (Shift+Up/Down or drag its top border).",
+        description="AI chat dock size (Shift+Up/Down or drag its top border) "
+        "and width (Shift+Right / Shift+Left in the chat: wide / narrow).",
     )
     device_screen: DeviceScreenConfig = Field(
         default_factory=DeviceScreenConfig,

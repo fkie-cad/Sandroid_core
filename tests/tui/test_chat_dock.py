@@ -38,11 +38,11 @@ def _private_config_home(tmp_path, monkeypatch):
 @pytest.fixture
 def saved(monkeypatch):
     """Record ``tui.chat_dock`` writes instead of touching the config file."""
-    calls: list[tuple[float, bool]] = []
+    calls: list[tuple[float, bool, bool]] = []
     monkeypatch.setattr(
         MainScreen,
         "_write_chat_dock_prefs",
-        lambda self, ratio, maximized: calls.append((ratio, maximized)),
+        lambda self, ratio, maximized, wide: calls.append((ratio, maximized, wide)),
     )
     return calls
 
@@ -103,6 +103,7 @@ def test_config_snaps_the_saved_ratio() -> None:
 
     assert TUIConfig().chat_dock.ratio == 0.5
     assert TUIConfig().chat_dock.maximized is False
+    assert TUIConfig().chat_dock.wide is False
     assert ChatDockConfig(ratio=0.62).ratio == 0.7
 
 
@@ -130,7 +131,7 @@ async def test_ctrl_y_opens_focuses_and_closes(saved) -> None:
         assert ms.chat_has_focus
         assert ms.has_class("-chat-open")
         assert dock.border_title == "Sandroid AI"  # the mascot shows inside
-        assert dock.border_subtitle == "50% · Shift+Up/Down size · Ctrl+Y close"
+        assert dock.border_subtitle == ""  # no hint line
         assert _rows(ms) == chat_rows(_left_h(ms), 0.5)
 
         # Focus elsewhere: Ctrl+Y focuses the chat, it does not close it.
@@ -259,7 +260,7 @@ async def test_shift_arrows_step_presets_and_max(saved) -> None:
         assert not _dock(ms).styles.inline.has_rule("height")
         assert _rows(ms) == h
         assert not is_shown(ms.query_one("#lens-host"))
-        assert _dock(ms).border_subtitle == "max · Shift+Down restore · Ctrl+Y close"
+        assert _dock(ms).border_subtitle == ""
         await pilot.press("shift+up")  # already max
         await settle(pilot)
         assert ms.chat_mode == "max"
@@ -273,11 +274,11 @@ async def test_shift_arrows_step_presets_and_max(saved) -> None:
         assert (ms.chat_ratio, _rows(ms)) == (0.3, 11)
         await until(pilot, lambda: len(saved) >= 5)
         assert saved == [
-            (0.7, False),
-            (0.7, True),
-            (0.7, False),
-            (0.5, False),
-            (0.3, False),
+            (0.7, False, False),
+            (0.7, True, False),
+            (0.7, False, False),
+            (0.5, False, False),
+            (0.3, False, False),
         ]
         assert ms.chat_is_open
         assert app.focused.id == "chat-input"
@@ -321,7 +322,7 @@ async def test_short_window_shows_the_chat_maximized() -> None:
         assert not _dock(ms).styles.inline.has_rule("height")
         assert not is_shown(ms.query_one("#lens-host"))
         assert _rows(ms) == _left_h(ms)
-        assert _dock(ms).border_subtitle == "small window · Ctrl+Y close"
+        assert _dock(ms).border_subtitle == ""
         assert not ms.chat_can_resize
         # Closing the drawer gives the split back.
         ms.toggle_log_drawer()
@@ -376,7 +377,8 @@ async def test_drag_border_resizes_and_snaps(saved) -> None:
         await pilot.mouse_up("#chat-dock", offset=(10, 0))
         await settle(pilot)
         assert (ms.chat_mode, ms.chat_ratio, _rows(ms)) == ("split", 0.7, 27)
-        await until(pilot, lambda: saved == [(0.7, False)])
+        await until(pilot, lambda: saved == [(0.7, False, False)])
+        assert _dock(ms).border_subtitle == ""  # the hint only while dragging
 
         # Dragged nearly to the top: snaps to max.
         await pilot.mouse_down("#chat-dock", offset=(10, 0))
@@ -403,7 +405,8 @@ async def test_narrow_class_and_inspector_width() -> None:
         await pilot.press("ctrl+y")
         await settle(pilot)
         assert ms.query_one("#side-slot").outer_size.width == 45
-        assert ms.query_one("#left-col").size.width == 55
+        assert ms.query_one("#lens-host").outer_size.width == 55
+        assert _dock(ms).outer_size.width == 55
         await pilot.resize_terminal(160, 45)
         await until(pilot, lambda: not ms.has_class("-narrow"))
         await settle(pilot)
@@ -433,7 +436,7 @@ async def test_saved_size_is_used_and_chat_starts_closed(saved) -> None:
         assert ms.chat_mode == "split"
         assert ms.query_one("#chat-panel") is panel
         assert panel.is_attached
-        await until(pilot, lambda: saved == [(0.3, False)])
+        await until(pilot, lambda: saved == [(0.3, False, False)])
 
 
 async def test_saved_size_goes_to_the_ui_state_file_not_the_config(
@@ -474,13 +477,278 @@ async def test_saved_size_goes_to_the_ui_state_file_not_the_config(
     assert stat.S_IMODE(toml.stat().st_mode) == 0o644
     state = path.read_text()
     assert "sk-" not in state
-    assert json.loads(state) == {"chat_dock": {"ratio": 0.3, "maximized": False}}
+    assert json.loads(state) == {
+        "chat_dock": {"ratio": 0.3, "maximized": False, "wide": False}
+    }
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     # The next run picks it up.
     app = _app()
     async with app.run_test(size=SIZE) as pilot:
         ms = await boot(app, pilot)
         assert ms.chat_ratio == 0.3
+
+
+# --------------------------------------------------------------------------
+# wide (Shift+Right / Shift+Left in the chat)
+# --------------------------------------------------------------------------
+
+
+def _tabbed() -> InspectorContent:
+    return InspectorContent(
+        title="row", tabs=[("Summary", [("", "1")]), ("Raw", [("", "2")])], key="t"
+    )
+
+
+async def _open_chat_beside_inspector(app, pilot):
+    ms = await boot(app, pilot)
+    ms.open_inspector(_tabbed())
+    await settle(pilot)
+    await pilot.press("ctrl+y")
+    await settle(pilot)
+    assert app.focused.id == "chat-input"
+    return ms
+
+
+async def test_wide_spans_the_inspector_and_narrow_restores(saved) -> None:
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await _open_chat_beside_inspector(app, pilot)
+        col, slot, lens = (
+            ms.query_one("#left-col"),
+            ms.query_one("#side-slot"),
+            ms.query_one("#lens-host"),
+        )
+        # Narrow: the Inspector is full height, the chat beside it.
+        assert slot.outer_size.width == 64
+        assert slot.outer_size.height == col.size.height
+        assert _dock(ms).outer_size.width == lens.outer_size.width == 96
+        rows = _rows(ms)
+
+        await pilot.press("shift+right")
+        await settle(pilot)
+        assert ms.chat_wide
+        assert ms.chat_is_wide
+        assert col.has_class("-chat-wide")
+        dock = _dock(ms)
+        assert dock.outer_size.width == col.size.width == SIZE[0]
+        assert _rows(ms) == rows  # same height, now under both
+        assert slot.outer_size.width == 64
+        assert slot.region.bottom == dock.region.y  # Inspector above the chat
+        assert lens.region.bottom == dock.region.y
+        assert ms.inspector_is_shown
+        assert app.focused.id == "chat-input"  # the input kept its focus
+        assert ms.active_lens == "app"  # Shift+Right did not switch lenses
+        assert dock.border_subtitle == ""
+
+        await pilot.press("shift+right")  # already wide: nothing to save
+        await pilot.press("shift+left")
+        await settle(pilot)
+        assert not ms.chat_wide
+        assert not col.has_class("-chat-wide")
+        assert _dock(ms).outer_size.width == 96
+        assert slot.outer_size.height == col.size.height
+        await until(pilot, lambda: len(saved) >= 2)
+        assert saved == [(0.5, False, True), (0.5, False, False)]
+
+
+async def test_shift_arrows_outside_the_chat_still_switch_lenses(saved) -> None:
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await _open_chat_beside_inspector(app, pilot)
+        ms.lens_widget().focus()
+        await settle(pilot)
+        assert not ms.chat_has_focus
+        await pilot.press("shift+right")
+        await settle(pilot)
+        assert ms.active_lens == "network"
+        assert not ms.chat_wide
+        await pilot.press("shift+left")
+        await settle(pilot)
+        assert ms.active_lens == "app"
+        assert not ms.chat_wide
+        assert saved == []
+
+
+async def test_wide_is_silent_without_an_inspector_and_applies_when_one_opens(
+    saved, monkeypatch
+) -> None:
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        toasts: list[str] = []
+        monkeypatch.setattr(app, "notify", lambda message, **kw: toasts.append(message))
+        await pilot.press("ctrl+y")
+        await settle(pilot)
+        col = ms.query_one("#left-col")
+        await pilot.press("shift+right")
+        await settle(pilot)
+        assert ms.chat_wide  # remembered ...
+        assert not ms.chat_is_wide  # ... but nothing to span
+        assert not col.has_class("-chat-wide")
+        assert _dock(ms).outer_size.width == SIZE[0]
+        assert toasts == []
+        await until(pilot, lambda: saved == [(0.5, False, True)])
+
+        ms.open_inspector(_content())
+        await settle(pilot)
+        assert ms.chat_is_wide
+        assert col.has_class("-chat-wide")
+        assert _dock(ms).outer_size.width == SIZE[0]
+        assert ms.query_one("#side-slot").region.bottom == _dock(ms).region.y
+
+        ms.close_inspector()
+        await settle(pilot)
+        assert not ms.chat_is_wide
+        assert not col.has_class("-chat-wide")
+        assert ms.chat_wide
+        # Closing the chat clears the classes too.
+        ms.open_inspector(_content())
+        await settle(pilot)
+        assert col.has_class("-chat-wide")
+        ms.close_chat()
+        await settle(pilot)
+        assert not col.has_class("-chat-wide")
+        assert not col.has_class("-chat-wide-max")
+        assert is_shown(ms.query_one("#inspector"))
+
+
+async def test_max_and_wide_covers_the_lens_and_the_inspector(saved) -> None:
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await _open_chat_beside_inspector(app, pilot)
+        await pilot.press("shift+right")
+        await settle(pilot)
+        # The focus inside the Inspector moves to the chat when it hides.
+        ms.query_one("#inspector-scroll").focus()
+        await settle(pilot)
+        ms.toggle_chat_max()
+        await settle(pilot)
+        col, slot = ms.query_one("#left-col"), ms.query_one("#side-slot")
+        assert col.has_class("-chat-wide-max")
+        assert not col.has_class("-chat-wide")
+        assert not is_shown(slot)
+        assert not is_shown(ms.query_one("#lens-host"))
+        assert ms.inspector_is_open
+        assert not ms.inspector_is_shown
+        assert _dock(ms).outer_size.width == SIZE[0]
+        assert _rows(ms) == _left_h(ms)
+        assert app.focused.id == "chat-input"
+        # The hidden Inspector's keys are off.
+        assert ms.check_action("inspector_tab", (1,)) is False
+        assert ms.check_action("inspector_arrow", (1,)) is False
+        # A content refresh keeps it hidden; opening one leaves max.
+        ms.update_inspector(_tabbed())
+        await settle(pilot)
+        assert ms.chat_mode == "max"
+        assert not is_shown(slot)
+        ms.open_inspector(_tabbed())
+        await settle(pilot)
+        assert ms.chat_mode == "split"
+        assert ms.inspector_is_shown
+        assert is_shown(slot)
+        assert col.has_class("-chat-wide")
+        ms.lens_widget().focus()
+        await settle(pilot)
+        assert ms.check_action("inspector_tab", (1,)) is True
+
+
+async def test_esc_skips_a_hidden_inspector() -> None:
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await _open_chat_beside_inspector(app, pilot)
+        ms.toggle_log_drawer()
+        await settle(pilot)
+        ms.set_chat_wide(True)
+        ms.toggle_chat_max()
+        await settle(pilot)
+        assert not ms.inspector_is_shown
+        # The focus in the log (not the chat: Esc there leaves max).
+        ms.query_one("#activity-log").focus()
+        await settle(pilot)
+        assert not ms.chat_has_focus
+        assert ms.handle_escape()  # the log drawer, not the hidden Inspector
+        assert not ms.log_drawer_is_open
+        assert ms.inspector_is_open
+
+
+async def test_drag_while_wide(saved) -> None:
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await _open_chat_beside_inspector(app, pilot)
+        await pilot.press("shift+right")
+        await settle(pilot)
+        assert _rows(ms) == 19
+        # Grab the border right of the lens (above the Inspector's column).
+        await pilot.mouse_down("#chat-dock", offset=(150, 0))
+        await pilot.hover("#chat-dock", offset=(150, -6))
+        await settle(pilot)
+        assert _rows(ms) == 25
+        assert _dock(ms).border_subtitle.endswith("% · release to snap")
+        assert ms.query_one("#side-slot").region.bottom == _dock(ms).region.y
+        await pilot.mouse_up("#chat-dock", offset=(150, 0))
+        await settle(pilot)
+        assert (ms.chat_mode, ms.chat_ratio, _rows(ms)) == ("split", 0.7, 27)
+        assert _dock(ms).border_subtitle == ""
+        assert ms.chat_is_wide
+        await until(pilot, lambda: saved[-1:] == [(0.7, False, True)])
+
+
+async def test_narrow_window_wide_chat() -> None:
+    app = _app()
+    async with app.run_test(size=(100, 30)) as pilot:
+        ms = await _open_chat_beside_inspector(app, pilot)
+        assert ms.has_class("-narrow")
+        assert _dock(ms).outer_size.width == 55
+        await pilot.press("shift+right")
+        await settle(pilot)
+        assert _dock(ms).outer_size.width == 100
+        slot = ms.query_one("#side-slot")
+        assert slot.outer_size.width == 45
+        assert slot.region.bottom == _dock(ms).region.y
+        assert ms.query_one("#lens-host").outer_size.width == 55
+
+
+async def test_wide_is_remembered_across_runs(saved) -> None:
+    """The wide choice is saved with the size and restored (mocked write)."""
+    from sandroid.config.schema import ChatDockConfig
+
+    app = _app()
+    app._sandroid_config.tui.chat_dock = ChatDockConfig(wide=True)
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        assert ms.chat_wide  # the config default for a first run
+        assert not ms.chat_is_open
+
+
+async def test_wide_round_trips_through_the_ui_state_file() -> None:
+    import json
+
+    from sandroid.config.ui_state import ui_state_path
+
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await _open_chat_beside_inspector(app, pilot)
+        await pilot.press("shift+right")
+        path = ui_state_path()
+        await until(
+            pilot,
+            lambda: path.exists()
+            and json.loads(path.read_text()).get("chat_dock", {}).get("wide") is True,
+        )
+        assert json.loads(path.read_text())["chat_dock"] == {
+            "ratio": 0.5,
+            "maximized": False,
+            "wide": True,
+        }
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        assert ms.chat_wide
+        ms.open_inspector(_content())
+        await pilot.press("ctrl+y")
+        await settle(pilot)
+        assert ms.chat_is_wide
+        assert _dock(ms).outer_size.width == SIZE[0]
 
 
 async def test_dock_frame_follows_every_theme() -> None:
