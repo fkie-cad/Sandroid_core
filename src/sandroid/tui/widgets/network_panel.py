@@ -118,6 +118,7 @@ from sandroid.tui.widgets.highlight_bar import (
 )
 from sandroid.tui.widgets.lens_shell import InspectorContent, is_shown
 from sandroid.tui.widgets.mitmproxy_panel import MitmproxyPanel
+from sandroid.tui.widgets.network_rules import default_rules
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -196,62 +197,10 @@ _RECIPIENTS: tuple[tuple[str, str], ...] = (
     ("bugsnag.com", "Bugsnag"),
 )
 
-#: Hosts the OS talks to on its own (connectivity checks, Play services).
-_NOISE_SUFFIXES: tuple[str, ...] = (
-    "connectivitycheck.gstatic.com",
-    "connectivitycheck.android.com",
-    "play.googleapis.com",
-    "play-fe.googleapis.com",
-    "android.clients.google.com",
-    "android.googleapis.com",
-    "android.apis.google.com",
-    "mtalk.google.com",
-    "gvt1.com",
-    "gvt2.com",
-    "gvt3.com",
-    "time.android.com",
-    "ota.googlezip.net",
-    "update.googleapis.com",
-    "digitalassetlinks.googleapis.com",
-    "instantmessaging-pa.googleapis.com",
-    "people-pa.googleapis.com",
-    "semanticlocation-pa.googleapis.com",
-    "cryptauthenrollment.googleapis.com",
-    "cryptauthdevicesync.googleapis.com",
-    "mobilenetworkscoring-pa.googleapis.com",
-    "growth-pa.googleapis.com",
-    "notifications-pa.googleapis.com",
-    "youtubei.googleapis.com",
-    "lamssettings-pa.googleapis.com",
-    "play-lh.googleusercontent.com",
-    "android-safebrowsing.google.com",
-    "safebrowsing.googleapis.com",
-    "remoteprovisioning.googleapis.com",
-    "dl.google.com",
-    # Sandroid's own device->mitmproxy reachability probe (GET http://mitm.it/).
-    "mitm.it",
-)
-#: Google's private ("-pa") API hosts are the OS / Play services / Google
-#: apps talking to Google (infinitedata-pa, phonedeviceverification-pa,
-#: playstoregatewayadapter-pa, geller-pa, locationhistory-pa, ...). An app
-#: under analysis reaches Google through public hosts -- except Firebase
-#: Analytics, which is the app's own tracker and stays visible.
-_PA_SUFFIX = "-pa.googleapis.com"
-_PA_NOT_NOISE = ("firebaselogging-pa.googleapis.com",)
-#: www.googleapis.com paths only Play services uses (experiments/config,
-#: anti-abuse, attestation, device check-in).
-_NOISE_GOOGLEAPIS_PATHS = (
-    "/experimentsandconfigs/",
-    "/androidantiabuse/",
-    "/androidcheck/",
-    "/checkin",
-    "/playatoms/",
-)
-_NOISE_HOST_PREFIXES = ("clients1.", "clients2.", "clients3.", "clients4.")
-_NOISE_APPS = frozenset(
-    {"com.google.android.gms", "com.android.vending", "com.google.android.gsf"}
-)
-_NOISE_PATHS = ("/generate_204", "/gen_204")
+#: The OS-noise rules (hosts, the "-pa" glob, Play-services paths, apps)
+#: are data now: ``default_network_noise_rules`` in
+#: :mod:`sandroid.config.schema`, matched by
+#: :mod:`sandroid.tui.widgets.network_rules`.
 
 _TWO_PART_TLDS = ("co.uk", "com.au", "co.jp", "com.br", "co.in", "co.kr")
 
@@ -313,23 +262,21 @@ def recipient_of(host: str) -> tuple[str, bool]:
 def is_noise(host: str, path: str, app: str, focus_app: str | None = None) -> bool:
     """True for background OS traffic the lens hides by default.
 
-    A flow attributed to the spotlight app is never noise.
+    The shipped default rules (:func:`network_rules.default_rules`) decide;
+    a flow attributed to the spotlight app is never noise.
+
+    Args:
+        host: The flow's host.
+        path: The flow's path (the query is ignored).
+        app: The app the flow is attributed to.
+        focus_app: The spotlight app, if any.
+
+    Returns:
+        True if a default rule hides the flow.
     """
     if focus_app and app == focus_app:
         return False
-    if app in _NOISE_APPS:
-        return True
-    h = (host or "").lower().rstrip(".")
-    if any(_host_matches(h, s) for s in _NOISE_SUFFIXES):
-        return True
-    if h.endswith(_PA_SUFFIX) and not any(_host_matches(h, s) for s in _PA_NOT_NOISE):
-        return True
-    if h.startswith(_NOISE_HOST_PREFIXES) and h.endswith(".google.com"):
-        return True
-    p = (path or "").split("?", 1)[0]
-    if h == "www.googleapis.com" and p.startswith(_NOISE_GOOGLEAPIS_PATHS):
-        return True
-    return p.endswith(_NOISE_PATHS)
+    return default_rules().hides(host, path, app)
 
 
 # --------------------------------------------------------------------------

@@ -3,6 +3,7 @@
 import re
 import shutil
 import tempfile
+from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
@@ -809,8 +810,13 @@ def default_files_noise_rules() -> list[dict]:
     return rules
 
 
-def _files_rule_ident(rule: dict) -> tuple:
+def _rule_ident(rule: dict) -> tuple:
+    """A rule's identity in a rule list: ``(action, kind, pattern)``."""
     return (rule.get("action", "hide"), rule.get("kind"), rule.get("pattern"))
+
+
+#: The Files lens's rule identity (kept for callers of the old name).
+_files_rule_ident = _rule_ident
 
 
 #: Defaults of older releases, now shipped differently: the old rule's
@@ -826,80 +832,316 @@ _FILES_RETIRED_RULES: dict[tuple, tuple] = {
 FILES_RULES_VERSION = 2
 
 
-def _migrate_files_noise_rules(stored: list[dict]) -> tuple[list[dict], set[tuple]]:
+def _migrate(
+    stored: list[dict],
+    retired: dict[tuple, tuple],
+    ident: Callable[[dict], tuple] = _rule_ident,
+) -> tuple[list[dict], set[tuple]]:
     """Old releases' defaults in a stored list -> ``(the list without
     them, the new defaults to turn off)``.
 
     The rule was the default (on): dropped, so the new default applies. It
-    was turned off (the user wanted to see those files): dropped, and the
+    was turned off (the user wanted to see those rows): dropped, and the
     default that replaced it is off too -- unless the stored list says
     otherwise about that one. Every other stored rule stays the user's.
+
+    Args:
+        stored: The stored rule list.
+        retired: Old default's identity -> identity of its replacement.
+        ident: A rule's identity.
+
+    Returns:
+        The stored rules that stay, and the identities of new defaults to
+        turn off.
     """
     kept: list[dict] = []
     off: set[tuple] = set()
     for rule in stored:
-        new = _FILES_RETIRED_RULES.get(_files_rule_ident(rule))
+        new = retired.get(ident(rule))
         if new is None:
             kept.append(rule)
         elif not bool(rule.get("enabled", True)):
             off.add(new)
-    off -= {_files_rule_ident(r) for r in kept}
+    off -= {ident(r) for r in kept}
     return kept, off
+
+
+def _migrate_files_noise_rules(stored: list[dict]) -> tuple[list[dict], set[tuple]]:
+    """:func:`_migrate` with the Files lens's retired defaults."""
+    return _migrate(stored, _FILES_RETIRED_RULES)
+
+
+def _merge(
+    stored: list[dict] | None,
+    defaults: list[dict],
+    ident: Callable[[dict], tuple] = _rule_ident,
+    retired: dict[tuple, tuple] | None = None,
+    version: int | None = None,
+    current_version: int = 0,
+) -> list[dict]:
+    """The rules in effect: the shipped defaults, then the user's own.
+
+    The stored list keeps only the user's changes (see :func:`_overrides`):
+    a stored rule equal to a default sets that default's on/off state;
+    every other stored rule is added after the defaults, in its order. An
+    old config that stored the whole list (defaults included) reads the
+    same way.
+
+    Args:
+        stored: The stored rule list (``None``: never edited).
+        defaults: The shipped defaults, in order.
+        ident: A rule's identity.
+        retired: Defaults an older release shipped differently (see
+            :func:`_migrate`); migrated only in a list saved before
+            ``current_version`` (``version`` None or older).
+        version: The form the stored list was saved in.
+        current_version: The form this release saves.
+
+    Returns:
+        The defaults (with the user's on/off state), then the user's rules.
+    """
+    stored = list(stored or [])
+    off: set[tuple] = set()
+    if retired and (version is None or version < current_version):
+        stored, off = _migrate(stored, retired, ident)
+    by_ident = {ident(r): r for r in stored}
+    out: list[dict] = []
+    for rule in defaults:
+        key = ident(rule)
+        mine = by_ident.pop(key, None)
+        if mine is not None:
+            rule = {**rule, "enabled": bool(mine.get("enabled", True))}
+        elif key in off:
+            rule = {**rule, "enabled": False}
+        out.append(rule)
+    out.extend(dict(r) for r in stored if ident(r) in by_ident)
+    return out
+
+
+def _overrides(
+    rules: list[dict],
+    defaults: list[dict],
+    ident: Callable[[dict], tuple] = _rule_ident,
+) -> list[dict]:
+    """What to save of ``rules`` (the rules in effect): the user's own
+    rules, and the defaults that are off or gone (saved as off). The
+    shipped defaults stay out, so a later release can change them.
+
+    Args:
+        rules: The rules in effect.
+        defaults: The shipped defaults.
+        ident: A rule's identity.
+
+    Returns:
+        The list to store.
+    """
+    by_ident = {ident(r): r for r in defaults}
+    out: list[dict] = []
+    seen: set[tuple] = set()
+    for rule in rules:
+        key = ident(rule)
+        seen.add(key)
+        default = by_ident.get(key)
+        if default is None or bool(rule.get("enabled", True)) != default["enabled"]:
+            out.append(dict(rule))
+    out.extend(
+        {**rule, "enabled": False} for key, rule in by_ident.items() if key not in seen
+    )
+    return out
 
 
 def merge_files_noise_rules(
     stored: list[dict] | None, version: int | None = None
 ) -> list[dict]:
-    """The rules in effect: the shipped defaults, then the user's own.
+    """The Files lens rules in effect: the shipped defaults, then the user's own.
 
     ``tui.files_noise_rules`` keeps only the user's changes (see
-    :func:`files_noise_rules_overrides`): a stored rule equal to a default
-    sets that default's on/off state; every other stored rule is added
-    after the defaults, in its order. An old config that stored the whole
-    list (defaults included) reads the same way. Defaults an older release
-    shipped differently are migrated (see :func:`_migrate_files_noise_rules`)
-    -- only in a list saved before :data:`FILES_RULES_VERSION` (``version``
-    None or older): a hide rule the user added later stays theirs.
+    :func:`files_noise_rules_overrides`), merged by :func:`_merge`. Defaults
+    an older release shipped differently are migrated (see
+    :func:`_migrate_files_noise_rules`) -- only in a list saved before
+    :data:`FILES_RULES_VERSION` (``version`` None or older): a hide rule the
+    user added later stays theirs.
     """
-    defaults = default_files_noise_rules()
-    stored = list(stored or [])
-    off: set[tuple] = set()
-    if version is None or version < FILES_RULES_VERSION:
-        stored, off = _migrate_files_noise_rules(stored)
-    by_ident = {_files_rule_ident(r): r for r in stored}
-    out: list[dict] = []
-    for rule in defaults:
-        ident = _files_rule_ident(rule)
-        mine = by_ident.pop(ident, None)
-        if mine is not None:
-            rule = {**rule, "enabled": bool(mine.get("enabled", True))}
-        elif ident in off:
-            rule = {**rule, "enabled": False}
-        out.append(rule)
-    out.extend(dict(r) for r in stored if _files_rule_ident(r) in by_ident)
-    return out
+    return _merge(
+        stored,
+        default_files_noise_rules(),
+        retired=_FILES_RETIRED_RULES,
+        version=version,
+        current_version=FILES_RULES_VERSION,
+    )
 
 
 def files_noise_rules_overrides(rules: list[dict]) -> list[dict]:
-    """What to save of ``rules`` (the rules in effect): the user's own
-    rules, and the defaults that are off or gone (saved as off). The
-    shipped defaults stay out, so a later release can change them.
+    """What to save of the Files lens ``rules`` (see :func:`_overrides`)."""
+    return _overrides(rules, default_files_noise_rules())
+
+
+#: Rule kinds/actions of ``tui.network_noise_rules``: ``app`` = the flow's
+#: app string exactly, ``host`` = the host or any subdomain of it, ``glob``
+#: = ``fnmatch`` on ``host/path``. ``show`` is an exception to an earlier
+#: ``hide``: the last matching rule wins.
+NETWORK_RULE_KINDS: tuple[str, ...] = ("app", "host", "glob")
+NETWORK_RULE_ACTIONS: tuple[str, ...] = ("hide", "show")
+
+#: Hosts the OS talks to on its own (connectivity checks, Play services);
+#: each matches the host and its subdomains.
+NETWORK_NOISE_HOSTS: tuple[str, ...] = (
+    "connectivitycheck.gstatic.com",
+    "connectivitycheck.android.com",
+    "play.googleapis.com",
+    "play-fe.googleapis.com",
+    "android.clients.google.com",
+    "android.googleapis.com",
+    "android.apis.google.com",
+    "mtalk.google.com",
+    "gvt1.com",
+    "gvt2.com",
+    "gvt3.com",
+    "time.android.com",
+    "ota.googlezip.net",
+    "update.googleapis.com",
+    "digitalassetlinks.googleapis.com",
+    "instantmessaging-pa.googleapis.com",
+    "people-pa.googleapis.com",
+    "semanticlocation-pa.googleapis.com",
+    "cryptauthenrollment.googleapis.com",
+    "cryptauthdevicesync.googleapis.com",
+    "mobilenetworkscoring-pa.googleapis.com",
+    "growth-pa.googleapis.com",
+    "notifications-pa.googleapis.com",
+    "youtubei.googleapis.com",
+    "lamssettings-pa.googleapis.com",
+    "play-lh.googleusercontent.com",
+    "android-safebrowsing.google.com",
+    "safebrowsing.googleapis.com",
+    "remoteprovisioning.googleapis.com",
+    "dl.google.com",
+    # Sandroid's own device->mitmproxy reachability probe (GET http://mitm.it/).
+    "mitm.it",
+)
+
+#: Google's private ("-pa") API hosts are the OS / Play services / Google
+#: apps talking to Google (infinitedata-pa, phonedeviceverification-pa,
+#: playstoregatewayadapter-pa, geller-pa, locationhistory-pa, ...). An app
+#: under analysis reaches Google through public hosts -- except Firebase
+#: Analytics, which is the app's own tracker and stays visible (a ``show``
+#: rule after the glob).
+NETWORK_NOISE_PA_GLOB = "*-pa.googleapis.com/*"
+NETWORK_NOISE_PA_SHOWN: tuple[str, ...] = ("firebaselogging-pa.googleapis.com",)
+
+#: Path globs of background traffic: Play services' clients1-4 hosts,
+#: www.googleapis.com paths only Play services uses (experiments/config,
+#: anti-abuse, attestation, device check-in) and connectivity checks on any
+#: host.
+NETWORK_NOISE_GLOBS: tuple[str, ...] = (
+    "clients[1-4].google.com/*",
+    "clients[1-4].*.google.com/*",
+    "www.googleapis.com/experimentsandconfigs/*",
+    "www.googleapis.com/androidantiabuse/*",
+    "www.googleapis.com/androidcheck/*",
+    "www.googleapis.com/checkin*",
+    "www.googleapis.com/playatoms/*",
+    "*/generate_204",
+    "*/gen_204",
+)
+
+#: Apps whose every flow is background traffic (Play services, Play Store,
+#: Google services framework).
+NETWORK_NOISE_APPS: tuple[str, ...] = (
+    "com.google.android.gms",
+    "com.android.vending",
+    "com.google.android.gsf",
+)
+
+
+def default_network_noise_rules() -> list[dict]:
+    """Default ``tui.network_noise_rules``: the Network lens's OS noise.
+
+    Ordered (the last matching rule wins): the noise hosts, the "-pa" glob,
+    the Firebase Analytics exception, the path globs, then the apps -- so a
+    Play-services flow to Firebase Analytics still counts as noise.
     """
-    defaults = {_files_rule_ident(r): r for r in default_files_noise_rules()}
-    out: list[dict] = []
-    seen: set[tuple] = set()
-    for rule in rules:
-        ident = _files_rule_ident(rule)
-        seen.add(ident)
-        default = defaults.get(ident)
-        if default is None or bool(rule.get("enabled", True)) != default["enabled"]:
-            out.append(dict(rule))
-    out.extend(
-        {**rule, "enabled": False}
-        for ident, rule in defaults.items()
-        if ident not in seen
-    )
-    return out
+
+    def rule(action: str, kind: str, pattern: str) -> dict:
+        return {"action": action, "kind": kind, "pattern": pattern, "enabled": True}
+
+    rules = [rule("hide", "host", h) for h in NETWORK_NOISE_HOSTS]
+    rules.append(rule("hide", "glob", NETWORK_NOISE_PA_GLOB))
+    rules.extend(rule("show", "host", h) for h in NETWORK_NOISE_PA_SHOWN)
+    rules.extend(rule("hide", "glob", g) for g in NETWORK_NOISE_GLOBS)
+    rules.extend(rule("hide", "app", a) for a in NETWORK_NOISE_APPS)
+    return rules
+
+
+def merge_network_noise_rules(stored: list[dict] | None) -> list[dict]:
+    """The Network lens rules in effect: the defaults, then the user's own.
+
+    ``tui.network_noise_rules`` keeps only the user's changes (see
+    :func:`network_noise_rules_overrides`), merged by :func:`_merge`.
+    """
+    return _merge(stored, default_network_noise_rules())
+
+
+def network_noise_rules_overrides(rules: list[dict]) -> list[dict]:
+    """What to save of the Network lens ``rules`` (see :func:`_overrides`)."""
+    return _overrides(rules, default_network_noise_rules())
+
+
+def _rule_list_checker(
+    field: str, kinds: tuple[str, ...], actions: tuple[str, ...]
+) -> Callable[[list], list[dict]]:
+    """A validator for a rule-list config field (``tui.*_noise_rules``).
+
+    Args:
+        field: The field's name (for the error messages).
+        kinds: The rule kinds allowed.
+        actions: The rule actions allowed.
+
+    Returns:
+        A function that checks each rule (a known action and kind, a
+        non-empty pattern) and returns the cleaned list
+        (``action``/``kind``/``pattern``/``enabled`` only).
+    """
+
+    def check(v: list) -> list[dict]:
+        cleaned: list[dict] = []
+        for rule in v:
+            if not isinstance(rule, dict):
+                raise ValueError(f"Invalid {field} entry: {rule!r}")  # noqa: TRY004
+            action = rule.get("action", "hide")
+            kind = rule.get("kind")
+            pattern = rule.get("pattern")
+            if action not in actions:
+                raise ValueError(
+                    f"Invalid {field} action: {action!r}. Must be one "
+                    f"of: {', '.join(actions)}"
+                )
+            if kind not in kinds:
+                raise ValueError(
+                    f"Invalid {field} kind: {kind!r}. Must be one of: "
+                    f"{', '.join(kinds)}"
+                )
+            if not isinstance(pattern, str) or not pattern.strip():
+                raise ValueError(f"{field}: every rule needs a pattern")
+            cleaned.append(
+                {
+                    "action": action,
+                    "kind": kind,
+                    "pattern": pattern,
+                    "enabled": bool(rule.get("enabled", True)),
+                }
+            )
+        return cleaned
+
+    return check
+
+
+_check_files_noise_rules = _rule_list_checker(
+    "files_noise_rules", FILES_RULE_KINDS, FILES_RULE_ACTIONS
+)
+_check_network_noise_rules = _rule_list_checker(
+    "network_noise_rules", NETWORK_RULE_KINDS, NETWORK_RULE_ACTIONS
+)
 
 
 #: Chat dock split presets (fraction of the left column the chat takes).
@@ -1078,6 +1320,19 @@ class TUIConfig(BaseModel):
         description="Form of the saved files_noise_rules (set when the Files "
         "lens saves them; none: saved by an older release, migrated on load).",
     )
+    network_noise_rules: list[dict] = Field(
+        default_factory=default_network_noise_rules,
+        description="Network lens flow rules, in order: {action: hide|show, "
+        "kind: app|host|glob, pattern, enabled}. 'app' = the flow's app "
+        "exactly, 'host' = the host or a subdomain, 'glob' = fnmatch on "
+        "host/path (query left out). The last matching rule wins: 'show' "
+        "takes back an earlier 'hide'. Saved as changes to the defaults.",
+    )
+    network_hide_noise: bool = Field(
+        default=False,
+        description="Network lens: hide flows that match a hide rule of "
+        "network_noise_rules (N toggles it). Off: every flow is shown.",
+    )
     files_auto_group_min: int = Field(
         default=20,
         ge=0,
@@ -1145,34 +1400,13 @@ class TUIConfig(BaseModel):
     @validator("files_noise_rules")
     def validate_files_noise_rules(cls, v):
         """Each rule: a known action and kind, a non-empty pattern."""
-        cleaned: list[dict] = []
-        for rule in v:
-            if not isinstance(rule, dict):
-                raise ValueError(f"Invalid files_noise_rules entry: {rule!r}")  # noqa: TRY004
-            action = rule.get("action", "hide")
-            kind = rule.get("kind")
-            pattern = rule.get("pattern")
-            if action not in FILES_RULE_ACTIONS:
-                raise ValueError(
-                    f"Invalid files_noise_rules action: {action!r}. Must be one "
-                    f"of: {', '.join(FILES_RULE_ACTIONS)}"
-                )
-            if kind not in FILES_RULE_KINDS:
-                raise ValueError(
-                    f"Invalid files_noise_rules kind: {kind!r}. Must be one of: "
-                    f"{', '.join(FILES_RULE_KINDS)}"
-                )
-            if not isinstance(pattern, str) or not pattern.strip():
-                raise ValueError("files_noise_rules: every rule needs a pattern")
-            cleaned.append(
-                {
-                    "action": action,
-                    "kind": kind,
-                    "pattern": pattern,
-                    "enabled": bool(rule.get("enabled", True)),
-                }
-            )
-        return cleaned
+        return _check_files_noise_rules(v)
+
+    @field_validator("network_noise_rules")
+    @classmethod
+    def validate_network_noise_rules(cls, v: list) -> list[dict]:
+        """Each rule: a known action and kind, a non-empty pattern."""
+        return _check_network_noise_rules(v)
 
     @validator("monitor_backend")
     def validate_monitor_backend(cls, v):

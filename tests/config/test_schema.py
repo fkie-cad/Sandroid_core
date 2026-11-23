@@ -225,3 +225,121 @@ class TestFilesNoiseRulesMigration:
     def test_the_setting_for_only_files_defaults_on(self):
         assert TUIConfig().monitor_files_only is True
         assert TUIConfig(monitor_files_only=False).monitor_files_only is False
+
+
+class TestNetworkNoiseRules:
+    """``tui.network_noise_rules``: stored as changes to the defaults."""
+
+    MTALK = {"action": "hide", "kind": "host", "pattern": "mtalk.google.com"}
+    MINE = {"action": "hide", "kind": "glob", "pattern": "*.tracker.io/*"}
+
+    @staticmethod
+    def _state(rules, rule):
+        ident = (rule["action"], rule["kind"], rule["pattern"])
+        found = [r for r in rules if (r["action"], r["kind"], r["pattern"]) == ident]
+        return found[0]["enabled"] if found else None
+
+    def test_defaults(self):
+        from sandroid.config.schema import (
+            default_network_noise_rules,
+            merge_network_noise_rules,
+            network_noise_rules_overrides,
+        )
+
+        defaults = default_network_noise_rules()
+        assert merge_network_noise_rules(None) == defaults
+        assert merge_network_noise_rules([]) == defaults
+        assert TUIConfig().network_noise_rules == defaults
+        assert TUIConfig().network_hide_noise is False
+        assert network_noise_rules_overrides(defaults) == []
+        assert self._state(defaults, self.MTALK) is True
+        # The Firebase exception comes after the "-pa" glob, the apps last.
+        idents = [(r["action"], r["pattern"]) for r in defaults]
+        assert idents.index(("show", "firebaselogging-pa.googleapis.com")) == (
+            idents.index(("hide", "*-pa.googleapis.com/*")) + 1
+        )
+        assert defaults[-1]["kind"] == "app"
+
+    def test_an_own_rule_round_trips_after_the_defaults(self):
+        from sandroid.config.schema import (
+            default_network_noise_rules,
+            merge_network_noise_rules,
+            network_noise_rules_overrides,
+        )
+
+        merged = merge_network_noise_rules([{**self.MINE, "enabled": True}])
+        assert merged[-1] == {**self.MINE, "enabled": True}
+        assert len(merged) == len(default_network_noise_rules()) + 1
+        saved = network_noise_rules_overrides(merged)
+        assert saved == [{**self.MINE, "enabled": True}]
+        assert merge_network_noise_rules(saved) == merged
+        # Through the config model too.
+        stored = TUIConfig(network_noise_rules=saved).network_noise_rules
+        assert merge_network_noise_rules(stored) == merged
+
+    def test_a_default_turned_off_stays_off(self):
+        from sandroid.config.schema import (
+            merge_network_noise_rules,
+            network_noise_rules_overrides,
+        )
+
+        merged = merge_network_noise_rules([{**self.MTALK, "enabled": False}])
+        assert self._state(merged, self.MTALK) is False
+        saved = network_noise_rules_overrides(merged)
+        assert saved == [{**self.MTALK, "enabled": False}]
+        assert merge_network_noise_rules(saved) == merged
+
+    def test_a_default_removed_comes_back_off(self):
+        from sandroid.config.schema import (
+            default_network_noise_rules,
+            merge_network_noise_rules,
+            network_noise_rules_overrides,
+        )
+
+        rules = [
+            r
+            for r in default_network_noise_rules()
+            if r != {**self.MTALK, "enabled": True}
+        ]
+        saved = network_noise_rules_overrides(rules)
+        assert saved == [{**self.MTALK, "enabled": False}]
+        assert self._state(merge_network_noise_rules(saved), self.MTALK) is False
+
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            {"action": "keep", "kind": "host", "pattern": "a.com"},
+            {"action": "group", "kind": "host", "pattern": "a.com"},
+            {"action": "hide", "kind": "prefix", "pattern": "/x"},
+            {"action": "hide", "kind": "host", "pattern": ""},
+            {"action": "hide", "kind": "host", "pattern": "   "},
+            {"action": "hide", "kind": "host"},
+            "host a.com",
+        ],
+    )
+    def test_invalid_rules_are_rejected(self, rule):
+        with pytest.raises(ValidationError):
+            TUIConfig(network_noise_rules=[rule])
+
+    def test_valid_rules_are_cleaned(self):
+        config = TUIConfig(
+            network_noise_rules=[
+                {"kind": "app", "pattern": "com.a", "session": True, "x": 1},
+                {"action": "show", "kind": "glob", "pattern": "*/x", "enabled": 0},
+            ]
+        )
+        assert config.network_noise_rules == [
+            {"action": "hide", "kind": "app", "pattern": "com.a", "enabled": True},
+            {"action": "show", "kind": "glob", "pattern": "*/x", "enabled": False},
+        ]
+
+    def test_files_rules_keep_their_kinds(self):
+        """The shared validator keeps each list's own kinds and actions."""
+        with pytest.raises(ValidationError, match="files_noise_rules kind"):
+            TUIConfig(files_noise_rules=[{"kind": "host", "pattern": "a.com"}])
+        with pytest.raises(ValidationError, match="network_noise_rules action"):
+            TUIConfig(
+                network_noise_rules=[
+                    {"action": "group", "kind": "host", "pattern": "a"}
+                ]
+            )
