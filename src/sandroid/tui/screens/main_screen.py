@@ -504,8 +504,7 @@ class MainScreen(Screen):
                 return False
             return not focus_takes_text(self.focused)
         if action == "inspector_mark":
-            # P0's inspector_is_shown (open and not covered) when present.
-            shown = getattr(self, "inspector_is_shown", self.inspector_is_open)
+            shown = self.inspector_is_shown  # open and not covered by the chat
             content = self.inspector_content
             if not (shown and content is not None and content.marked_tabs):
                 return False
