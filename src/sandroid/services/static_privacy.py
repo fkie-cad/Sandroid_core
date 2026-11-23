@@ -730,7 +730,8 @@ def _clip_strings(value: Any) -> tuple[Any, bool]:
 
 
 def _fit(out: dict[str, Any]) -> dict[str, Any]:
-    """Enforce :data:`SIZE_LIMIT`: drop the call sites, then the rows'
+    """Enforce :data:`SIZE_LIMIT`: drop the call sites' origin evidence and
+    the SDKs' source-file names, then the call sites, then the rows'
     evidence, then their origins; as a last resort a stub that says so.
     """
     if meta_bytes(out) <= SIZE_LIMIT:

@@ -1621,6 +1621,17 @@ PRIVACY_COLUMNS = ("data type", "static", "seen", "conf.", "via")
 #: Width of the via cell (the Inspector has the full text).
 VIA_WIDTH = 34
 PRIVACY_COMPACT = ("data type", "static", "seen")
+#: The consent verdict in the narrow *static* cell (the band, the subtitle and
+#: the Inspector keep the full words): no wider than the data rows' words, so
+#: *conf.* stays visible next to the Inspector.
+CONSENT_CELL: dict[str, str] = {
+    "cmp_detected": "consent SDK found",
+    "tcf_writer_without_known_cmp": "TCF keys written",
+    "tcf_reader_only": "TCF keys read only",
+    "none_detected": "no consent mechanism",
+    "not_applicable": "no ads or analytics SDK",
+    "consent_controls_only": "consent controls only",
+}
 #: Call sites listed per data type in the Inspector.
 PRIVACY_SITES_SHOWN = 20
 
@@ -1776,7 +1787,8 @@ def _privacy_row(
         line = f"{origin_display(sites[i].get('origin'))}: {reason}"
         if line not in reasons:
             reasons.append(line)
-    bridges = [b for b in (bridge_line(sites[i]) for i in ids) if b]
+    # One line per bridge method (several call sites can share one).
+    bridges = list(dict.fromkeys(b for b in map(bridge_line, map(sites.get, ids)) if b))
     sdks_by_id = {
         str(s.get("id")): s for s in summary.get("sdks") or [] if isinstance(s, dict)
     }
@@ -1985,6 +1997,7 @@ def _consent_rows(summary: dict[str, Any]) -> list[Row]:
     from sandroid.services.static_privacy import (
         CONSENT_DETAIL,
         CONSENT_WORDS,
+        OTHER,
         consent_text,
         origin_display,
         word_of,
@@ -1994,6 +2007,7 @@ def _consent_rows(summary: dict[str, Any]) -> list[Row]:
     consent = consent if isinstance(consent, dict) else {}
     verdict = str(consent.get("verdict") or "other")
     words = consent_text(summary)
+    cell = CONSENT_CELL.get(verdict, OTHER)
     keys = []
     lines = [word_of(CONSENT_WORDS, consent.get("verdict"))]
     if verdict in CONSENT_DETAIL:
@@ -2036,14 +2050,12 @@ def _consent_rows(summary: dict[str, Any]) -> list[Row]:
             key=f"consent:{verdict}",
             cells=(
                 _t("consent"),
-                _t(
-                    _cut(words, 36), _tone("warn") if verdict == "none_detected" else ""
-                ),
+                _t(cell, _tone("warn") if verdict == "none_detected" else ""),
                 _t(""),
                 _t(""),
                 _t(_cut(via or "—", VIA_WIDTH), _tone("dim")),
             ),
-            compact=(_t("consent"), _t(_cut(words, 36)), _t("")),
+            compact=(_t("consent"), _t(cell), _t("")),
             title="Consent",
             subtitle=words,
             evidence=[

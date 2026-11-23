@@ -1324,8 +1324,9 @@ class TestPrivacyStatic:
         assert consent["What it means"] == sp.CONSENT_DETAIL["consent_controls_only"]
         table = self._table(section)
         photos = next(r for r in table["records"] if r["label"] == "Photos")
-        assert photos["call_sites"][0]["evidence"] == (
-            sp.EVIDENCE_WORDS["user_mediated_intent"]
+        assert (
+            photos["call_sites"][0]["evidence"]
+            == (sp.EVIDENCE_WORDS["user_mediated_intent"])
         )
         texts = [b.get("text", "") for b in blocks]
         texts += [str(v) for b in kvs for r in b["rows"] for v in r]

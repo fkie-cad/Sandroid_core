@@ -607,9 +607,9 @@ def test_static_privacy_with_the_insight_22_additions(static_cache):
     assert out["consent"]["verdict_words"] == (
         "consent controls in the code, no consent SDK"
     )
-    assert out["consent"]["verdict_detail"] == sp.CONSENT_DETAIL[
-        "consent_controls_only"
-    ]
+    assert (
+        out["consent"]["verdict_detail"] == sp.CONSENT_DETAIL["consent_controls_only"]
+    )
     rows = {r["data_type"]: r for r in out["rows"]}
     assert rows["contacts.contacts"]["coverage_caveat"].startswith("Not analysed")
     (site,) = rows["photo_video.photos"]["call_sites"]

@@ -2413,8 +2413,12 @@ def test_privacy_insight_22_additions_in_the_lens() -> None:
         "com.imagepicker: named by its package (not a known SDK): package "
         "com.imagepicker"
     )
-    assert blocks["Evidence (static)"].plain.splitlines()[0].startswith(
-        sp.EVIDENCE_WORDS["user_mediated_intent"] + " · low · com.imagepicker"
+    assert (
+        blocks["Evidence (static)"]
+        .plain.splitlines()[0]
+        .startswith(
+            sp.EVIDENCE_WORDS["user_mediated_intent"] + " · low · com.imagepicker"
+        )
     )
     ids = rows["ds:identifiers.other"]
     blocks = dict(ids.evidence)
@@ -2433,11 +2437,35 @@ def test_privacy_insight_22_additions_in_the_lens() -> None:
         "refers to com.example.scooter.invite.Invite"
     )
     consent = dict(rows["consent:consent_controls_only"].evidence)
-    assert sp.CONSENT_DETAIL["consent_controls_only"] in consent["Consent (static)"].plain
+    assert (
+        sp.CONSENT_DETAIL["consent_controls_only"] in consent["Consent (static)"].plain
+    )
     texts = [t for r in data.rows for t in _inspector_texts(r)]
     problems = [p for t in texts for p in _claims(t)]
     assert not problems, problems
     assert not set(GLYPHS) & set("\n".join(texts) + data.summary)
+
+
+def test_privacy_consent_cell_is_short_and_bridges_are_listed_once() -> None:
+    summary = _v22_summary()
+    twin = {**sp.sites_by_id(summary)["cs-0009"], "id": "cs-0010"}
+    summary["call_sites"].append(twin)
+    photos = next(r for r in summary["rows"] if r["data_type"] == "photo_video.photos")
+    photos["call_site_ids"].append("cs-0010")
+    data = build_privacy(_facts(summary))
+    rows = {r.key: r for r in data.rows}
+    blocks = dict(rows["ds:photo_video.photos"].evidence)
+    assert len(blocks["Bridge entry points (static)"].plain.splitlines()) == 1
+    assert len(blocks["Call sites (static)"].plain.splitlines()) == 2
+    consent = rows["consent:consent_controls_only"]
+    assert consent.cells[1].plain == "consent controls only"
+    assert consent.subtitle == "consent controls in the code, no consent SDK"
+    widest = max(len(w) for w in app_lens.CONSENT_CELL.values())
+    assert widest <= len("no ads or analytics SDK")
+    summary["consent"]["verdict"] = "telepathic_consent"
+    data = build_privacy(_facts(summary))
+    consent = next(r for r in data.rows if r.key == "consent:telepathic_consent")
+    assert consent.cells[1].plain == "other"
 
 
 def test_privacy_without_the_additions_shows_no_new_blocks() -> None:
@@ -2463,8 +2491,9 @@ def test_a_code_less_apk_never_reads_zero() -> None:
     coverage = data.rows[0]
     assert coverage.key == "coverage"
     assert coverage.cells[1].plain == "no code analysed"
-    assert dict(coverage.evidence)["Coverage (static)"].plain == (
-        sp.REDUCTION_DETAIL["no_dex"]
+    assert (
+        dict(coverage.evidence)["Coverage (static)"].plain
+        == (sp.REDUCTION_DETAIL["no_dex"])
     )
     empty = build_privacy(_facts(_v22_summary(no_dex=True, rows=False)))
     assert empty.summary.startswith("no code analysed, none from the manifest")
