@@ -357,6 +357,7 @@ def acquisition_record(
     mark: dict | None = None,
     clock: dict | None = None,
     serial: str | None = None,
+    actor: str | None = None,
 ) -> dict:
     """The ``acquisition.json`` of one pull (see ``watchlist_store``).
 
@@ -370,6 +371,9 @@ def acquisition_record(
     ``device_clock`` is the device clock sample of the pull (host - device
     offsets, see :mod:`sandroid.core.device_clock`): device times here
     (``mtime``) are on the device clock. ``serial``: the device pulled from.
+    ``actor``: who asked (``"ai"`` for the AI tools), when the caller named
+    one -- the record itself then says an AI quick look / pull was the AI's,
+    not only the timeline; left out when None.
     """
 
     def _device_entry(device_path: str) -> dict:
@@ -407,7 +411,7 @@ def acquisition_record(
         )
     file_set = _set_summary(path, basename, device, main_local, companion_entries)
     file_type = file_inspect.identify(current / basename, name=basename)
-    return {
+    record = {
         "schema_version": 2,
         "device_path": path,
         "package": watchlist_store.package_of(path),
@@ -431,6 +435,9 @@ def acquisition_record(
             else "no on-device sha256 (sha256sum failed: no root or no device)"
         ),
     }
+    if actor is not None:
+        record["actor"] = actor
+    return record
 
 
 def baseline_message(version: Path) -> str:
@@ -851,7 +858,7 @@ def _pull_version_locked(
     pulled_at = datetime.now()
     record = acquisition_record(
         path, current, basename, device, pulled_companions, pulled_at,
-        trigger, event_time, mark, clock, serial,
+        trigger, event_time, mark, clock, serial, actor=actor,
     )  # fmt: skip
     if rewind is not None:
         record["rewind"] = rewind
@@ -1046,7 +1053,7 @@ def _pull_quicklook_locked(
     now = datetime.now()
     record = acquisition_record(
         path, staging, basename, device, pulled, now, trigger, None,
-        _resolve_mark(active_mark, now), clock, serial,
+        _resolve_mark(active_mark, now), clock, serial, actor=actor,
     )  # fmt: skip
     kept = watchlist_store.keep_quicklook(path, staging, record)
     seq = timeline_pull(

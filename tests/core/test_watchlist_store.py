@@ -557,6 +557,7 @@ class TestPullCore:
         record = watchlist_store.version_record(outcome.version_dir)
         assert (record["trigger"], record["serial"]) == ("ai", "emu-7")
         assert record["mark"] == mark
+        assert record["actor"] == "ai"
         assert record["device_clock"] == {"off_wall": 0.0}
         assert record["type"]["kind"]
         assert outcome.file_type is not None
@@ -617,6 +618,8 @@ class TestPullCore:
         device = _Device({CORE_PATH: "one"})
         first = watch_pull.pull_quicklook(CORE_PATH, access=device.access())
         assert first.kind == "quicklook"
+        # No actor given: the record names none.
+        assert "actor" not in watchlist_store.quicklook_record(CORE_PATH)
         device.files[CORE_PATH] = "two"
         second = watch_pull.pull_quicklook(
             CORE_PATH, access=device.access(), actor="ai"
@@ -625,6 +628,10 @@ class TestPullCore:
         assert watchlist_store.quicklook_file(CORE_PATH).read_text() == "two"
         record = watchlist_store.quicklook_record(CORE_PATH)
         assert (record["trigger"], record["serial"]) == ("quicklook", "emu-7")
+        # The AI's quick look says so in the record itself, not only the
+        # timeline; the trigger stays "quicklook".
+        assert record["actor"] == "ai"
+        assert second.record["actor"] == "ai"
         assert watchlist_store.version_dirs(CORE_PATH) == []
 
     def test_a_failing_core_step_is_an_error_outcome_never_raised(self):
