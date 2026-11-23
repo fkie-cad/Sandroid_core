@@ -2233,7 +2233,8 @@ def test_dialog_cancel_and_stop_publish_cancelled(monkeypatch, tmp_path, cache_r
 def test_privacy_fallback_equals_insights_privacy_profile():
     """The fallback is for an Insight without profiles, which has no static
     privacy layer either: the layer's module is left out of the comparison
-    (it passes with Insight 2.1.1 and with the layer)."""
+    (it passes with Insight 2.1.1 and with the layer).
+    """
     import copy
 
     profiles = pytest.importorskip("dexray_insight.core.profiles")

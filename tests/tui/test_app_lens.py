@@ -7,13 +7,20 @@ spotlight package comes from a patched ``SpotlightPanel._current_package``.
 
 from __future__ import annotations
 
+import dataclasses
+import json
+import os
+import re
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from pilot_helpers import boot, settle, until
+from privacy_fakes import GLYPHS, file_hit, flow_hit, install
 
+from sandroid.services import static_privacy as sp
 from sandroid.services.app_info_service import (
     AppOpEntry,
     AppOpsState,
@@ -35,6 +42,7 @@ from sandroid.tui.widgets.app_lens import (
     build_defences,
     build_identity,
     build_permissions,
+    build_privacy,
     build_trackers,
     route_text,
 )
@@ -206,6 +214,8 @@ class FakeService:
     extra_ops: list[AppOpEntry] = []
     gates: dict[tuple[str, str], threading.Event] = {}
     version: dict[str, str] = {PKG: "4.2.0", OTHER: "9.9"}
+    #: The Insight summary served for PKG (None: :data:`INSIGHT`).
+    insight: dict | None = None
 
     def __init__(self, serial):
         self.serial = serial
@@ -249,7 +259,7 @@ class FakeService:
                 overview=dict(OVERVIEW, package=package),
                 meta=META,
                 insight=(
-                    INSIGHT
+                    (FakeService.insight or INSIGHT)
                     if package == PKG and package not in FakeService.no_insight
                     else None
                 ),
@@ -308,6 +318,7 @@ def fake(monkeypatch):
     FakeService.footprint_dirs = []
     FakeService.extra_ops = []
     FakeService.gates = {}
+    FakeService.insight = None
     state = {"pkg": PKG}
     monkeypatch.setattr(app_lens, "make_service", FakeService)
     monkeypatch.setattr(SpotlightPanel, "_current_package", lambda self: state["pkg"])
@@ -1910,3 +1921,371 @@ def test_static_cache_row_names_the_security_findings() -> None:
     assert _security_text(meta) == "3 security findings (3 high)"
     assert _security_text({"insight": {"security_findings": None}}) is None
     assert _security_text({}) is None
+
+
+# --------------------------------------------------------------------------
+# PRIVACY (static)
+# --------------------------------------------------------------------------
+
+_FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "insight"
+_BANNED = re.compile(
+    r"\b(collects|collected|shares|shared|sends|sent|reads|are read|passes)\b",
+    re.IGNORECASE,
+)
+_HEDGES = ("can", "may", "code that", "documents", "documentation", "declared")
+
+
+def _claims(text: str) -> list[str]:
+    """Static text that claims an action (design §4.5 vocabulary rule)."""
+    out = []
+    for match in _BANNED.finditer(text or ""):
+        window = " ".join(text[: match.start()].lower().split()[-3:])
+        if not any(re.search(rf"\b{re.escape(w)}\b", window) for w in _HEDGES):
+            out.append(f"{match.group(0)!r} in {text!r}")
+    return out
+
+
+def _privacy_summary() -> dict:
+    data = json.loads((_FIXTURES / "privacy_summary.json").read_text())
+    return data["privacy_analysis"]
+
+
+def _privacy_static(summary, *, privacy_layer=None) -> StaticOverview:
+    insight = {**INSIGHT, "privacy_analysis": summary}
+    info = {"summary": insight}
+    if privacy_layer is not None:
+        info["privacy_layer"] = privacy_layer
+    static = StaticOverview(package=PKG, overview=OVERVIEW, meta={"insight": info})
+    static.set_insight(insight)
+    return static
+
+
+def _facts(summary, **kw) -> AppFacts:
+    return AppFacts(
+        package=PKG, static=_privacy_static(summary), static_state="ready", **kw
+    )
+
+
+def _plain_texts(data) -> list[str]:
+    return [r.text for r in [*data.rows, *data.hidden_rows]]
+
+
+def _inspector_texts(row, *, runtime: bool = False) -> list[str]:
+    """Plain text of a row's Inspector blocks (the runtime block only when
+    ``runtime``). References quote statute and standard titles: exempt.
+    """
+    out = []
+    for heading, body in row.evidence:
+        if heading == "References" and not runtime:
+            continue
+        if (heading == "Seen at runtime (privacy scan)") != runtime:
+            continue
+        out.append(heading)
+        out.append(body.plain if hasattr(body, "plain") else str(body))
+    return out
+
+
+def test_privacy_states_never_say_zero() -> None:
+    sp.reset_privacy_layer_cache()
+    try:
+        no_insight = build_privacy(AppFacts(package=PKG, static_state="missing"))
+        assert no_insight.rows[0].text == ANALYSIS_HINT
+        checking = build_privacy(AppFacts(package=PKG))
+        assert "checking" in checking.rows[0].text
+        # Insight 2.1.1 (no layer): not analysed, and why.
+        static = _static_with(INSIGHT)
+        data = build_privacy(AppFacts(package=PKG, static=static, static_state="ready"))
+        assert data.summary == "privacy not analysed"
+        assert data.rows[0].text == (
+            "privacy not analysed in the last static analysis; it needs a "
+            "Dexray Insight with the privacy layer (the installed one has none)"
+        )
+        assert not data.rows[0].inspectable
+        switched_off = _static_with(INSIGHT, privacy_layer=True)
+        text = build_privacy(AppFacts(package=PKG, static=switched_off)).rows[0].text
+        assert text.endswith("it was switched off in that run")
+        failed = {"schema_version": 1, "status": "failure", "errors": ["oom"]}
+        data = build_privacy(_facts(failed))
+        assert data.rows[0].text == "privacy analysis failed: oom; press a to retry"
+        newer = {"schema_version": 2, "status": "success", "errors": []}
+        data = build_privacy(_facts(newer))
+        assert "newer Dexray Insight (format 2)" in data.rows[0].text
+        for d in (no_insight, checking, data):
+            assert not re.search(r"\b0 data", d.summary + d.rows[0].text)
+    finally:
+        sp.reset_privacy_layer_cache()
+
+
+def test_privacy_rows_groups_hidden_rows_and_summary() -> None:
+    hit = flow_hit("f1", marker_id="gaid", recipient="Adjust", app=PKG)
+    data = build_privacy(
+        _facts(
+            _privacy_summary(),
+            privacy_hits=[hit],
+            privacy_observable=sp.observable_types(["gaid", "gps.latitude"]),
+            privacy_active=True,
+        )
+    )
+    assert data.summary == (
+        "12 data types · 5 SDK-documented · 3 code can access · 1 seen leaving · "
+        "consent: TCF keys read only (Insight, cached) · 1 unattributed call site"
+    )
+    assert data.columns == ("data type", "static", "via", "conf.", "seen")
+    assert data.compact_columns == ("data type", "static", "seen")
+    groups = []
+    for row in data.rows:
+        if row.group not in groups:
+            groups.append(row.group)
+    assert groups == [
+        "Location",
+        "Personal info",
+        "Contacts",
+        "App activity",
+        "App info and performance",
+        "Device or other IDs",
+        "Consent",
+        "Findings",
+    ]
+    assert data.hidden_label == "permission-only data types"
+    assert [r.key for r in data.hidden_rows] == [
+        "ds:photo_video.photos",
+        "ds:photo_video.videos",
+        "ds:audio.music_files",
+        "ds:storage.files_docs",
+    ]
+    ids = next(r for r in data.rows if r.key == "ds:identifiers.other")
+    assert ids.text.startswith("Device or other IDs SDK documents it Adjust, Braze")
+    assert ids.cells[4].plain == "sent to Adjust"
+    precise = next(r for r in data.rows if r.key == "ds:location.precise_location")
+    assert precise.cells[4].plain == "not seen"
+    crash = next(r for r in data.rows if r.key == "ds:app_performance.crash_logs")
+    assert crash.cells[4].plain == "no profile value"
+    assert crash.cells[2].plain.startswith("Firebase Crashlytics (SDK documents")
+    keys = [r.key for r in data.rows]
+    assert "consent:tcf_reader_only" in keys
+    assert keys[-5:] == [
+        "finding:no_consent_mechanism",
+        "finding:sdk_identifier_access_without_consent",
+        "finding:non_resettable_identifier",
+        "finding:sdk_collection_default_on",
+        "finding:sdk_sink_with_app_data",
+    ]
+    # Inspector: call sites with origin, caller, API, reachability, confidence.
+    blocks = dict(ids.evidence)
+    sites = blocks["Call sites (static)"].plain.splitlines()
+    assert sites[0].startswith("Braze · bo.app.bj.b · Settings.Secure.getString")
+    assert "unattributed (obfuscated)" in sites[1]
+    assert sites[2].endswith("reached from app code · medium")
+    assert "confidence that the code or SDK can access" in blocks["Status"].plain
+    assert "Adjust" in blocks["Possible sharing"].plain
+    assert "sent to Adjust" in blocks["Seen at runtime (privacy scan)"].plain
+    assert "gaid" in blocks["Seen at runtime (privacy scan)"].plain
+    ga = blocks["SDKs that document collecting it"].plain
+    assert "Google Analytics for Firebase (advertising_id): switched off in the " in ga
+    assert ids.raw["seen"]["marker_ids"] == ["gaid"]
+    assert "MASWE-0068" in blocks["References"].plain
+
+
+def test_privacy_zero_rows_and_synthetic_rows() -> None:
+    summary = _privacy_summary()
+    empty = {
+        **summary,
+        "rows": [],
+        "call_sites": [],
+        "findings": [],
+        "counts": {**summary["counts"], "rows": 0, "likely_collected": 0},
+    }
+    data = build_privacy(_facts(empty, privacy_active=True))
+    assert data.rows[0].text == "no data types found by static analysis"
+    assert data.summary.startswith("no data types found by static analysis")
+    assert "0 data types" not in data.summary
+    # A type seen at runtime without a static row: static "not found".
+    phone = flow_hit("f2", marker_id="phone_number", app=PKG)
+    stored = file_hit("/data/data/x/shared_prefs/p.xml", label="contacts.0.name")
+    stored = dataclasses.replace(stored, source={**stored.source, "package": PKG})
+    data = build_privacy(
+        _facts(empty, privacy_hits=[phone, stored], privacy_active=True)
+    )
+    synthetic = [r for r in data.rows if r.key.startswith("ds:")]
+    assert [r.key for r in synthetic] == [
+        "ds:personal.phone_number",
+        "ds:contacts.contacts",
+    ]
+    assert synthetic[0].text.startswith("Phone number not found")
+    assert synthetic[0].cells[4].plain == "sent to Meta"
+    assert synthetic[1].cells[4].plain == "stored on device"
+    assert [r.group for r in synthetic] == ["Personal info", "Contacts"]
+
+
+def test_privacy_section_wording_and_no_glyphs() -> None:
+    hit = flow_hit("f1", marker_id="gaid", recipient="Adjust", app=PKG)
+    data = build_privacy(
+        _facts(_privacy_summary(), privacy_hits=[hit], privacy_active=True)
+    )
+    static_texts = [data.summary]
+    runtime_texts = []
+    for row in [*data.rows, *data.hidden_rows]:
+        cells = [c.plain if hasattr(c, "plain") else str(c) for c in row.cells]
+        static_texts += cells[:4]  # the 5th cell is the runtime seen column
+        runtime_texts.append(cells[4] if len(cells) > 4 else "")
+        static_texts += [row.title, row.subtitle or ""]
+        static_texts += _inspector_texts(row)
+        runtime_texts += _inspector_texts(row, runtime=True)
+    problems = [p for t in static_texts for p in _claims(t)]
+    assert not problems, problems
+    everything = "\n".join(static_texts + runtime_texts)
+    assert not set(GLYPHS) & set(everything)
+    assert "sent to Adjust" in "\n".join(runtime_texts)
+
+
+def _privacy_snapshot(fake, observable):
+    def snapshot(package):
+        hits = [h for h in fake.hits() if sp.from_package(h, package) is True]
+        return sp.RuntimeSnapshot(
+            hits=hits, observable=frozenset(observable), scan_active=True
+        )
+
+    return snapshot
+
+
+async def test_privacy_section_pilot(fake, monkeypatch):
+    """Headless: the fixture summary in the App lens, the Inspector, and a
+    new privacy hit updating the seen column through the listener.
+    """
+    FakeService.insight = {**INSIGHT, "privacy_analysis": _privacy_summary()}
+    privacy = install(
+        monkeypatch, [flow_hit("f1", marker_id="gaid", recipient="Adjust", app=PKG)]
+    )
+    observable = sp.observable_types(["gaid", "gps.latitude"])
+    monkeypatch.setattr(sp, "runtime_snapshot", _privacy_snapshot(privacy, observable))
+    app = _app()
+    async with app.run_test(size=(160, 45)) as pilot:
+        ms = await boot(app, pilot)
+        sections = _sections(ms)
+        await until(pilot, lambda: _loaded(sections))
+        assert any(
+            getattr(cb, "__self__", None) is sections for cb in privacy.listeners
+        )
+        section = sections.section("privacy")
+        await until(pilot, lambda: "1 seen leaving" in _band(section))
+        band = _band(section)
+        assert band.startswith("PRIVACY (static)   12 data types · 5 SDK-documented")
+        assert "consent: TCF keys read only (Insight, cached)" in band
+        titles = [_band(s).split("   ")[0] for s in sections.sections()]
+        assert titles.index("PRIVACY (static)") == titles.index("TRACKERS & SDKs") + 1
+        texts = _texts(section)
+        assert texts[0].startswith("LOCATION")
+        assert any(t.startswith("CONSENT") for t in texts)
+        assert any(t.startswith("FINDINGS") for t in texts)
+        assert any("+4 permission-only data types" in t for t in texts)
+        assert not set(GLYPHS) & set("\n".join(texts) + band)
+        # Enter on the IDs row: the Inspector with its call sites.
+        section.focus()
+        await settle(pilot)
+        index = next(
+            i
+            for i, r in enumerate(section.rows_shown)
+            if r.key == "ds:identifiers.other"
+        )
+        section.move_cursor(row=index)
+        await pilot.press("enter")
+        await settle(pilot)
+        content = ms.inspector_content
+        assert content.key == "app:privacy:ds:identifiers.other"
+        assert content.title == "PRIVACY · Device or other IDs"
+        evidence = dict(content.tabs[0][1])
+        sites = evidence["Call sites (static)"].plain
+        assert "Adjust · com.adjust.sdk.Reflection.getAdvertisingInfoObject" in sites
+        assert "Braze · bo.app.bj.b" in sites
+        assert not set(GLYPHS) & set(
+            "\n".join(getattr(b, "plain", "") for b in evidence.values())
+        )
+        # A new hit (worker thread) refreshes the seen column, and the open
+        # Inspector follows.
+        precise = next(
+            r for r in section.rows_shown if r.key == "ds:location.precise_location"
+        )
+        assert precise.cells[4].plain == "not seen"
+        privacy.add(flow_hit("f2", marker_id="gps.latitude", app=PKG))
+        await until(
+            pilot,
+            lambda: next(
+                r.cells[4].plain
+                for r in section.rows_shown
+                if r.key == "ds:location.precise_location"
+            )
+            == "sent to Meta",
+        )
+        assert "2 seen leaving" in _band(section)
+
+    def lens_listeners():
+        return [
+            cb for cb in privacy.listeners if getattr(cb, "__self__", None) is sections
+        ]
+
+    assert not lens_listeners()  # removed on unmount
+
+
+async def test_privacy_section_says_not_analysed_with_insight_2_1_1(fake):
+    """The test venv's Insight has no privacy layer: never "0 found"."""
+    sp.reset_privacy_layer_cache()
+    app = _app()
+    try:
+        async with app.run_test(size=(160, 45)) as pilot:
+            ms = await boot(app, pilot)
+            sections = _sections(ms)
+            await until(pilot, lambda: _loaded(sections))
+            section = sections.section("privacy")
+            assert _band(section) == "PRIVACY (static)   privacy not analysed"
+            assert _texts(section)[0].startswith(
+                "privacy not analysed in the last static analysis"
+            )
+    finally:
+        sp.reset_privacy_layer_cache()
+
+
+@pytest.mark.skipif(
+    not os.environ.get("SANDROID_PRIVACY_PILOT_JSON"),
+    reason="SANDROID_PRIVACY_PILOT_JSON (a real Insight main result) not set",
+)
+async def test_privacy_section_pilot_real_insight(fake, monkeypatch, tmp_path):
+    """A real Insight result: record it, read it back like the lens, show it."""
+    from sandroid.services import app_info_service as ais
+
+    results = json.loads(Path(os.environ["SANDROID_PRIVACY_PILOT_JSON"]).read_text())
+    results = results.get("main", results)
+    monkeypatch.setattr(ais, "default_apk_cache_root", lambda: tmp_path / "cache")
+    key = ais.record_insight_result(["a" * 64], results, package=PKG)
+    assert key
+    cache = ais.ApkCache()
+    cache.write_entry(key, overview=dict(OVERVIEW, package=PKG), meta_updates={})
+    monkeypatch.setattr(
+        ais,
+        "device_split_hashes",
+        lambda package, serial=None: [("base.apk", "a" * 64)],
+    )
+    static = ais.get_static_overview(PKG, cache=cache, allow_pull=False)
+    assert static.insight
+    assert isinstance(static.insight.get("privacy_analysis"), dict)
+    FakeService.insight = static.insight
+    install(monkeypatch, [])
+    app = _app()
+    async with app.run_test(size=(160, 45)) as pilot:
+        ms = await boot(app, pilot)
+        sections = _sections(ms)
+        await until(pilot, lambda: _loaded(sections))
+        section = sections.section("privacy")
+        band = _band(section)
+        assert band.startswith("PRIVACY (static)   ")
+        assert "data type" in band or "no data types found" in band
+        rows = [r for r in section.rows_shown if r.key.startswith("ds:")]
+        assert rows or "no data types found" in band
+        assert not set(GLYPHS) & set("\n".join(_texts(section)) + band)
+        if rows:
+            section.focus()
+            await settle(pilot)
+            section.move_cursor(row=section.rows_shown.index(rows[0]))
+            await pilot.press("enter")
+            await settle(pilot)
+            evidence = dict(ms.inspector_content.tabs[0][1])
+            assert "Call sites (static)" in evidence

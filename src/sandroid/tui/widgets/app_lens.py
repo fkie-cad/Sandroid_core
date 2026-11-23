@@ -2,12 +2,16 @@
 
 The App lens (:class:`~sandroid.tui.widgets.spotlight_panel.SpotlightPanel`)
 keeps its live state, bypass row and lifecycle actions on top; below them
-:class:`AppLensSections` holds seven sections, each one
+:class:`AppLensSections` holds eight sections, each one
 :class:`LensSection` (a ``DataTable`` under a tinted header band -- its
 ``panel`` top border -- that carries the title and a one-line summary):
 
 IDENTITY · PERMISSIONS · EXPOSURE · MANIFEST & NETWORK · TRACKERS & SDKs ·
-DATA · SUSPECTED DEFENCES (static)
+PRIVACY (static) · DATA · SUSPECTED DEFENCES (static)
+
+PRIVACY (static) is Dexray Insight's draft Data safety label (what the code
+can access, what bundled SDKs document) next to what the privacy scan saw
+leave the device or land in storage (:mod:`sandroid.services.static_privacy`).
 
 Layout: a blank line between sections; the key/value sections share one
 right-aligned label gutter (:data:`LABEL_WIDTH`) with the status rows above;
@@ -118,6 +122,7 @@ SECTIONS: tuple[tuple[str, str], ...] = (
     ("exposure", "EXPOSURE"),
     ("manifest", "MANIFEST & NETWORK"),
     ("trackers", "TRACKERS & SDKs"),
+    ("privacy", "PRIVACY (static)"),
     ("data", "DATA"),
     ("defences", "SUSPECTED DEFENCES (static — not observed)"),
 )
@@ -277,6 +282,14 @@ class AppFacts:
     defences: list[Any] = field(default_factory=list)
     static_state: str = "checking"
     appops_at: float = 0.0
+    #: The privacy scan's hits of this app (``static_privacy.runtime_snapshot``).
+    privacy_hits: list[Any] = field(default_factory=list)
+    #: Data safety types the active identity profile can show at runtime.
+    privacy_observable: frozenset[str] = frozenset()
+    #: The privacy scan runs (an identity profile is active).
+    privacy_active: bool = False
+    #: ``{profile value id: value kind}`` of the active profile.
+    privacy_vid_kinds: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -1599,6 +1612,530 @@ def build_trackers(f: AppFacts) -> SectionData:
     return SectionData(cols, rows, summary + " (Insight, cached)", zebra=True)
 
 
+# -- PRIVACY (static) ------------------------------------------------------
+
+#: Columns of the PRIVACY section (full / narrow lens).
+PRIVACY_COLUMNS = ("data type", "static", "via", "conf.", "seen")
+PRIVACY_COMPACT = ("data type", "static", "seen")
+#: Call sites listed per data type in the Inspector.
+PRIVACY_SITES_SHOWN = 20
+
+
+def _tone(name: str) -> str:
+    """A lens palette colour by token name (``warn``, ``accent``, ``dim``,
+    ``muted``, ``text``).
+    """
+    return getattr(_c(), name, "") or ""
+
+
+def _status_tone(status: Any) -> str:
+    if status == "likely_collected":
+        return _tone("warn")
+    if status == "may_be_collected":
+        return _tone("text")
+    return _tone("dim")
+
+
+def _conf_tone(conf: Any) -> str:
+    return {"high": _tone("warn"), "medium": _tone("text")}.get(str(conf), _tone("dim"))
+
+
+def _lines(lines: Iterable[str], style: str = "") -> Text:
+    return _t("\n".join(lines) or "—", style)
+
+
+def _privacy_placeholder(
+    text: str, summary: str, style: str | None = None
+) -> SectionData:
+    return SectionData(
+        PRIVACY_COLUMNS,
+        [_placeholder("privacy", text, len(PRIVACY_COLUMNS), style)],
+        summary,
+        show_header=False,
+        compact_columns=PRIVACY_COMPACT,
+    )
+
+
+def _privacy_refs(summary: dict[str, Any], ids: Iterable[Any]) -> Text:
+    refs = summary.get("compliance_refs")
+    refs = refs if isinstance(refs, dict) else {}
+    lines = []
+    for ref_id in ids or ():
+        ref = refs.get(ref_id)
+        if isinstance(ref, dict):
+            line = f"{ref.get('display') or ref_id}: {ref.get('title') or ''}".rstrip(
+                ": "
+            )
+            if ref.get("url"):
+                line += f"\n  {ref['url']}"
+            lines.append(line)
+        else:
+            lines.append(str(ref_id))
+    return _lines(lines, _tone("dim"))
+
+
+def _seen_block(seen: Any, names: dict[str, str]) -> Text:
+    """The "Seen at runtime (privacy scan)" block: observed hits only."""
+    from sandroid.services.static_privacy import seen_words
+
+    words, _tone_name = seen_words(seen)
+    lines = [words]
+    if seen is not None and seen.state in ("sent", "stored"):
+        lines.append(
+            f"{seen.hit_count} hit record"
+            + "s" * (seen.hit_count != 1)
+            + (
+                f", the first at {time.strftime('%H:%M:%S', time.localtime(seen.first_at))}"
+                if seen.first_at
+                else ""
+            )
+        )
+        if seen.recipients:
+            lines.append(
+                "Recipients: "
+                + ", ".join(
+                    f"{label} ({party} party)" for label, party in seen.recipients
+                )
+            )
+        if seen.sdk_match:
+            lines.append(
+                "A recipient matches an SDK of this row: "
+                + ", ".join(names.get(s, s) for s in seen.sdk_match)
+            )
+        if seen.marker_ids:
+            lines.append("Markers: " + ", ".join(seen.marker_ids))
+    elif seen is not None and seen.state == "profile_off":
+        lines.append("The privacy scan runs with an identity profile (6, M).")
+    elif seen is not None and seen.state == "no_profile_value":
+        lines.append("The identity profile seeds no value of this type.")
+    elif seen is not None and seen.state == "not_seen":
+        lines.append("The profile seeds a value of this type; no hit so far.")
+    return _t("\n".join(lines))
+
+
+def _privacy_row(
+    summary: dict[str, Any], row: dict[str, Any], seen: Any, catalogue: str
+) -> Row:
+    from sandroid.services.static_privacy import (
+        COLLECTS_STATUS_WORDS,
+        DISCLAIMER,
+        EVIDENCE_WORDS,
+        SHARING_REASONS,
+        STATUS_WORDS,
+        call_site_line,
+        origin_display,
+        sdk_names,
+        seen_words,
+        sites_by_id,
+        via_text,
+        word_of,
+    )
+
+    dt = str(row.get("data_type") or "?")
+    label = str(row.get("label") or dt)
+    status = row.get("status")
+    words = word_of(STATUS_WORDS, status)
+    via, documented = via_text(summary, row)
+    conf = str(row.get("confidence") or "?")
+    seen_text, seen_tone = seen_words(seen)
+    names = sdk_names(summary)
+    sites = sites_by_id(summary)
+    ids = [i for i in row.get("call_site_ids") or [] if i in sites]
+    site_lines = [call_site_line(sites[i]) for i in ids[:PRIVACY_SITES_SHOWN]]
+    total = row.get("call_site_count")
+    total = total if isinstance(total, int) else len(ids)
+    if total > len(site_lines):
+        site_lines.append(f"+{total - len(site_lines)} more in the Insight result file")
+    perms = list(row.get("permissions") or [])
+    sdk_lines = []
+    for sid in row.get("sdks_collecting") or []:
+        sdk = next(
+            (
+                s
+                for s in summary.get("sdks") or []
+                if isinstance(s, dict) and s.get("id") == sid
+            ),
+            {},
+        )
+        for c in sdk.get("collects") or []:
+            if not isinstance(c, dict) or c.get("data_type") != dt:
+                continue
+            item = f" ({c['item']})" if c.get("item") else ""
+            sdk_lines.append(
+                f"{names.get(sid, sid)}{item}: "
+                f"{word_of(COLLECTS_STATUS_WORDS, c.get('status'))}"
+            )
+    evidence_lines = []
+    for e in row.get("evidence") or []:
+        if not isinstance(e, dict):
+            continue
+        bits = [word_of(EVIDENCE_WORDS, e.get("kind")), str(e.get("confidence") or "?")]
+        who = e.get("origin") or names.get(str(e.get("sdk_id")), e.get("sdk_id"))
+        if who:
+            bits.append(origin_display(who))
+        for key in ("permission", "flag", "item"):
+            if e.get(key):
+                bits.append(str(e[key]))
+        if e.get("count"):
+            bits.append(f"{e['count']} site" + "s" * (e["count"] != 1))
+        evidence_lines.append(" · ".join(bits))
+    hint = (
+        row.get("sharing_hint") if isinstance(row.get("sharing_hint"), dict) else None
+    )
+    blocks: list[tuple[str, Any]] = [
+        (
+            "Status",
+            _t(
+                f"{words}. Confidence {conf} (confidence that the code or SDK can "
+                f"access this type).\n{DISCLAIMER}\n{catalogue}"
+            ),
+        ),
+        ("Call sites (static)", _lines(site_lines or ["no call site for this type"])),
+        ("Evidence (static)", _lines(evidence_lines)),
+        (
+            "Permissions",
+            _lines(perms or ["no declared permission maps to this type"]),
+        ),
+        (
+            "SDKs that document collecting it",
+            _lines(sdk_lines or ["none of the detected SDKs documents this type"]),
+        ),
+        ("Seen at runtime (privacy scan)", _seen_block(seen, names)),
+    ]
+    if hint:
+        reason = SHARING_REASONS.get(str(hint.get("value")), "")
+        who = ", ".join(names.get(s, s) for s in hint.get("sdk_ids") or [])
+        blocks.append(
+            (
+                "Possible sharing",
+                _t(
+                    f"{reason}\nSDKs: {who or '—'} · confidence "
+                    f"{hint.get('confidence') or '?'}"
+                ),
+            )
+        )
+    blocks.append(("References", _privacy_refs(summary, row.get("compliance") or [])))
+    label_cell = _t(_cut(label, 28))
+    static_cell = _t(words, _status_tone(status))
+    seen_cell = _t(_cut(seen_text, 32), _tone(seen_tone))
+    return Row(
+        key=f"ds:{dt}",
+        cells=(
+            label_cell,
+            static_cell,
+            _t(_cut(via, 46), _tone("dim") if documented else ""),
+            _t(conf, _conf_tone(conf)),
+            seen_cell,
+        ),
+        compact=(label_cell, static_cell, seen_cell),
+        title=label,
+        subtitle=f"{row.get('category_label') or ''} · {words} (static)",
+        evidence=blocks,
+        raw={
+            "row": row,
+            "call_sites": [sites[i] for i in ids],
+            "seen": seen.to_dict() if seen is not None else None,
+        },
+        group=str(row.get("category_label") or "other"),
+    )
+
+
+def _synthetic_privacy_row(dt: str, seen: Any) -> Row:
+    """A data type seen at runtime that static analysis did not find."""
+    from sandroid.services.static_privacy import LABELS, NOT_FOUND_WORDS, seen_words
+
+    label, category_label = LABELS.get(dt, (dt, "other"))
+    seen_text, seen_tone = seen_words(seen)
+    label_cell = _t(_cut(label, 28))
+    static_cell = _t(NOT_FOUND_WORDS, _tone("dim"))
+    seen_cell = _t(_cut(seen_text, 32), _tone(seen_tone))
+    return Row(
+        key=f"ds:{dt}",
+        cells=(label_cell, static_cell, _t("—", _tone("dim")), _t(""), seen_cell),
+        compact=(label_cell, static_cell, seen_cell),
+        title=label,
+        subtitle=f"{category_label} · seen at runtime, not found statically",
+        evidence=[
+            (
+                "Status",
+                _t(
+                    "Static analysis found no code or SDK for this type; the "
+                    "privacy scan saw it at runtime. Code loaded at runtime, "
+                    "native code and obfuscated SDKs are not analysed statically."
+                ),
+            ),
+            ("Seen at runtime (privacy scan)", _seen_block(seen, {})),
+        ],
+        raw={"data_type": dt, "seen": seen.to_dict() if seen is not None else None},
+        group=category_label,
+    )
+
+
+def _consent_rows(summary: dict[str, Any]) -> list[Row]:
+    from sandroid.services.static_privacy import (
+        CONSENT_WORDS,
+        consent_text,
+        origin_display,
+        word_of,
+    )
+
+    consent = summary.get("consent")
+    consent = consent if isinstance(consent, dict) else {}
+    verdict = str(consent.get("verdict") or "other")
+    words = consent_text(summary)
+    keys = []
+    lines = [word_of(CONSENT_WORDS, consent.get("verdict"))]
+    for name, label in (
+        ("tcf", "IAB TCF"),
+        ("gpp", "IAB GPP"),
+        ("us_privacy", "US privacy"),
+    ):
+        ch = consent.get(name) if isinstance(consent.get(name), dict) else {}
+        if ch.get("keys"):
+            keys += list(ch["keys"])
+            how = " and ".join(
+                w
+                for w, on in (
+                    ("code that reads them", ch.get("reads")),
+                    ("code that writes them", ch.get("writes")),
+                )
+                if on
+            )
+            lines.append(
+                f"{label}: {', '.join(ch['keys'])}" + (f" ({how})" if how else "")
+            )
+    if consent.get("google_additional_consent"):
+        lines.append("Google Additional Consent: code that can read it")
+    controls = []
+    for c in consent.get("controls") or []:
+        if not isinstance(c, dict):
+            continue
+        origin = c.get("origin") if isinstance(c.get("origin"), dict) else {}
+        who = origin.get("name") or origin.get("type") or "unattributed"
+        n = c.get("call_site_count") or 0
+        controls.append(
+            f"{c.get('label') or c.get('api_id')} · {origin_display(who)} · "
+            f"{n} call site" + "s" * (n != 1)
+        )
+    via = ", ".join(keys[:3]) + (f" +{len(keys) - 3}" if len(keys) > 3 else "")
+    rows = [
+        Row(
+            key=f"consent:{verdict}",
+            cells=(
+                _t("consent"),
+                _t(
+                    _cut(words, 36), _tone("warn") if verdict == "none_detected" else ""
+                ),
+                _t(_cut(via or "—", 46), _tone("dim")),
+                _t(""),
+                _t(""),
+            ),
+            compact=(_t("consent"), _t(_cut(words, 36)), _t("")),
+            title="Consent",
+            subtitle=words,
+            evidence=[
+                ("Consent (static)", _lines(lines)),
+                ("Consent controls in the code", _lines(controls or ["none found"])),
+            ],
+            raw=consent,
+            group="Consent",
+        )
+    ]
+    for cmp in consent.get("cmps") or []:
+        if not isinstance(cmp, dict):
+            continue
+        name = str(cmp.get("name") or cmp.get("id") or "?")
+        conf = str(cmp.get("confidence") or "?")
+        rows.append(
+            Row(
+                key=f"consent:{cmp.get('id') or name}",
+                cells=(
+                    _t(_cut(name, 28)),
+                    _t("consent SDK"),
+                    _t(""),
+                    _t(conf, _conf_tone(conf)),
+                    _t(""),
+                ),
+                compact=(_t(_cut(name, 28)), _t("consent SDK"), _t("")),
+                title=name,
+                subtitle="consent SDK (static)",
+                evidence=[
+                    ("Consent SDK", _t(f"{name}, detected with {conf} confidence."))
+                ],
+                raw=cmp,
+                group="Consent",
+            )
+        )
+    return rows
+
+
+def _finding_rows(summary: dict[str, Any]) -> list[Row]:
+    from sandroid.services.static_privacy import sdk_names
+
+    names = sdk_names(summary)
+    labels = {
+        str(r.get("data_type")): str(r.get("label") or r.get("data_type"))
+        for r in summary.get("rows") or []
+        if isinstance(r, dict)
+    }
+    rows = []
+    for f in summary.get("findings") or []:
+        if not isinstance(f, dict):
+            continue
+        fid = str(f.get("id") or "?")
+        title = str(f.get("title") or fid)
+        severity = str(f.get("severity") or "?")
+        conf = str(f.get("confidence") or "?")
+        sdks = [names.get(s, s) for s in f.get("sdk_ids") or []]
+        types = [labels.get(t, t) for t in f.get("data_types") or []]
+        n = f.get("call_site_count") or 0
+        sev_style = _tone("warn") if severity in ("medium", "high") else _tone("dim")
+        detail = [
+            f"Severity {severity}, confidence {conf}.",
+            f"SDKs: {', '.join(sdks) or '—'}",
+            f"Data types: {', '.join(types) or '—'}",
+            f"{n} call site" + "s" * (n != 1),
+        ]
+        rows.append(
+            Row(
+                key=f"finding:{fid}",
+                cells=(
+                    _t(_cut(title, 28)),
+                    _t(severity, sev_style),
+                    _t(_cut(", ".join(sdks) or "—", 46), _tone("dim")),
+                    _t(conf, _conf_tone(conf)),
+                    _t(""),
+                ),
+                compact=(_t(_cut(title, 28)), _t(severity, sev_style), _t("")),
+                title=title,
+                subtitle=f"finding (static) · {severity}",
+                evidence=[
+                    ("Finding (static)", _t(str(f.get("summary") or ""))),
+                    ("Details", _lines(detail)),
+                    ("References", _privacy_refs(summary, f.get("compliance") or [])),
+                ],
+                raw=f,
+                group="Findings",
+            )
+        )
+    return rows
+
+
+def build_privacy(f: AppFacts) -> SectionData:
+    """PRIVACY (static): Insight's draft Data safety label joined with the
+    privacy scan's runtime hits ("may" next to "does").
+    """
+    from sandroid.services.static_privacy import (
+        category_index,
+        consent_text,
+        join,
+        privacy_state,
+        synthetic_types,
+    )
+
+    state, words = privacy_state(f.static)
+    if state == "no_insight":
+        note = static_note(f) if f.static_state in ("checking", "analysing") else None
+        return _privacy_placeholder(
+            note or ANALYSIS_HINT,
+            note or "no Insight result",
+            _tone("warn") if note else None,
+        )
+    if state != "analysed":
+        short = {
+            "not_analysed": "privacy not analysed",
+            "failed": "privacy analysis failed",
+            "unsupported": "privacy section in an unsupported format",
+        }.get(state, state)
+        style = _tone("warn") if state == "failed" else None
+        return _privacy_placeholder(words, short, style)
+    summary = f.static.insight["privacy_analysis"]
+    seen = join(
+        summary,
+        f.privacy_hits,
+        f.package,
+        f.privacy_observable,
+        f.privacy_active,
+        f.privacy_vid_kinds,
+    )
+    catalogue = (
+        f"Catalogue {summary.get('catalogue_version') or '?'}, Dexray Insight "
+        f"{summary.get('insight_version') or '?'}."
+    )
+    entries: list[tuple[int, int, Row, bool]] = []
+    for n, row in enumerate(summary.get("rows") or []):
+        if not isinstance(row, dict):
+            continue
+        entries.append(
+            (
+                category_index(row.get("category")),
+                n,
+                _privacy_row(
+                    summary, row, seen.get(str(row.get("data_type"))), catalogue
+                ),
+                bool(row.get("hidden_by_default")),
+            )
+        )
+    extra = synthetic_types(summary, seen)
+    for n, dt in enumerate(extra):
+        entries.append(
+            (
+                category_index(dt.split(".", 1)[0]),
+                10_000 + n,
+                _synthetic_privacy_row(dt, seen[dt]),
+                False,
+            )
+        )
+    entries.sort(key=lambda e: (e[0], e[1]))
+    rows = [r for _c_, _n, r, hidden in entries if not hidden]
+    hidden_rows = [r for _c_, _n, r, hidden in entries if hidden]
+    counts = summary.get("counts") if isinstance(summary.get("counts"), dict) else {}
+    total = counts.get("rows")
+    if not isinstance(total, int):
+        total = len(summary.get("rows") or [])
+    if total == 0:
+        rows.insert(
+            0,
+            _placeholder(
+                "no-rows",
+                "no data types found by static analysis",
+                len(PRIVACY_COLUMNS),
+            ),
+        )
+    rows += _consent_rows(summary) + _finding_rows(summary)
+    leaving = sum(1 for s in seen.values() if s.state == "sent")
+    if total:
+        parts = [f"{total} data type" + "s" * (total != 1)]
+        likely = counts.get("likely_collected") or 0
+        may = counts.get("may_be_collected") or 0
+        if likely:
+            parts.append(f"{likely} SDK-documented")
+        if may:
+            parts.append(f"{may} code can access")
+    else:
+        parts = ["no data types found by static analysis"]
+    if leaving or f.privacy_active:
+        parts.append(f"{leaving} seen leaving")
+    parts.append(f"consent: {consent_text(summary)} (Insight, cached)")
+    unattributed = counts.get("call_sites_unattributed") or 0
+    if unattributed:
+        parts.append(
+            f"{unattributed} unattributed call site" + "s" * (unattributed != 1)
+        )
+    if words:  # partial
+        parts.append(words)
+    return SectionData(
+        PRIVACY_COLUMNS,
+        rows,
+        " · ".join(parts),
+        hidden_rows=hidden_rows,
+        hidden_label="permission-only data types",
+        hidden_short="permission-only types",
+        compact_columns=PRIVACY_COMPACT,
+        zebra=True,
+    )
+
+
 # -- DATA ------------------------------------------------------------------
 
 
@@ -1809,6 +2346,7 @@ BUILDERS: dict[str, Callable[[AppFacts], SectionData]] = {
     "exposure": build_exposure,
     "manifest": build_manifest,
     "trackers": build_trackers,
+    "privacy": build_privacy,
     "data": build_data,
     "defences": build_defences,
 }
@@ -2388,7 +2926,7 @@ def _not_installed(facts: Any) -> bool:
 
 
 class AppLensSections(Vertical):
-    """The App lens's seven sections and the off-thread data behind them."""
+    """The App lens's eight sections and the off-thread data behind them."""
 
     class RefreshDone(Message):
         """An announced (``u``) refresh ended.
@@ -2442,6 +2980,13 @@ class AppLensSections(Vertical):
         self._workers: set[Any] = set()
         self._inflight_lock = threading.Lock()
         self._inflight_workers = 0
+        # PRIVACY (static): the privacy scan / identity listeners (worker
+        # threads) post one coalesced refresh of the runtime snapshot.
+        self._privacy_listening: tuple[Any, Any] = (None, None)
+        self._privacy_post = threading.Event()
+        self._privacy_inflight = False
+        self._privacy_again = False
+        self._privacy_stale = False
 
     # -- compose ---------------------------------------------------------
 
@@ -2468,6 +3013,7 @@ class AppLensSections(Vertical):
             self.app.theme_changed_signal.subscribe(self, self._repaint_for_theme)
         except Exception:
             logger.debug("App lens: no theme signal", exc_info=True)
+        self._attach_privacy_listeners()
 
     def _repaint_for_theme(self, _theme: Any = None) -> None:
         """Re-render the rows: their Rich colors come from the theme's tokens."""
@@ -2477,6 +3023,7 @@ class AppLensSections(Vertical):
 
     def on_unmount(self) -> None:
         self.shutdown()
+        self._detach_privacy_listeners()
         try:
             from sandroid.tui.controllers.quit_controller import (
                 unregister_shutdown_hook,
@@ -2615,6 +3162,7 @@ class AppLensSections(Vertical):
                     "static_state": state,
                 },
             )
+            post(self._apply, token, rid, _privacy_updates(package))
             overview = getattr(static, "overview", None)
             post(
                 self._apply,
@@ -2732,6 +3280,7 @@ class AppLensSections(Vertical):
         the quit's untracked-work check finds none of them.
         """
         self._lens_closed = True
+        self._detach_privacy_listeners()
         with self._inflight_lock:
             busy = self._inflight_workers > 0
         if busy:
@@ -2924,6 +3473,9 @@ class AppLensSections(Vertical):
         """The App lens became visible: catch up if stale."""
         if self.facts is None:
             return
+        if self._privacy_stale:
+            self._privacy_stale = False
+            self._start_privacy()
         age = time.monotonic() - self._last_runtime
         # Static analysis may have finished elsewhere: no Insight yet means
         # the TRACKERS section still says "press a" -- re-read the cache.
@@ -2955,6 +3507,93 @@ class AppLensSections(Vertical):
             # too, so the rows say so and a reinstall shows its new facts.
             kinds |= {*EVENT_KINDS, "details"}
         self._start_runtime(kinds)
+
+    # -- PRIVACY (static): runtime side ------------------------------------
+
+    def _attach_privacy_listeners(self) -> None:
+        """Hits and identity status changes refresh the PRIVACY section (a
+        profile or mode change alters "profile off" / "no profile value"
+        without any hit).
+        """
+        privacy = ident = None
+        try:
+            from sandroid.services.privacy_scan import get_privacy_scan_service
+
+            privacy = get_privacy_scan_service()
+            privacy.add_listener(self._on_privacy_hit)
+        except Exception:
+            privacy = None
+            logger.debug("App lens: no privacy scan listener", exc_info=True)
+        try:
+            from sandroid.services.identity import get_identity_service
+
+            ident = get_identity_service()
+            ident.add_status_listener(self._on_identity_status)
+        except Exception:
+            ident = None
+            logger.debug("App lens: no identity listener", exc_info=True)
+        self._privacy_listening = (privacy, ident)
+
+    def _detach_privacy_listeners(self) -> None:
+        privacy, ident = self._privacy_listening
+        self._privacy_listening = (None, None)
+        if privacy is not None:
+            try:
+                privacy.remove_listener(self._on_privacy_hit)
+            except Exception:
+                pass
+        if ident is not None:
+            try:
+                ident.remove_status_listener(self._on_identity_status)
+            except Exception:
+                pass
+
+    def _on_privacy_hit(self, _record: Any) -> None:
+        self._post_privacy()  # worker thread
+
+    def _on_identity_status(self, _statuses: Any) -> None:
+        self._post_privacy()  # worker thread
+
+    def _post_privacy(self) -> None:
+        """One UI-thread refresh for a burst of hits (any thread)."""
+        if self._privacy_post.is_set() or self._lens_closed:
+            return
+        self._privacy_post.set()
+        if not self._ui.post(self._privacy_changed):
+            self._privacy_post.clear()
+
+    def _privacy_changed(self) -> None:
+        self._privacy_post.clear()
+        if self.facts is None:
+            return
+        if not is_shown(self):
+            self._privacy_stale = True  # on_lens_activated catches up
+            return
+        self._start_privacy()
+
+    def _start_privacy(self) -> None:
+        """Re-read the runtime snapshot off-thread (one at a time)."""
+        if self.facts is None:
+            return
+        if self._privacy_inflight:
+            self._privacy_again = True
+            return
+        token = self._token()
+        package = token[0]
+        rid = self._next_rid()
+        self._privacy_inflight = True
+
+        def work() -> None:
+            self._ui.post(self._apply, token, rid, _privacy_updates(package))
+            self._ui.post(self._privacy_done)
+
+        self._run(work, "app-lens-privacy", self._privacy_done)
+
+    def _privacy_done(self) -> None:
+        self._privacy_inflight = False
+        if self._privacy_again:
+            self._privacy_again = False
+            self._start_privacy()
 
     # -- applying results (UI thread) --------------------------------------
 
@@ -3095,6 +3734,19 @@ def _data_dir_of(details: Any) -> str | None:
     return str(data_dir) if data_dir else None
 
 
+def _privacy_updates(package: str | None) -> dict[str, Any]:
+    """The PRIVACY section's runtime facts (worker thread; never raises)."""
+    from sandroid.services.static_privacy import runtime_snapshot
+
+    snap = runtime_snapshot(package)
+    return {
+        "privacy_hits": snap.hits,
+        "privacy_observable": snap.observable,
+        "privacy_active": snap.scan_active,
+        "privacy_vid_kinds": snap.vid_kinds,
+    }
+
+
 def _affected(kinds: set[str]) -> set[str]:
     """Sections that show the given fact kinds."""
     out: set[str] = set()
@@ -3109,6 +3761,10 @@ def _affected(kinds: set[str]) -> set[str]:
             "defences": {"defences", "manifest"},
             "static_state": set(BUILDERS),
             "pid": {"identity"},
+            "privacy_hits": {"privacy"},
+            "privacy_observable": {"privacy"},
+            "privacy_active": {"privacy"},
+            "privacy_vid_kinds": {"privacy"},
         }.get(kind, set(BUILDERS))
     return out
 
@@ -3126,6 +3782,7 @@ __all__ = [
     "build_identity",
     "build_manifest",
     "build_permissions",
+    "build_privacy",
     "build_trackers",
     "row_content",
 ]

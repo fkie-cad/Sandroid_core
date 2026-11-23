@@ -54,7 +54,8 @@ _ALLOWED_BEFORE = ("can", "may", "code that", "documents", "documentation", "dec
 
 def claims(text: str) -> list[str]:
     """Matches of a banned word not preceded (within 3 words) by an allowed
-    hedge. Empty = the text passes the vocabulary rule."""
+    hedge. Empty = the text passes the vocabulary rule.
+    """
     out = []
     for match in _BANNED.finditer(text or ""):
         window = " ".join(text[: match.start()].lower().split()[-3:])
@@ -493,9 +494,10 @@ def test_row_sdks_and_report_rows() -> None:
 
 
 def test_runtime_snapshot_filters_package_and_profile(monkeypatch) -> None:
+    from privacy_fakes import install
+
     from sandroid.core.privacy_markers import Marker
     from sandroid.services import identity, privacy_scan
-    from privacy_fakes import install
 
     mine = _flow("my_ad")
     other_fp = dataclasses.replace(_flow("my_ad"), fp="fpOld")

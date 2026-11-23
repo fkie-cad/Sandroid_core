@@ -19,7 +19,8 @@ threads; UI updates are always marshalled back to the Textual main thread.
 
 Below the live state the lens shows what the app is, may do, exposes and
 resists (IDENTITY · PERMISSIONS · EXPOSURE · MANIFEST & NETWORK · TRACKERS &
-SDKs · DATA · SUSPECTED DEFENCES): :class:`~.app_lens.AppLensSections`,
+SDKs · PRIVACY (static) · DATA · SUSPECTED DEFENCES):
+:class:`~.app_lens.AppLensSections`,
 which owns that data (off-thread loads, generation-tagged results). Enter
 inspects the selected row, Space starts / resumes the app.
 """
