@@ -586,6 +586,12 @@ class SpotlightPanel(Widget):
         self._last_running_state: bool | None = None
         # Guard against overlapping blocking actions (spawn/kill/restart).
         self._action_inflight = False
+        # Bumped when a lifecycle action starts and ends: a poll sample
+        # whose tick saw another value overlapped an action (it is stale).
+        self._action_gen = 0
+        # The package Shift+K is killing, while its worker runs: the poll
+        # keeps running then, but may only report the app gone.
+        self._killing: str | None = None
         self._filter_timer = None
         # Layout mode from the panel width (on_resize).
         self._compact = False
@@ -1383,12 +1389,16 @@ class SpotlightPanel(Widget):
         No-op when nothing is selected or a lifecycle action is in flight
         (Start/Restart/Kill own the PID while they run — the poll must not
         clobber their set_pid with a stale sample taken during the force-stop
-        window). While another tab is shown only every
-        ``_HIDDEN_POLL_EVERY``-th tick polls. A single in-flight guard also
-        skips the tick if the previous worker is still running so a slow ADB
-        call can never stack up.
+        window). Kill is the exception: its ``am force-stop`` and teardown can
+        take many seconds after the process died, so the poll keeps running
+        and may report the app gone (never a live PID) meanwhile. While
+        another tab is shown only every ``_HIDDEN_POLL_EVERY``-th tick polls.
+        A single in-flight guard also skips the tick if the previous worker
+        is still running so a slow ADB call can never stack up.
         """
-        if self._poll_inflight or self._action_inflight:
+        if self._poll_inflight:
+            return
+        if self._action_inflight and self._killing is None:
             return
         package = self._current_package()
         if not package:
@@ -1410,7 +1420,7 @@ class SpotlightPanel(Widget):
             epoch = None
         self._poll_inflight = True
         self.run_worker(
-            functools.partial(self._poll_worker, package, epoch),
+            functools.partial(self._poll_worker, package, epoch, self._action_gen),
             name="spotlight_pid_poll",
             exclusive=False,
             thread=True,
@@ -1433,12 +1443,17 @@ class SpotlightPanel(Widget):
             return True
         return getattr(dm, "active_device", True) is not None
 
-    def _poll_worker(self, package: str, epoch: int | None = None) -> None:
+    def _poll_worker(
+        self, package: str, epoch: int | None = None, gen: int | None = None
+    ) -> None:
         """Worker-thread body of the poll. Writes PID; refreshes on change.
 
         The sample is tagged with the package and selection epoch it was
         taken for: when the selection moved while ADB answered, the reading
-        belongs to the old app and is dropped (R3-B1).
+        belongs to the old app and is dropped (R3-B1). ``gen`` is the
+        :attr:`_action_gen` of the tick: a sample that overlapped a lifecycle
+        action is dropped too (a PID read just before Shift+K landed after
+        the kill and showed the dead app running again).
         """
         pid = None
         try:
@@ -1455,9 +1470,15 @@ class SpotlightPanel(Widget):
         finally:
             self._poll_inflight = False
 
+        # Shift+K is still tearing down: the app being gone is news the
+        # header should show now, a live PID is the process still dying.
+        if self._killing is not None:
+            if pid is None and self._killing == package:
+                self._report_killed(package, epoch)
+            return
         # A lifecycle action that started while we were sampling owns the PID;
         # don't overwrite its set_pid with this (now stale) reading.
-        if self._action_inflight:
+        if self._action_inflight or (gen is not None and gen != self._action_gen):
             return
 
         try:
@@ -1487,6 +1508,29 @@ class SpotlightPanel(Widget):
             self._post(self.refresh_panel)
         elif identity_changed:
             self._post(self._repaint_text)
+
+    def _report_killed(self, package: str, epoch: int | None = None) -> None:
+        """Shift+K's app is gone (worker thread): clear its PID and say so.
+
+        Publishing (``announce_pid``), so the header and this panel stop
+        showing the dead PID now, not when the kill's teardown ends. Only
+        ``package``'s record, and only in the selection ``epoch`` (if given).
+
+        Args:
+            package: The app being killed.
+            epoch: The selection epoch the death was seen in, if known.
+        """
+        try:
+            spotlight = self._spotlight()
+            if epoch is not None and spotlight.selection_epoch() != epoch:
+                return  # the selection moved meanwhile
+            changed = spotlight.announce_pid(None, package)
+        except Exception:
+            logger.debug("Clearing the killed app's PID failed", exc_info=True)
+            return
+        self._last_running_state = False
+        if changed:
+            self._post(self.refresh_panel)
 
     @staticmethod
     def _parse_am_process_attached(dump: str, pid: int) -> bool:
@@ -2174,6 +2218,14 @@ class SpotlightPanel(Widget):
         package = spotlight.get_effective_package()
         if not package:
             return False, "No spotlight app selected"
+        self._killing = package  # the poll may report the app gone meanwhile
+        try:
+            return self._kill_and_tear_down(spotlight, package)
+        finally:
+            self._killing = None
+
+    def _kill_and_tear_down(self, spotlight, package: str) -> tuple[bool, str]:
+        """Body of :meth:`_work_kill` (worker thread)."""
         from sandroid.core.adb import Adb
 
         # force_stop FIRST (see _work_restart): unloading on a live process can
@@ -2185,6 +2237,9 @@ class SpotlightPanel(Widget):
         except Exception as exc:
             logger.warning(f"Keeping the bypasses armed failed: {exc}")
         Adb.force_stop(package)
+        # The app is gone: the header says so now, not after the teardown
+        # below (stopping tools, unloading hooks), which can take seconds.
+        self._report_killed(package)
         time.sleep(0.5)
         # The bypasses that were on stay armed (intent): Space starts with them.
         kept: list[str] = []
@@ -2283,6 +2338,7 @@ class SpotlightPanel(Widget):
             self._notify("Spotlight action already in progress…", "warning")
             return
         self._action_inflight = True
+        self._action_gen += 1
 
         def _job() -> None:
             executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
@@ -2309,6 +2365,8 @@ class SpotlightPanel(Widget):
                 # Never wedge: clear the guard no matter how work() ended, and
                 # do not wait on a possibly-hung worker thread.
                 executor.shutdown(wait=False)
+                self._killing = None  # also when the watchdog abandoned it
+                self._action_gen += 1
                 self._action_inflight = False
                 self._post(self.refresh_panel)
 

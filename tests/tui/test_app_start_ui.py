@@ -1231,3 +1231,143 @@ async def test_shift_u_unloads_the_picked_app_after_a_confirmation(monkeypatch):
         await until(pilot, lambda: bypass.unloaded == [OTHER])
         await until(pilot, lambda: tasks.stopped == ["fritap"])  # not PKG's
         await until(pilot, lambda: any("Unloaded" in n for n in notes))
+
+
+# -- Shift+K: the header drops the dead PID at once ----------------------------------
+
+
+def _headless_panel(monkeypatch, svc, sample):
+    """A SpotlightPanel off any app; ``sample(package)`` stands in for pidof."""
+    from sandroid.core.adb import Adb
+
+    monkeypatch.setattr(services, "get_spotlight_service", lambda: svc)
+    monkeypatch.setattr(
+        Adb,
+        "get_pid_for_package_name",
+        staticmethod(lambda package, **kw: sample(package)),
+    )
+    panel = SpotlightPanel()
+    posted: list = []
+    monkeypatch.setattr(panel, "_post", lambda fn, *a: posted.append(fn))
+    for name in ("_reconcile_paused_flag", "_read_identity_gap"):
+        monkeypatch.setattr(panel, name, lambda *a, **k: None)
+    monkeypatch.setattr(
+        panel, "_bypass", lambda: SimpleNamespace(prune_parked=lambda: None)
+    )
+    return panel, posted
+
+
+def _spotlight(pid=77):
+    svc = SpotlightService(job_manager_factory=lambda: None)
+    svc.set_app(PKG, pid=pid)
+    return svc
+
+
+async def test_shift_k_clears_the_pid_before_the_slow_teardown(monkeypatch):
+    """The app vanished but the header said "● running pid N" until the
+    kill's teardown (stopping tools, unloading hooks) was over.
+    """
+    svc, _ran = _panel_env(monkeypatch)
+    _bypass_env(monkeypatch)
+    announced: list = []
+    real_announce = svc.announce_pid
+
+    def _announce(pid, package=None):
+        announced.append((pid, package))
+        return real_announce(pid, package)
+
+    monkeypatch.setattr(svc, "announce_pid", _announce)
+    seen: list = []
+    monkeypatch.setattr(
+        SpotlightPanel,
+        "_stop_app_tasks",
+        lambda self, package: seen.append(svc.get_pid()) or 0,
+    )
+    app = _Harness()
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        panel = app.query_one(SpotlightPanel)
+        ok, _msg = panel._work_kill()
+    assert ok
+    assert seen == [None]  # already cleared when the teardown ran
+    assert announced == [(None, PKG)]  # published: the header repaints
+    assert panel._killing is None
+
+
+def test_the_poll_reports_the_killed_app_gone_during_the_teardown(monkeypatch):
+    """``am force-stop`` returned 4 s after the process died (API 35):
+    while Shift+K runs, the poll may say the app is gone.
+    """
+    svc = _spotlight()
+    panel, posted = _headless_panel(monkeypatch, svc, lambda package: None)
+    panel._action_inflight = True
+    panel._killing = PKG
+
+    panel._poll_worker(PKG, svc.selection_epoch(), panel._action_gen)
+
+    assert svc.get_pid() is None
+    assert panel._last_running_state is False
+    assert panel.refresh_panel in posted
+
+
+def test_the_poll_never_shows_a_live_pid_while_killing(monkeypatch):
+    """A sample of the still-dying process is no news: it is dropped."""
+    svc = _spotlight(pid=None)
+    panel, posted = _headless_panel(monkeypatch, svc, lambda package: 77)
+    panel._action_inflight = True
+    panel._killing = PKG
+
+    panel._poll_worker(PKG, svc.selection_epoch(), panel._action_gen)
+
+    assert svc.get_pid() is None
+    assert posted == []
+
+
+def test_a_pid_sampled_before_shift_k_does_not_revive_the_app(monkeypatch):
+    """The poll read the PID, Shift+K killed the app while adb answered,
+    and the late sample wrote the dead PID back ("● running pid N").
+    """
+    svc = _spotlight()
+    panel = None
+
+    def _sample(package):
+        # The whole kill runs while adb answers: it starts and ends an action.
+        panel._action_gen += 2
+        svc.set_pid(None)
+        return 77
+
+    panel, posted = _headless_panel(monkeypatch, svc, _sample)
+    gen = panel._action_gen
+
+    panel._poll_worker(PKG, svc.selection_epoch(), gen)
+
+    assert svc.get_pid() is None
+    assert posted == []
+
+
+def test_a_poll_without_an_action_still_writes_the_pid(monkeypatch):
+    """The guard drops only samples that overlapped an action."""
+    svc = _spotlight(pid=None)
+    panel, posted = _headless_panel(monkeypatch, svc, lambda package: 4242)
+
+    panel._poll_worker(PKG, svc.selection_epoch(), panel._action_gen)
+
+    assert svc.get_pid() == 4242  # e.g. Android restarted it under a new PID
+    assert panel.refresh_panel in posted
+
+
+@pytest.mark.parametrize(("killing", "polls"), [(PKG, True), (None, False)])
+def test_the_poll_tick_runs_during_a_kill_only(monkeypatch, killing, polls):
+    """Start/Restart own the PID (no poll); a kill lets the poll run."""
+    svc = _spotlight()
+    panel, _posted = _headless_panel(monkeypatch, svc, lambda package: None)
+    started: list = []
+    monkeypatch.setattr(panel, "run_worker", lambda *a, **k: started.append(a))
+    monkeypatch.setattr(panel, "_is_active_child", lambda: True)
+    monkeypatch.setattr(SpotlightPanel, "_device_attached", staticmethod(lambda: True))
+    panel._action_inflight = True
+    panel._killing = killing
+
+    panel._poll_running_state()
+
+    assert bool(started) is polls
