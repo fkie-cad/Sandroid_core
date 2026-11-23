@@ -765,6 +765,27 @@ function _suJavaTier() {
     // Android 16 Module.findExportByName(null, ...) is unreliable for these
     // statically-linked-but-exported symbols, so we walk modules (the same
     // "enumerate, don't trust global lookups" stance as the cronet tier).
+    //
+    // Only APP-shipped shared libraries are walked. mbedTLS / MNS live in the
+    // app's own .so files, never in the platform, and findExportByName parses
+    // the module's ELF in memory WITHOUT a fault guard: on a Flutter + GMS app
+    // (com.weather.Weather) GmsCore's DynamiteLoader maps an .odex
+    // (split_DynamiteLoader_installtime.odex) only partly, and parsing it
+    // SIGSEGVed the gum-js-loop thread ~1 s after every spawn, killing the app
+    // (the "spawns 4 times then closes" loop). .odex/.oat/.vdex/.art/.jar and
+    // platform paths are therefore skipped.
+    var _MBED_SKIP_DIRS = ['/system/', '/apex/', '/vendor/', '/product/',
+                           '/system_ext/', '/odm/'];
+    function _mbedCandidate(m) {
+        var n = (m.name || '').toLowerCase();
+        if (n.slice(-3) !== '.so') return false;   // .odex / .oat / .vdex / .art / .jar
+        if (n.indexOf('frida-agent') !== -1) return false;
+        var p = m.path || '';
+        for (var i = 0; i < _MBED_SKIP_DIRS.length; i++) {
+            if (p.indexOf(_MBED_SKIP_DIRS[i]) === 0) return false;
+        }
+        return true;
+    }
     function resolveAnyExport(name) {
         var addr = null;
         if (_mbedTargetModule) {
@@ -774,6 +795,7 @@ function _suJavaTier() {
         }
         try {
             Process.enumerateModules().some(function(m) {
+                if (!_mbedCandidate(m)) return false;
                 try { var a = m.findExportByName(name); if (a && !a.isNull()) { addr = a; return true; } }
                 catch (e) {}
                 return false;

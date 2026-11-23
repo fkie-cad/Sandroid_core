@@ -1475,3 +1475,61 @@ def test_state_listeners_hear_armed_and_active_changes(bypass_service):
     bypass_service.remove_state_listener(cb)
     bypass_service.disarm_all()
     assert calls == [1, 1, 1, 1]
+
+
+# -- SSL mbedTLS tier: the all-module export walk -------------------------------
+
+
+def _ssl_source() -> str:
+    from sandroid.analysis.ssl_unpin import SSLUnpinManager
+
+    return SSLUnpinManager.FRIDA_SCRIPT
+
+
+def test_mbedtls_export_walk_only_parses_app_shared_libraries(tmp_path) -> None:
+    """com.weather.Weather (Flutter + GMS) died ~1 s after every spawn with
+    the SSL bypass: the mbedTLS tier ran ``findExportByName`` on every module,
+    and parsing GmsCore's partly mapped ``split_DynamiteLoader_installtime.odex``
+    SIGSEGVed the agent thread. The walk must skip platform libraries and every
+    non-``.so`` mapping.
+    """
+    import json
+    import shutil
+    import subprocess
+
+    src = _ssl_source()
+    walk = src[src.index("function resolveAnyExport(") :]
+    walk = walk[: walk.index("\n    }\n") + 6]
+    assert "if (!_mbedCandidate(m)) return false;" in walk
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node not installed; JS behaviour check skipped")
+    start = src.index("var _MBED_SKIP_DIRS")
+    end = src.index("function resolveAnyExport(")
+    modules = {
+        "libstartup.so": "/data/app/~~x/com.facebook.stella-y/lib/arm64/libstartup.so",
+        "libapp.so": "/data/data/com.example/lib-main/libapp.so",
+        "split_DynamiteLoader_installtime.odex": (
+            "/data/app/~~y/com.google.android.gms-z/oat/arm64/"
+            "split_DynamiteLoader_installtime.odex"
+        ),
+        "base.odex": "/data/app/~~x/com.weather.Weather-y/oat/arm64/base.odex",
+        "libssl.so": "/system/lib64/libssl.so",
+        "libart.so": "/apex/com.android.art/lib64/libart.so",
+        "frida-agent-64.so": "/memfd:frida-agent-64.so (deleted)",
+    }
+    harness = tmp_path / "walk.js"
+    harness.write_text(
+        src[start:end]
+        + "var mods = "
+        + json.dumps(modules)
+        + ";\nvar out = {};\n"
+        + "for (var n in mods) out[n] = _mbedCandidate({name: n, path: mods[n]});\n"
+        + "console.log(JSON.stringify(out));\n"
+    )
+    out = subprocess.run(
+        [node, str(harness)], capture_output=True, text=True, timeout=30, check=True
+    )
+    picked = {name for name, ok in json.loads(out.stdout).items() if ok}
+    assert picked == {"libstartup.so", "libapp.so"}
