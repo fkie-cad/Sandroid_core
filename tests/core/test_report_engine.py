@@ -12,6 +12,7 @@ here). Two tests at the end use the real module once it exists.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import json
 import re
@@ -1084,6 +1085,218 @@ class TestPrivacy:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# What the app may collect (static)
+# ---------------------------------------------------------------------------
+
+_STATIC_BANNED = re.compile(
+    r"\b(collects|collected|shares|shared|sends|sent|reads|are read|passes)\b",
+    re.IGNORECASE,
+)
+_STATIC_HEDGES = ("can", "may", "code that", "documents", "documentation", "declared")
+_INSIGHT_FIXTURES = Path(__file__).resolve().parent.parent / "fixtures" / "insight"
+_TUI_TESTS = str(Path(__file__).resolve().parent.parent / "tui")
+
+
+def _static_claims(text: str) -> list[str]:
+    out = []
+    for match in _STATIC_BANNED.finditer(text or ""):
+        window = " ".join(text[: match.start()].lower().split()[-3:])
+        if not any(re.search(rf"\b{re.escape(w)}\b", window) for w in _STATIC_HEDGES):
+            out.append(f"{match.group(0)!r} in {text!r}")
+    return out
+
+
+def _hit(marker_id, sec, **kw):
+    if _TUI_TESTS not in sys.path:
+        sys.path.append(_TUI_TESTS)
+    from privacy_fakes import flow_hit
+
+    kw.setdefault("app", "com.x")
+    t = (BASE + timedelta(seconds=sec)).timestamp()
+    return flow_hit(f"f{sec}", marker_id=marker_id, t=t, **kw)
+
+
+class TestPrivacyStatic:
+    @pytest.fixture
+    def cache(self, monkeypatch, tmp_path):
+        from sandroid.services import app_info_service as ais
+
+        monkeypatch.setattr(
+            ais, "default_apk_cache_root", lambda: tmp_path / "apk_cache"
+        )
+        return ais
+
+    def _record(self, ais, section="fixture") -> str:
+        data = json.loads((_INSIGHT_FIXTURES / "privacy_section.json").read_text())
+        results = {"apk_overview": {"general_info": {"package_name": "com.x"}}}
+        if section == "fixture":
+            results["privacy_analysis"] = data["privacy_analysis"]
+        elif section is not None:
+            results["privacy_analysis"] = section
+        return ais.record_insight_result(["5" * 64], results)
+
+    def _seed(self, session, *, coverage=True, line=True, key=None):
+        import tomli_w
+
+        from sandroid.core.privacy_markers import Marker
+
+        tl = session.tl
+        folder = tl.folder
+        if line:
+            tl.add(
+                2, "static", "insight", "static analysis of com.x",
+                pkg="com.x", data={"apk_key": key, "package": "com.x"},
+            )  # fmt: skip
+        markers = [
+            Marker("gaid", "3b9f0c1d-1111-2222-3333-444455556666", "uuid"),
+            Marker("gps.latitude", "52.520008", "latitude", group="gps"),
+        ]
+        (folder / "identity").mkdir(exist_ok=True)
+        record = {
+            "fingerprint": "fp1",
+            "markers": [
+                {"id": m.id, "value": m.value, "kind": m.kind, "label": m.label,
+                 "forms": [], "group": m.group, "tag": m.tag}
+                for m in markers
+            ],
+        }  # fmt: skip
+        (folder / "identity" / "001-p.toml").write_text(tomli_w.dumps(record))
+        tl.add(
+            3, "identity", "applied", "identity applied",
+            data={"fingerprint": "fp1", "markers": 2},
+            ref={"path": "identity/001-p.toml", "sha256": "x"},
+        )  # fmt: skip
+        tl.write()
+        hits = [
+            _hit("gaid", 20, recipient="Adjust", host="app.adjust.com"),
+            _hit("gps.latitude", 21, recipient="Meta"),
+        ]
+        hits[1] = dataclasses.replace(hits[1], fp="fpOld")  # another profile
+        hits.append(_hit("gaid", 22, app="org.other.app"))  # another app
+        (folder / "privacy").mkdir(exist_ok=True)
+        (folder / "privacy" / "hits.jsonl").write_text(
+            "".join(json.dumps(h.to_json()) + "\n" for h in hits)
+        )
+        if coverage:
+            (folder / "privacy" / "coverage.jsonl").write_text(
+                json.dumps({"key": "flow:f20", "fp": "fp1", "skip": None}) + "\n"
+            )
+
+    def _table(self, section) -> dict:
+        return next(b for b in section["blocks"] if b["type"] == "table")
+
+    def _row(self, table, label) -> list:
+        return next(r for r in table["rows"] if r[0] == label)
+
+    def test_no_static_analysis_is_one_sentence(self, session, cache):
+        doc = _build(session, sections=("privacy_static",))
+        section = _section(doc, "privacy_static")
+        assert section["title"] == "What the app may collect (static)"
+        assert [b["type"] for b in section["blocks"]] == ["text"]
+        assert section["blocks"][0]["text"].startswith(
+            "No static analysis of the app was found for this report"
+        )
+
+    def test_section_from_the_timeline_line(self, session, cache):
+        key = self._record(cache)
+        self._seed(session, key=key)
+        doc = _build(session)
+        ids = [s["id"] for s in doc["sections"]]
+        assert ids.index("privacy_static") == ids.index("privacy") + 1
+        section = _section(doc, "privacy_static")
+        intro = section["blocks"][0]["text"]
+        assert intro.startswith(
+            "Dexray Insight's static privacy analysis of com.x lists 12 data "
+            "types: 5 that bundled SDKs document, 3 that the code can access and "
+            "4 possible ones. 1 data type was seen leaving the device"
+        )
+        assert "matched by package name" not in intro
+        table = self._table(section)
+        assert table["columns"] == [
+            "Data type", "Static", "Via", "Confidence", "Seen in this report"
+        ]  # fmt: skip
+        assert self._row(table, "Device or other IDs") == [
+            "Device or other IDs",
+            "SDK documents it",
+            "Adjust, Braze, unattributed · 4 call sites · AD_ID",
+            "high",
+            "sent to Adjust",
+        ]
+        # Seeded and covered, but only another profile's hit: not seen.
+        assert self._row(table, "Precise location")[4] == "not seen"
+        # Not seeded by the profile: not checked.
+        assert self._row(table, "Crash logs")[4] == "not checked"
+        assert len(table["records"]) == 12
+        assert table["records"][-1]["data_type"] == "identifiers.other"
+        heads = [b["text"] for b in section["blocks"] if b["type"] == "heading"]
+        assert heads == ["Draft data safety label", "Consent", "Findings"]
+        consent = next(b for b in section["blocks"] if b["type"] == "kv")
+        assert consent["rows"][0] == ["Verdict", "TCF keys read only"]
+        assert section["blocks"][-1]["text"].startswith("Draft from static analysis.")
+        # Wording: nothing static claims an action; no glyphs.
+        texts = [b.get("text", "") for b in section["blocks"]]
+        texts += [str(c) for r in table["rows"] for c in r[:4]]
+        findings = [b for b in section["blocks"] if b["type"] == "table"][1]
+        texts += [str(c) for r in findings["rows"] for c in r[:4]]
+        problems = [p for t in texts for p in _static_claims(t)]
+        assert not problems, problems
+        glyphs = set("■▲◆●✓✗⚑⌁")
+        assert not glyphs & set(json.dumps(section, ensure_ascii=False))
+        md = report_engine.write_report(doc, session.bundle, formats=("md",))
+        text = md["md"].read_text()
+        assert "## What the app may collect (static)" in text
+        assert "| Device or other IDs | SDK documents it |" in text
+
+    def test_without_coverage_types_are_not_checked(self, session, cache):
+        key = self._record(cache)
+        self._seed(session, key=key, coverage=False)
+        table = self._table(_section(_build(session), "privacy_static"))
+        assert self._row(table, "Precise location")[4] == "not checked"
+        assert self._row(table, "Device or other IDs")[4] == "sent to Adjust"
+
+    def test_fallback_by_package_without_the_line(self, session, cache):
+        self._record(cache)
+        self._seed(session, line=False)
+        section = _section(_build(session), "privacy_static")
+        intro = section["blocks"][0]["text"]
+        assert "matched by package name, not by APK hash" in intro
+        assert self._row(self._table(section), "Device or other IDs")[4] == (
+            "sent to Adjust"
+        )
+
+    def test_not_analysed_and_failed_say_so(self, session, cache):
+        from sandroid.services import static_privacy as sp
+
+        sp.reset_privacy_layer_cache()
+        try:
+            key = self._record(cache, section=None)
+            self._seed(session, key=key)
+            section = _section(_build(session), "privacy_static")
+            assert [b["type"] for b in section["blocks"]] == ["text"]
+            text = section["blocks"][0]["text"]
+            assert text.startswith(
+                "Static privacy: privacy not analysed in the last static analysis"
+            )
+            assert " 0 " not in text
+        finally:
+            sp.reset_privacy_layer_cache()
+
+    def test_a_failed_section_says_so(self, session, cache):
+        failed = {"schema_version": 1, "status": "failure", "errors": ["oom"]}
+        key = self._record(cache, section=failed)
+        self._seed(session, key=key)
+        section = _section(_build(session), "privacy_static")
+        assert section["blocks"] == [
+            {
+                "type": "text",
+                "level": "info",
+                "text": "Static privacy: privacy analysis failed: oom; press a "
+                "to retry.",
+            }
+        ]
+
+
 class TestTranscript:
     def test_sections_in_plan_order_and_schema(self, session):
         doc = _build(session)
@@ -1091,6 +1304,7 @@ class TestTranscript:
             "overview",
             "coverage",
             "privacy",
+            "privacy_static",
             "transcript",
             "results",
             "seal",

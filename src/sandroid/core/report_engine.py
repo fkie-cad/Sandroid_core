@@ -2011,6 +2011,259 @@ def build_privacy(ctx: ReportContext) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Section: what the app may collect (static)
+# ---------------------------------------------------------------------------
+
+#: Matched by the run's ``static/insight`` line (its APK cache key).
+_MATCHED_BY_HASH = "apk_hash"
+#: Matched by the newest cache entry of the package (no line in the scope).
+_MATCHED_BY_PACKAGE = "package"
+
+
+def _last_static_line(ctx: ReportContext) -> dict[str, Any] | None:
+    """The last ``static/insight`` line up to the end of the scope."""
+    end = ctx.span[1] if ctx.span else None
+    last = None
+    for line in ctx.lines:
+        if line.get("src") != "static" or line.get("kind") != "insight":
+            continue
+        if end is not None and line.get("_ts") is not None and line["_ts"] > end:
+            break
+        last = line
+    return last
+
+
+def _scope_packages(ctx: ReportContext, hits: list[Any]) -> list[str]:
+    """Packages of the scope's privacy hits, then of its recordings."""
+    out: list[str] = []
+    for hit in hits:
+        src = getattr(hit, "source", None) or {}
+        sender = src.get("package") if src.get("type") == "file" else src.get("app")
+        for pkg in str(sender or "").split(","):
+            if pkg and pkg not in out:
+                out.append(pkg)
+    for rec in ctx.recordings:
+        for row in rec.get("rows") or []:
+            if (
+                isinstance(row, (list, tuple))
+                and len(row) == 2
+                and row[0] == "App"
+                and row[1]
+                and str(row[1]) not in out
+            ):
+                out.append(str(row[1]))
+    return out
+
+
+def _static_privacy_source(
+    ctx: ReportContext, hits: list[Any]
+) -> tuple[Any, str | None, str | None]:
+    """``(static, package, matched_by)``: a ``StaticOverview``-like object
+    holding the cached Insight summary of the scope's app, else ``None``.
+    """
+    from types import SimpleNamespace
+
+    from sandroid.services.app_info_service import ApkCache, load_insight_results
+
+    cache = ApkCache()
+    line = _last_static_line(ctx)
+    package = None
+    if line is not None:
+        d = _data(line)
+        package = d.get("package") or line.get("pkg") or None
+        key = d.get("apk_key")
+        if isinstance(key, str):
+            try:
+                meta = cache.read_meta(key)
+            except ValueError:
+                meta = None
+            insight = load_insight_results(meta)
+            if insight is not None:
+                static = SimpleNamespace(insight=insight, meta=meta)
+                return static, package or (meta or {}).get("package"), _MATCHED_BY_HASH
+    packages = [package] if package else _scope_packages(ctx, hits)
+    for pkg in packages:
+        for _key, meta in cache.find(pkg):
+            insight = load_insight_results(meta)
+            if insight is not None:
+                static = SimpleNamespace(insight=insight, meta=meta)
+                return static, pkg, _MATCHED_BY_PACKAGE
+    return None, packages[0] if packages else None, None
+
+
+def _privacy_covered(ctx: ReportContext, fp: str | None) -> bool:
+    """The privacy scan covered at least one item (for ``fp``) in this
+    folder: only then can a type be "not seen" rather than "not checked".
+    """
+    if ctx.timeline_dir is None:
+        return False
+    try:
+        from sandroid.services import privacy_scan
+
+        path = ctx.timeline_dir / privacy_scan.FOLDER_NAME / privacy_scan.COVERAGE_FILE
+        with open(path, encoding="utf-8") as handle:
+            for raw in handle:
+                try:
+                    item = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("key") or "").startswith("markers:"):
+                    continue
+                if item.get("skip") not in (None, "unscannable"):
+                    continue
+                if fp and item.get("fp") not in (None, "", fp):
+                    continue
+                return True
+    except OSError:
+        return False
+    except Exception:
+        logger.debug("Report: privacy coverage unreadable", exc_info=True)
+    return False
+
+
+def build_privacy_static(ctx: ReportContext) -> dict:
+    """What the app may collect according to Dexray Insight's static privacy
+    analysis, next to what the privacy scan saw in this report's scope.
+    """
+    from sandroid.services import static_privacy as sp
+
+    hits: list[Any] = []
+    if ctx.timeline_dir is not None:
+        try:
+            from sandroid.services import privacy_scan
+
+            hits, _scanned = privacy_scan.read_hits(ctx.timeline_dir)
+        except Exception:
+            logger.debug("Report: privacy findings unreadable", exc_info=True)
+            hits = []
+    scope = _run_scope(ctx)
+    hits = [h for h in hits if scope is None or scope.covers(h)]
+    static, package, matched_by = _static_privacy_source(ctx, hits)
+    if static is None:
+        return {
+            "blocks": [
+                _text(
+                    "No static analysis of the app was found for this report "
+                    "(a in the App lens runs it)."
+                )
+            ]
+        }
+    state, words = sp.privacy_state(static)
+    if state != "analysed":
+        return {"blocks": [_text(f"Static privacy: {words}.")]}
+    summary = static.insight["privacy_analysis"]
+    last = _last_applied(ctx)
+    applied = _applied_values(ctx, last)
+    fp = (applied[0] if applied else "") or (
+        str(_data(last).get("fingerprint") or "") if last is not None else ""
+    )
+    if fp:
+        hits = [h for h in hits if getattr(h, "fp", "") in ("", fp)]
+    observable = sp.observable_types([m.id for m in applied[1]] if applied else [])
+    covered = _privacy_covered(ctx, fp or None)
+    seen = sp.join(summary, hits, package, observable, True, {})
+    for dt, s in list(seen.items()):
+        if s.state in ("sent", "stored"):
+            continue
+        if not (covered and dt in observable):
+            seen[dt] = sp.Seen("not_checked")
+    rows = sp.report_rows(summary, seen)
+    counts = summary.get("counts") if isinstance(summary.get("counts"), dict) else {}
+    total = counts.get("rows") if isinstance(counts.get("rows"), int) else len(rows)
+    leaving = sum(1 for s in seen.values() if s.state == "sent")
+    who = package or "the app"
+    if total:
+        text = (
+            f"Dexray Insight's static privacy analysis of {who} lists "
+            f"{_plural(total, 'data type')}: {counts.get('likely_collected') or 0} "
+            f"that bundled SDKs document, {counts.get('may_be_collected') or 0} "
+            f"that the code can access and {counts.get('possible') or 0} possible "
+            "ones."
+        )
+    else:
+        text = (
+            f"Dexray Insight's static privacy analysis of {who}: no data types "
+            "found by static analysis."
+        )
+    text += (
+        f" {_plural(leaving, 'data type')} "
+        f"{'was' if leaving == 1 else 'were'} seen leaving the device in this "
+        "report's scope."
+        if covered or leaving
+        else " The privacy scan covered nothing in this report's scope, so "
+        "nothing was checked at runtime."
+    )
+    if matched_by == _MATCHED_BY_PACKAGE:
+        text += " The static result is matched by package name, not by APK hash."
+    if words:
+        text += f" The analysis is {words}."
+    blocks: list[dict] = [_text(text)]
+    blocks.append(_heading("Draft data safety label", 2))
+    blocks.append(
+        {
+            "type": "table",
+            "columns": ["Data type", "Static", "Via", "Confidence",
+                        "Seen in this report"],
+            "rows": [
+                [r["label"], r["static"], r["via"], r["confidence"] or "",
+                 r["seen"]]
+                for r in rows
+            ],
+            "records": rows,
+        }
+    )  # fmt: skip
+    blocks.append(_heading("Consent", 2))
+    consent = summary.get("consent") if isinstance(summary.get("consent"), dict) else {}
+    pairs = [("Verdict", sp.consent_text(summary))]
+    for name, label in (("tcf", "IAB TCF keys"), ("gpp", "IAB GPP keys"),
+                        ("us_privacy", "US privacy keys")):  # fmt: skip
+        ch = consent.get(name) if isinstance(consent.get(name), dict) else {}
+        if ch.get("keys"):
+            pairs.append((label, ", ".join(str(k) for k in ch["keys"])))
+    for c in consent.get("controls") or []:
+        if isinstance(c, dict):
+            origin = c.get("origin") if isinstance(c.get("origin"), dict) else {}
+            pairs.append(
+                (
+                    "Consent control",
+                    f"{c.get('label') or c.get('api_id')} "
+                    f"({sp.origin_display(origin.get('name') or origin.get('type'))})",
+                )
+            )
+    blocks.append({"type": "kv", "rows": _kv_rows(pairs)})
+    findings = [f for f in summary.get("findings") or [] if isinstance(f, dict)]
+    if findings:
+        refs = summary.get("compliance_refs")
+        refs = refs if isinstance(refs, dict) else {}
+        blocks.append(_heading("Findings", 2))
+        blocks.append(
+            {
+                "type": "table",
+                "columns": ["Finding", "Severity", "Confidence", "Summary",
+                            "References"],
+                "rows": [
+                    [str(f.get("title") or f.get("id")), str(f.get("severity")),
+                     str(f.get("confidence")), str(f.get("summary") or ""),
+                     ", ".join(
+                         str((refs.get(i) or {}).get("display") or i)
+                         for i in f.get("compliance") or []
+                     )]
+                    for f in findings
+                ],
+            }
+        )  # fmt: skip
+    blocks.append(
+        _text(
+            f"{sp.DISCLAIMER} Catalogue {summary.get('catalogue_version') or '?'}, "
+            f"Dexray Insight {summary.get('insight_version') or '?'}."
+        )
+    )
+    return {"blocks": blocks}
+
+
+# ---------------------------------------------------------------------------
 # Section: transcript
 # ---------------------------------------------------------------------------
 
@@ -2935,6 +3188,11 @@ SECTION_PLAN: tuple[SectionSpec, ...] = (
         "privacy",
         "Identity data leaving the device",
         build_privacy,
+    ),
+    SectionSpec(
+        "privacy_static",
+        "What the app may collect (static)",
+        build_privacy_static,
     ),
     SectionSpec(
         "transcript",
