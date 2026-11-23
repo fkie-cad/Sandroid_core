@@ -2067,6 +2067,8 @@ class _AutoMarks:
         #: key -> stored marks (resolved).
         self.stored: dict[str, list[dict]] = {}
         self.unresolved = 0
+        #: Why marking stopped early (``cancelled`` / ``deadline``), else None.
+        self.stopped: str | None = None
 
     def _canonical(self, places: list[tuple[Any, str]]) -> list[tuple[dict, str]]:
         from sandroid.services import content_marks as cm
@@ -2097,8 +2099,9 @@ class _AutoMarks:
         locate: Callable[[Mapping[str, Any], Any], list] | None = None,
     ) -> None:
         """Resolve the *places* (``[(place, reason)]``) of one row, or the
-        ones ``locate(row, source)`` finds in the flow detail (Network) or
-        the file resolver (Files). Never raises.
+        ones ``locate(row, source)`` finds (Network: *source* is a
+        zero-argument getter of the flow detail, read only when called;
+        Files: the file resolver). Never raises.
         """
         try:
             if self.lens == "files":
@@ -2111,7 +2114,15 @@ class _AutoMarks:
     def _add_network(self, row: Mapping[str, Any], places: list, locate: Any) -> None:
         from sandroid.services import content_marks as cm
 
-        detail = self.details.flow(row)
+        # The flow's details file is read only when a header / body place
+        # needs it (a URL / query place never does).
+        got: list[dict | None] = []
+
+        def detail() -> dict | None:
+            if not got:
+                got.append(self.details.flow(row))
+            return got[0]
+
         if locate is not None:
             places = locate(row, detail)
         now = time.time()
@@ -2119,7 +2130,10 @@ class _AutoMarks:
         for anchor, reason in self._canonical(places):
             if len(kept) >= MAX_AUTO_MARKS:
                 break
-            ok, found, _why, _has = cm.resolve_network(anchor, detail, row, self.masked)
+            needs = anchor.get("part") in ("header", "body")
+            ok, found, _why, _has = cm.resolve_network(
+                anchor, detail() if needs else None, row, self.masked
+            )
             if not ok:
                 self.unresolved += 1
                 continue
@@ -2194,12 +2208,14 @@ def _where_marks(
     masked = auto.masked
 
     def locate(row: Mapping[str, Any], source: Any) -> list[tuple[dict, str]]:
+        # Network: *source* reads the flow detail when called (header /
+        # body needles only); Files: the row's file resolver.
         places: list[tuple[dict, str]] = []
         for field, needle, reason in needles:
             if field == "header_contains":
-                got = _header_places(source, needle, masked)
+                got = _header_places(source(), needle, masked)
             elif field == "body_contains":
-                got = _body_places(source, row, needle, masked)
+                got = _body_places(source(), row, needle, masked)
             elif field == "content_contains":
                 got = _file_places(source, needle, masked)
             else:
@@ -2207,9 +2223,37 @@ def _where_marks(
             places.extend((place, reason) for place in got)
         return places
 
+    stop = _stop_check()
     for row in rows:
+        # Ctrl+X / the tool's time limit: the rows marked so far are kept.
+        auto.stopped = stop()
+        if auto.stopped:
+            break
         auto.add(row, locate=locate)
     return auto
+
+
+def _stop_check() -> Callable[[], str | None]:
+    """``() -> "cancelled" | "deadline" | None`` for the running tool call
+    (the turn's cancel event, Ctrl+X, and the tool's time limit).
+    """
+    try:
+        from sandroid.ai.loop import current_run_context, tool_time_remaining
+
+        cancel = getattr(current_run_context(), "cancel_event", None)
+        left = tool_time_remaining()
+    except Exception:
+        cancel, left = None, None
+    deadline = None if left is None else time.monotonic() + left
+
+    def stop() -> str | None:
+        if cancel is not None and cancel.is_set():
+            return "cancelled"
+        if deadline is not None and time.monotonic() > deadline:
+            return "deadline"
+        return None
+
+    return stop
 
 
 def _store_auto_marks(
@@ -2234,6 +2278,8 @@ def _store_auto_marks(
         "rows_without_marks": max(0, rows - int(out.get("rows", 0))),
         "capped": int(out.get("capped", 0)),
     }
+    if auto.stopped:
+        result["marks"]["stopped"] = auto.stopped
     if out.get("applied"):
         result["summary"] += f"; marked {out['applied']} places in {out['rows']} rows"
 

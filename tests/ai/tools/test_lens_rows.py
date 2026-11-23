@@ -2317,6 +2317,79 @@ def test_files_auto_marks_masked_keep_secret_values_unmarked(store, files_lens):
     assert [m["anchor"] for m in by_name.stored[F_PREFS]] == [{"key": "auth_token"}]
 
 
+class _CountingDetails(lens_rows._Details):
+    """``_Details`` counting the flow detail reads (none stored)."""
+
+    def __init__(self) -> None:
+        super().__init__(masked=False)
+        self.calls = 0
+
+    def flow(self, row):
+        self.calls += 1
+        return {"request_headers": [["X-Id", "abc"]], "response_headers": []}
+
+
+def _flow_rows(n: int) -> list[dict]:
+    return [
+        {"key": f"f{i}", "flow_id": f"f{i}", "host": "a.com", "path": f"/x?q={i}"}
+        for i in range(n)
+    ]
+
+
+def test_network_auto_marks_read_flow_details_only_when_needed():
+    """A URL / text apply never reads a flow's details file; a header
+    needle reads it once per row.
+    """
+    details = _CountingDetails()
+    auto = lens_rows._where_marks(
+        "network", {"url_regex": r"a\.com"}, details, _flow_rows(50)
+    )
+    assert len(auto.stored) == 50
+    auto = lens_rows._where_marks("network", {"text": "q=1"}, details, _flow_rows(5))
+    assert auto.stored
+    assert details.calls == 0
+    auto = lens_rows._where_marks(
+        "network", {"header_contains": "x-id"}, details, _flow_rows(3)
+    )
+    assert details.calls == 3
+    assert auto.stored["f0"][0]["anchor"] == {
+        "part": "header",
+        "side": "request",
+        "name": "x-id",
+    }
+    # Places given (classify_rows): a URL place reads nothing either.
+    details.calls = 0
+    manual = lens_rows._AutoMarks("network", details)
+    manual.add(_flow_rows(1)[0], [({"part": "url"}, "r")])
+    assert (details.calls, list(manual.stored)) == (0, ["f0"])
+
+
+def test_where_marks_stop_on_cancel():
+    ctx = RunContext(agent_id=loop.ORCHESTRATOR_ID)
+    token = loop._current_run_context.set(ctx)
+    try:
+        details = _CountingDetails()
+        rows = _flow_rows(20)
+        seen: list[str] = []
+        real = details.flow
+
+        def flow(row):
+            seen.append(row["key"])
+            if len(seen) == 3:
+                ctx.cancel_event.set()  # Ctrl+X during the third row
+            return real(row)
+
+        details.flow = flow
+        auto = lens_rows._where_marks(
+            "network", {"header_contains": "x-id"}, details, rows
+        )
+    finally:
+        loop._current_run_context.reset(token)
+    assert auto.stopped == "cancelled"
+    assert seen == ["f0", "f1", "f2"]
+    assert list(auto.stored) == ["f0", "f1", "f2"]
+
+
 class WhereClient(PiiClient):
     """PiiClient whose matches name places (some bad) in ``where``."""
 
