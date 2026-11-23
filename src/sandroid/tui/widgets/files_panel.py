@@ -9,8 +9,39 @@ bottom (watched ★ rows that saw no activity stay on top)::
       cache/ · 340 files          CM 412x  10:41:58   (a cache group, Enter/Right opens)
     ★ databases/app.db            CM  11x  10:42:05   (watched, changed: tinted)
 
+**Two views** (``tui.files_view``, Settings > Monitor; ``t`` switches for
+the session; REVIEW is always by file). **Changes** (the default): one row
+per change -- a :class:`~sandroid.tui.widgets.monitor_view.FileChange`, a
+burst of writes that went quiet for 1.5 s, at most 30 s -- of every file,
+oldest first, so what changed between two of the analyst's actions sits
+between them::
+
+    13:30:14  ★ @de/databases/alarms.db  M  2 writes · first copy as v1
+    13:30:18    @de/shared_prefs/x.xml    M  1 write
+    13:30:22  ★ @de/databases/alarms.db  M  4 writes in 1.3 s · kept as v3: …
+    13:34:50    Note 2 'disable 09:00'
+    13:35:01  ★ @de/databases/alarms.db  M  2 writes · kept as v4: …
+
+Columns: time, ★, path, the change's ops, [type], result (``change_words``
+plus what the auto-pull after it kept), [identity, highlight]. Notes,
+sections and the monitor's lines (restart, lost events) are lines in place,
+and ``B`` keeps the whole list (the by-file view jumps to the new
+segment). A group folder's changes close together (the same quiet / 30 s
+rules) are one row of a moment (``cache/ · 40 files``; Enter opens it); an
+atomic save's temp file folds into the final file's change. Each row has
+its own table key (``_Row.rid``: path + change seq, :data:`FileChange.seq`
+is process-wide and never reused); ``_cursor_key()`` still says the path.
+Enter on a change opens the file's Inspector (its whole history) on that
+change's kept version, else on its Changes tab with the change marked;
+another change of the same file moves that selection. Over the row cap
+(``tui.monitor_max_lines``) the oldest rows go in chunks of
+:data:`CHANGE_CAP_CHUNK` while following, and a dim top line counts what is
+not listed. The redraw tick only appends new rows and redraws the written
+files' newest changes when the table is the head of the new list.
+**By file**: one row per file with its change count (below).
+
 **Follow** (the Timeline / Network rules, ``follow.py``; the default
-"recent" order): a file that changes moves to the bottom and, while *live*,
+"recent" order, and always in the Changes view): a file that changes moves to the bottom and, while *live*,
 the cursor sticks to that newest row. ↑, PgUp, Home, a wheel up or a click
 on a row above the newest one stop following (the monitor keeps recording),
 ``End`` resumes, also with a file open in the Inspector (which then follows
@@ -114,7 +145,8 @@ all watched · ``/`` filter · ``n`` watch a path or pattern that is not in
 the table · ``A`` all / since mark · ``<``/``>`` mark
 segments · ``N`` show everything raw (as in the Network lens) · ``R`` path
 rules · ``.`` full paths · ``z`` zoom the diff · ``O`` sort (recent / name /
-count) · ``M`` hide rows like this one · ``W`` watched only / all ·
+count; by file only) · ``t`` changes / by file · ``M`` hide rows like this
+one · ``W`` watched only / all ·
 ``Home``/``End`` first/last row · ``Ctrl+L`` clear. Only ``w``/``u`` are
 shown in the footer (the rest are in ``?``).
 
@@ -138,6 +170,7 @@ deadlock a publisher on a background thread).
 
 from __future__ import annotations
 
+import bisect
 import functools
 import logging
 import re
@@ -287,11 +320,13 @@ class _Sep(NamedTuple):
     kind: str
 
 
-#: The style of an Events separator by kind (no rule line, no symbol).
+#: The style of an Events separator by kind (no rule line, no symbol);
+#: ``"older"`` is the Changes view's "N older changes" line.
 _SEP_STYLE = {
     "mark": lambda: f"bold {_c('title')}",
     "warning": lambda: f"bold {_c('warn')}",
     "note": lambda: _c("muted"),
+    "older": lambda: _c("dim"),
 }
 
 
@@ -525,6 +560,52 @@ class _Row:
     #: renamed to "x"), shown in this row instead of their own (display
     #: only; see ``atomic_rename_target``).
     folded: list[_Row] = field(default_factory=list)
+    #: Changes view: the change this row shows (None: a file row).
+    change: FileChange | None = None
+    #: Changes view: ``(temp name, temp change)`` of the temp files of an
+    #: atomic save folded into this change.
+    temps: list[tuple[str, FileChange]] = field(default_factory=list)
+    #: Changes view: a line that is no file (a note / section, a monitor
+    #: note, the "older changes" line).
+    sep: _Sep | None = None
+    #: Changes view: a group row's moment id (``folder/`` + seq of its
+    #: first change); its open / folded state is keyed by it.
+    moment: str | None = None
+    #: The table row key when it is not ``key`` (change, moment, separator
+    #: rows of the Changes view): see :attr:`rid`.
+    row_id: str = ""
+
+    @property
+    def rid(self) -> str:
+        """The table row key: the path for a by-file row (and every row
+        before the Changes view), unique per change / moment / line in it.
+        """
+        return self.row_id or self.key
+
+    @property
+    def group_id(self) -> str | None:
+        """The key of this group row's open / folded state (None: no group)."""
+        return self.moment or self.group
+
+    @property
+    def seq(self) -> int:
+        """The newest change sequence number this row shows (0: none)."""
+        if self.change is not None:
+            return self.change.seq
+        if self.moment is not None:
+            return max((m.seq for m in self.members), default=0)
+        return 0
+
+    @property
+    def when(self) -> datetime | None:
+        """The time the Changes view orders this row by."""
+        if self.sep is not None:
+            return self.sep.when
+        if self.change is not None:
+            return min([self.change.start, *(t.start for _n, t in self.temps)])
+        if self.moment is not None:
+            return min((m.when for m in self.members if m.when), default=None)
+        return None
 
 
 #: A shared, shortened folder prefix needs this many cells, else a row
@@ -556,10 +637,19 @@ def atomic_rename_target(act: PathActivity | None) -> str | None:
     (``backup.prefs.xml`` -> ``prefs.xml``, ``evil.history.db`` ->
     ``history.db``). Only a rename the monitor saw folds anything.
     """
-    moved = act.moved_to if act is not None else None
+    if act is None:
+        return None
+    return atomic_target(act.key, act.moved_to)
+
+
+def atomic_target(src_key: str, moved: str | None) -> str | None:
+    """:func:`atomic_rename_target` for a file ``src_key`` renamed onto
+    ``moved`` (the Changes view asks it per change: ``FileChange.moved_to``
+    stays when a later event re-creates the temp file).
+    """
     if not moved:
         return None
-    src_dir, _, src = act.key.rpartition("/")
+    src_dir, _, src = src_key.rpartition("/")
     dst_dir, _, dst = moved.rpartition("/")
     if src_dir != dst_dir or not src or not dst or src == dst:
         return None
@@ -902,6 +992,28 @@ _DIGITS = re.compile(r"(\d+)")
 
 #: ``O`` cycles the order of the unpinned rows.
 SORT_MODES = ("recent", "name", "count")
+#: ``tui.files_view``: one row per change in time order, or one per file.
+VIEWS = ("changes", "files")
+#: Changes view: when the change rows pass the row cap, this many of the
+#: oldest go at once (the top of the list moves now and then, not on every
+#: new change).
+CHANGE_CAP_CHUNK = 100
+#: Changes view: the result column (what the change did, what its pull
+#: found) needs this many cells, the path keeps at least ``_MIN_PATH``.
+_W_RESULT_MIN = 20
+_MIN_PATH = 24
+
+
+def files_view_setting() -> str:
+    """``tui.files_view`` ("changes" when the config is unavailable)."""
+    try:
+        from sandroid.config import get_config
+
+        view = getattr(get_config().tui, "files_view", "changes")
+    except Exception:
+        return "changes"
+    return view if view in VIEWS else "changes"
+
 
 #: Group id (and row key) of the one row folding the idle ★ rows.
 IDLE_FOLD = "\u2605 idle"
@@ -991,6 +1103,7 @@ class FilesPanel(Widget):
         Binding("full_stop", "toggle_full_paths", "Full paths", show=False),
         Binding("z", "zoom", "Zoom (a database: browse it)", show=False),
         Binding("O", "cycle_sort", "Sort: recent / name / count", show=False),
+        Binding("t", "toggle_view", "Changes in time order / by file", show=False),
         Binding("ctrl+l", "clear", "Clear activity", show=False),
         Binding(
             "J",
@@ -1147,6 +1260,35 @@ class FilesPanel(Widget):
         self._privacy_feed = AnnotationFeed(self, LENS_FILES, self._privacy_flush)
         #: (rows, row key -> row): the annotation key of a table row.
         self._row_index: tuple[Any, dict[str, _Row]] = (None, {})
+        #: "changes" (one row per change, time order) or "files" (one row
+        #: per file): ``tui.files_view``; ``t`` switches for the session.
+        self._view = files_view_setting()
+        #: Changes view: ``(time, seq)`` of the oldest change row kept under
+        #: the row cap (None: all), moved only while following.
+        self._cap_from: tuple | None = None
+        #: Changes view: the newest change seq when following stopped (the
+        #: rows after it are "new below").
+        self._seq_at_stop = 0
+        #: Ctrl+L: notes before it are no lines of the Changes view.
+        self._cleared_at: datetime | None = None
+        #: The table row (rid) the Inspector shows: which change of the file
+        #: in the Changes view (the Inspector key holds the path only).
+        self._inspected_rid: str | None = None
+        #: Changes view: what the table shows, ``[(rid, signature)]``, and
+        #: the layout it was drawn for (the incremental redraw, ``_tick``).
+        self._shown: list[str] = []
+        self._shown_layout: tuple | None = None
+        #: Files written since the last redraw (``refresh_rows``).
+        self._touched_since: set[str] = set()
+        #: Changes view: shown files with activity but no change (reads,
+        #: attributes, new folders): the by-file view lists them.
+        self._quiet_files = 0
+        #: Per path: ``(signature, {change seq: (kind, text, version)})``,
+        #: what the auto-pulls after its changes found (``_pull_outcomes``).
+        self._outcome_cache: dict[str, tuple[tuple, dict]] = {}
+        #: Per redraw: values computed once per path (privacy tags,
+        #: outcomes); cleared at every redraw.
+        self._per_redraw: dict[tuple, Any] = {}
         #: AI highlight sets (``highlight_bar``), keyed by canonical path.
         self._hl = HighlightView(LENS_FILES, noun="file", calm=True)
         #: A timer drops the key hint of a new highlight set (calm bar).
@@ -1193,6 +1335,17 @@ class FilesPanel(Widget):
             )
         except Exception:
             pass
+        try:
+            from sandroid.config import add_update_listener
+
+            add_update_listener(self._on_config_update)
+        except Exception:
+            logger.debug("Files lens: no config listener", exc_info=True)
+
+    def _on_config_update(self, keys: frozenset[str]) -> None:
+        """A config save (any thread): apply ``tui.files_view``."""
+        if "tui.files_view" in keys:
+            self._ui.post(self.set_view, files_view_setting())
 
     def _repaint_for_theme(self, _theme: Any = None) -> None:
         """A live theme switch: rows, bar and caption take the new palette
@@ -1205,6 +1358,12 @@ class FilesPanel(Widget):
         self._unsubscribe_events()
         self._privacy_feed.detach()
         self._hl.detach()
+        try:
+            from sandroid.config import remove_update_listener
+
+            remove_update_listener(self._on_config_update)
+        except Exception:
+            pass
 
     # -- small accessors -------------------------------------------------------
 
@@ -1377,7 +1536,7 @@ class FilesPanel(Widget):
         if key[1] == (self._scope or "live"):
             return
         path = key[2]
-        row = next((r for r in self._rows if r.key == path and r.group is None), None)
+        row = self._path_row(path)
         if row is None and self._scope is None:
             row = self._row_for(path)
         if row is None:
@@ -1497,6 +1656,7 @@ class FilesPanel(Widget):
             self._notice_cap()
         if touched and not self._follow.live:
             self._new_keys.update(touched)
+        self._touched_since |= touched
         writes = self.activity.writes
         if writes or touched:
             wl = self._watchlist_or_none()
@@ -1655,26 +1815,23 @@ class FilesPanel(Widget):
 
     # -- rows ----------------------------------------------------------------------
 
-    def _live_rows(self) -> list[_Row]:
-        """Idle ★ rows (or their fold) on top, then activity -- cache
-        groups and the ★ rows that changed included -- in sort order.
+    def _shown_files(self) -> tuple[dict[str, _Row], list[_Row], bool]:
+        """The file selection both views share: ``(pinned, plain,
+        grouping)``.
 
-        In a mark segment only rows with activity in it are listed (idle ★
-        rows stay; many fold into one ``IDLE_FOLD`` row, see the module doc).
-        Rows hidden by a rule are counted per rule kind in ``self._hidden``.
+        ``pinned``: the ★ rows (watched files and patterns; a watched file's
+        row carries its activity and the viewed segment's stats, None when
+        idle). ``plain``: the shown rows of the other files (the ``/``
+        filter, ``W``, the AI filter and the hide rules applied; hidden
+        rows counted per rule kind in ``self._hidden``). ``grouping``: group
+        rules, auto-groups and atomic-save folding apply (not in the raw
+        view, ``N``, nor under the AI filter).
         """
         wl = self._watchlist_or_none()
         segment = self._segment
         pinned: dict[str, _Row] = {}
-        rest: list[_Row] = []
-        groups: dict[str, list[_Row]] = {}
         hidden: dict[str, int] = {}
-        # Group rules and auto-groups: not in the raw view (N) nor under the
-        # AI filter (its rows are what the analyst asked to see).
         grouping = not (self.activity.show_all or self._hl.filter_id())
-        auto_min = self.activity.auto_group_min if grouping else 0
-        candidates: list[_Row] = []
-        #: Shown file rows (not watched), before grouping.
         plain: list[_Row] = []
         if wl is not None:
             for path in wl.rows:
@@ -1716,8 +1873,19 @@ class FilesPanel(Widget):
                 continue
             plain.append(row)
         self._hidden = hidden
-        if grouping:
-            plain = self._fold_atomic_renames(plain, pinned)
+        return pinned, plain, grouping
+
+    def _grouped(
+        self, plain: list[_Row], grouping: bool
+    ) -> tuple[dict[str, list[_Row]], list[_Row], set[str]]:
+        """``(groups, rest, auto)``: ``plain`` rows by group folder (group
+        rules and auto-groups; an AI-highlighted file keeps its row), the
+        rows of no group, and the auto-grouped folders.
+        """
+        groups: dict[str, list[_Row]] = {}
+        rest: list[_Row] = []
+        auto_min = self.activity.auto_group_min if grouping else 0
+        candidates: list[_Row] = []
         for row in plain:
             key = row.key
             folder = self.activity.rules.group_of(key) if grouping else None
@@ -1734,6 +1902,30 @@ class FilesPanel(Widget):
                 groups.setdefault(folder, []).append(row)
             else:
                 rest.append(row)
+        return groups, rest, auto
+
+    def _idle_rows(self, idle: list[_Row]) -> list[_Row]:
+        """The idle ★ rows on top: one fold row when they flood the table."""
+        limit = FOLD_IDLE_IN_ALL if self._segment is None else FOLD_IDLE_IN_SEGMENT
+        if len(idle) >= limit and not self._watched_only:
+            return [_Row(key=IDLE_FOLD, group=IDLE_FOLD, members=idle, fold=True)]
+        return idle
+
+    def _live_rows(self) -> list[_Row]:
+        """Idle ★ rows (or their fold) on top, then activity -- cache
+        groups and the ★ rows that changed included -- in sort order.
+
+        In a mark segment only rows with activity in it are listed (idle ★
+        rows stay; many fold into one ``IDLE_FOLD`` row, see the module doc).
+        Rows hidden by a rule are counted per rule kind in ``self._hidden``.
+        The Changes view (``tui.files_view``, ``t``): :meth:`_change_rows`.
+        """
+        if self._view == "changes":
+            return self._change_rows()
+        pinned, plain, grouping = self._shown_files()
+        if grouping:
+            plain = self._fold_atomic_renames(plain, pinned)
+        groups, rest, auto = self._grouped(plain, grouping)
         for folder, members in groups.items():
             rest.append(self._group_row(folder, members, auto=folder in auto))
 
@@ -1769,10 +1961,7 @@ class FilesPanel(Widget):
         # Idle ★ rows (no activity in the viewed segment / ever) fold into
         # one expandable row: watching 20 prefs files must not push the
         # segment's real activity off the screen.
-        limit = FOLD_IDLE_IN_ALL if segment is None else FOLD_IDLE_IN_SEGMENT
-        if len(idle) >= limit and not self._watched_only:
-            idle = [_Row(key=IDLE_FOLD, group=IDLE_FOLD, members=idle, fold=True)]
-        rows = idle + sorted(rest + active, key=order)
+        rows = self._idle_rows(idle) + sorted(rest + active, key=order)
         out: list[_Row] = []
         for row in rows:
             out.append(row)
@@ -1780,6 +1969,300 @@ class FilesPanel(Widget):
                 for member in sorted(row.members, key=order):
                     member.depth = 1
                     member.under = None if row.fold else row.group
+                    out.append(member)
+        return out
+
+    # -- the Changes view ------------------------------------------------------------
+
+    def _segment_window(self) -> tuple[datetime | None, datetime | None]:
+        """``(from, until)`` of the viewed mark segment (None: open end)."""
+        seg = self._segment
+        if seg is None:
+            return None, None
+        times = self.activity.mark_times
+        lo = times[seg - 1] if 0 < seg <= len(times) else None
+        hi = times[seg] if seg < len(times) else None
+        return lo, hi
+
+    def _change_rows_of(self, row: _Row) -> list[_Row]:
+        """One row per counted change of ``row``'s file in the viewed
+        segment (a change across a mark is in the segments on either side).
+        """
+        act = row.activity
+        if act is None or not act.changes:
+            return []
+        lo, hi = self._segment_window()
+        out: list[_Row] = []
+        for change in act.changes:
+            if not change.counted:
+                continue
+            if lo is not None and change.end < lo:
+                continue
+            if hi is not None and change.start >= hi:
+                continue
+            out.append(
+                _Row(
+                    key=row.key,
+                    watched=row.watched,
+                    activity=act,
+                    stats=row.stats,
+                    change=change,
+                    row_id=f"{row.key}\x1f{change.seq}",
+                )
+            )
+        return out
+
+    def _fold_temp_changes(self, files: dict[str, list[_Row]]) -> None:
+        """An atomic save's temp file change (written, then renamed onto its
+        final file in the same folder: :func:`atomic_target` of the change's
+        rename) folds into the final file's change it belongs to (the first
+        one ending at or after it, within :data:`CHANGE_MAX_S`), as in the
+        by-file view's ``_temp_changes``. An AI-highlighted temp file keeps
+        its rows; a change with no matching final change too.
+        """
+        slack = timedelta(seconds=1)
+        for key in list(files):
+            if self._hl.lookup(canonical_key(key)):
+                continue
+            keep: list[_Row] = []
+            for row in files[key]:
+                change = row.change
+                dest = atomic_target(key, change.moved_to) if change else None
+                target = None
+                for cand in files.get(dest, []) if dest and dest != key else []:
+                    dc = cand.change
+                    if (
+                        dc is not None
+                        and dc.end + slack >= change.end
+                        and ((dc.start - change.end).total_seconds() <= CHANGE_MAX_S)
+                    ):
+                        target = cand
+                        break
+                if target is None:
+                    keep.append(row)
+                    continue
+                name = key.rpartition("/")[2]
+                target.temps.append((name, change))
+            files[key] = keep
+
+    def _moments(self, folder: str, rows: list[_Row], auto: bool) -> list[_Row]:
+        """The change rows of a group folder (cache, auto-group) cut into
+        moments like a file's changes: a change joins the moment when it
+        starts within :data:`CHANGE_QUIET_S` of the moment's last write and
+        :data:`CHANGE_MAX_S` of its first. A moment of two files or more is
+        one group row (Enter opens it); one of a single file stays its
+        change rows.
+        """
+        out: list[_Row] = []
+        run: list[_Row] = []
+
+        def flush() -> None:
+            if len({r.key for r in run}) < 2:
+                out.extend(run)
+            else:
+                out.append(self._moment_row(folder, list(run), auto))
+            run.clear()
+
+        start = end = None
+        for row in sorted(rows, key=lambda r: (r.when, r.seq)):
+            change = row.change
+            if (
+                run
+                and (change.start - end).total_seconds() <= CHANGE_QUIET_S
+                and (change.start - start).total_seconds() <= CHANGE_MAX_S
+            ):
+                run.append(row)
+                end = max(end, change.end)
+                continue
+            if run:
+                flush()
+            run.append(row)
+            start, end = change.start, change.end
+        if run:
+            flush()
+        return out
+
+    @staticmethod
+    def _moment_row(folder: str, members: list[_Row], auto: bool) -> _Row:
+        """One group row for a moment of changes in ``folder``."""
+        total = SegmentStats()
+        for member in members:
+            change = member.change
+            total.count += change.writes
+            total.changes += 1
+            for cat, n in change.ops.items():
+                total.ops[cat] = total.ops.get(cat, 0) + n
+            if total.first is None or change.start < total.first:
+                total.first = change.start
+            if total.last is None or change.end > total.last:
+                total.last = change.end
+        moment = f"{folder}/\x1f{members[0].seq}"
+        return _Row(
+            key=folder + "/",
+            stats=total,
+            group=folder,
+            members=members,
+            auto=auto,
+            moment=moment,
+            row_id=moment,
+        )
+
+    def _separator_rows(self) -> list[_Row]:
+        """The notes and sections, and the monitor's timeline lines
+        (restart + gap, exit, lost events, followed processes), as lines in
+        the viewed segment (none from before a Ctrl+L).
+        """
+        lo, hi = self._segment_window()
+        seps = [_Sep(m.when, m.label(), "mark") for m in self._marks]
+        seps += [
+            _Sep(when, text, "warning" if level == "warning" else "note")
+            for when, text, level in collapse_follow_notes(self._notes())
+        ]
+        out: list[_Row] = []
+        seen: set[str] = set()
+        for sep in seps:
+            if self._cleared_at is not None and sep.when < self._cleared_at:
+                continue
+            if (lo is not None and sep.when < lo) or (
+                hi is not None and sep.when >= hi
+            ):
+                continue
+            rid = f"\x1fsep\x1f{sep.when.isoformat()}\x1f{sep.kind}\x1f{sep.text}"
+            if rid in seen:
+                continue
+            seen.add(rid)
+            out.append(_Row(key="", sep=sep, row_id=rid))
+        return out
+
+    def _cap_units(self, units: list[_Row]) -> list[_Row]:
+        """The newest change rows within the row cap
+        (``tui.monitor_max_lines``; a moment is one row). Past the cap the
+        oldest :data:`CHANGE_CAP_CHUNK` go at once; while not following the
+        boundary stays (nothing above the viewport goes) up to twice the cap.
+        """
+        cap = self.activity.max_paths
+        chunk = max(1, min(CHANGE_CAP_CHUNK, cap // 5))
+        keys = [(u.when, u.seq) for u in units]
+        n = len(units)
+        if self._follow.live:
+            if n <= cap:
+                self._cap_from = None
+            else:
+                kept = (
+                    n
+                    if self._cap_from is None
+                    else n - bisect.bisect_left(keys, self._cap_from)
+                )
+                if self._cap_from is None or kept > cap or kept < cap - chunk:
+                    self._cap_from = keys[n - (cap - chunk)]
+        elif (
+            n
+            - (
+                0
+                if self._cap_from is None
+                else bisect.bisect_left(keys, self._cap_from)
+            )
+            > 2 * cap
+        ):
+            # Scrolled back for long under a flood: a hard bound all the same.
+            self._cap_from = keys[n - 2 * cap]
+        if self._cap_from is None:
+            return units
+        return units[bisect.bisect_left(keys, self._cap_from) :]
+
+    def _change_rows(self) -> list[_Row]:
+        """The Changes view: one row per change (a burst of writes that went
+        quiet, :class:`FileChange`) of every shown file, oldest first, with
+        the notes / sections and monitor lines in place; idle ★ files on
+        top (as in the by-file view). Group folders show a moment's changes
+        as one row; atomic-save temp files fold into the final file's
+        change. Over the row cap a dim top line counts the older changes.
+        """
+        pinned, plain, grouping = self._shown_files()
+        files: dict[str, list[_Row]] = {}
+        idle: list[_Row] = []
+        for row in sorted(pinned.values(), key=lambda r: r.key):
+            if not self._matches(row):
+                continue
+            rows = [] if row.pattern else self._change_rows_of(row)
+            if rows:
+                files[row.key] = rows
+            else:
+                row.dim = self._segment is not None
+                idle.append(row)
+        file_rows = {r.key: r for r in plain}
+        quiet = 0  # shown files with activity but no change (reads, attrs)
+        for row in plain:
+            rows = self._change_rows_of(row)
+            if rows:
+                files[row.key] = rows
+            elif not row.pattern:
+                quiet += 1
+        self._quiet_files = quiet
+        if grouping:
+            self._fold_temp_changes(files)
+            files = {k: rows for k, rows in files.items() if rows}
+        groups, _rest, auto = self._grouped(
+            [file_rows[k] for k in files if k in file_rows], grouping
+        )
+        grouped = {r.key: folder for folder, rows in groups.items() for r in rows}
+        units: list[_Row] = []
+        by_folder: dict[str, list[_Row]] = {}
+        for key, rows in files.items():
+            folder = grouped.get(key)
+            if folder is None:
+                units.extend(rows)
+            else:
+                by_folder.setdefault(folder, []).extend(rows)
+        for folder, rows in by_folder.items():
+            units.extend(self._moments(folder, rows, folder in auto))
+        units.sort(key=lambda r: (r.when, r.seq))
+        listed = sum(len(u.members) if u.moment else 1 for u in units)
+        units = self._cap_units(units)
+        shown = sum(len(u.members) if u.moment else 1 for u in units)
+        older = listed - shown
+        if self._segment is None:
+            # Only the newest CHANGES_PER_PATH changes of a file are kept.
+            for key in files:
+                act = self.activity.paths.get(key)
+                if act is not None:
+                    kept = sum(1 for c in act.changes if c.counted)
+                    older += max(0, act.change_count - kept)
+        seps = self._separator_rows()
+        if older and units:
+            first = units[0].when
+            seps = [s for s in seps if s.when >= first]
+        self._watched_active = {
+            r.rid
+            for u in units
+            for r in ([u, *u.members] if u.moment else [u])
+            if r.watched is not None and r.change is not None
+        }
+        timeline = sorted(
+            [*units, *seps],
+            key=lambda r: (r.when, 0 if r.sep is not None else 1, r.seq),
+        )
+        out: list[_Row] = []
+        for row in self._idle_rows(idle):
+            out.append(row)
+            if row.fold and row.group in self._expanded:
+                for member in row.members:
+                    member.depth = 1
+                    member.under = None
+                    out.append(member)
+        if older:
+            text = (
+                f"{older:,} older change{'s' if older != 1 else ''} not listed"
+                " · t lists by file"
+            )
+            when = units[0].when if units else None
+            out.append(_Row(key="", sep=_Sep(when, text, "older"), row_id="\x1folder"))
+        for row in timeline:
+            out.append(row)
+            if row.moment is not None and row.moment in self._expanded:
+                for member in row.members:
+                    member.depth = 1
+                    member.under = row.group
                     out.append(member)
         return out
 
@@ -2034,10 +2517,10 @@ class FilesPanel(Widget):
         rows = self._rows
         owner, index = self._row_index
         if owner is not rows:
-            index = {r.key: r for r in rows}
+            index = {r.rid: r for r in rows}
             self._row_index = (rows, index)
         row = index.get(str(key)) if key is not None else None
-        if row is None or row.group is not None or row.pattern:
+        if row is None or row.group is not None or row.pattern or row.sep is not None:
             return None
         return _canonical_path(row.key)
 
@@ -2062,7 +2545,7 @@ class FilesPanel(Widget):
 
     def _tick(self) -> None:
         if self._dirty and is_shown(self):
-            self.refresh_rows()
+            self.refresh_rows(incremental=True)
 
     def on_resize(self, _event) -> None:
         self._dirty = True
@@ -2080,7 +2563,8 @@ class FilesPanel(Widget):
             self._dirty = True
             self.call_after_refresh(self.refresh_rows)
 
-    def _cursor_key(self) -> str | None:
+    def _cursor_rid(self) -> str | None:
+        """The table row key under the cursor (see ``_Row.rid``)."""
         try:
             table = self.table
             if not table.row_count:
@@ -2090,10 +2574,24 @@ class FilesPanel(Widget):
         except Exception:
             return None
 
+    def _cursor_key(self) -> str | None:
+        """The path of the row under the cursor (a group: ``folder/``; a
+        line of the Changes view: None). The AI context reads it.
+        """
+        rid = self._cursor_rid()
+        if rid is None:
+            return None
+        row = self._row_index[1].get(rid)
+        if row is None:
+            return rid
+        return row.key if row.sep is None else None
+
     @property
     def follow_applies(self) -> bool:
-        """Follow the newest row: the live table in the "recent" order."""
-        return not self.review and self._sort == "recent"
+        """Follow the newest row: the live table in the "recent" order (the
+        Changes view is always in time order).
+        """
+        return not self.review and (self.changes_view or self._sort == "recent")
 
     @property
     def following(self) -> bool:
@@ -2114,15 +2612,18 @@ class FilesPanel(Widget):
             changed = self._follow.stop()
             if changed:  # a 2nd ↑ keeps what arrived since the first
                 self._new_keys.clear()
+                self._seq_at_stop = self._newest_seq()
         if changed:
             self._update_caption()
 
     def current_row(self) -> _Row | None:
-        key = self._cursor_key()
-        for row in self._rows:
-            if row.key == key:
-                return row
-        return None
+        rid = self._cursor_rid()
+        if rid is None:
+            return None
+        rows, index = self._row_index
+        if rows is self._rows:
+            return index.get(rid)
+        return next((r for r in self._rows if r.rid == rid), None)
 
     def _ensure_columns(self, table: DataTable) -> None:
         """Fit the columns to the table width.
@@ -2131,6 +2632,9 @@ class FilesPanel(Widget):
         goes first -- the time of the last change is the more useful of the
         two -- then the time too.
         """
+        if self.changes_view:
+            self._ensure_change_columns(table)
+            return
         width = table.size.width or self.size.width or 100
         self._layout_width = table.size.width
         base = _W_MARK + _W_OPS + 2 * 3 + 1  # + cell padding, scrollbar
@@ -2173,6 +2677,218 @@ class FilesPanel(Widget):
         for key in columns:
             label = "" if key == "mark" else key
             table.add_column(label, width=widths[key], key=key)
+
+    @property
+    def changes_view(self) -> bool:
+        """The table lists changes (``tui.files_view``; never in REVIEW)."""
+        return self._view == "changes" and not self.review
+
+    def _ensure_change_columns(self, table: DataTable) -> None:
+        """The Changes view's columns: time · ★ · path · ops · [type] ·
+        result · [ident · hl]. Narrow, the result goes first, then the time.
+        """
+        width = table.size.width or self.size.width or 100
+        self._layout_width = table.size.width
+        avail = width - (_W_MARK + _W_OPS + 2 * 3 + 1)  # + cell padding, scrollbar
+        columns = ["mark", "path", "ops"]
+        widths = {"mark": _W_MARK, "ops": _W_OPS}
+        if avail - (_W_LAST + 2) >= _MIN_PATH:
+            columns.insert(0, "time")
+            widths["time"] = _W_LAST
+            avail -= _W_LAST + 2
+        if self._type_column(avail):
+            columns.append("type")
+            widths["type"] = _W_TYPE
+            avail -= _W_TYPE + 2
+        tail = []
+        if self._privacy_column(width, avail):
+            tail.append("ident")
+            widths["ident"] = _W_IDENT
+            avail -= _W_IDENT + 2
+        if self._hl.show_column(width) and avail - (HL_WIDTH + 2) >= 30:
+            tail.append("hl")
+            widths["hl"] = HL_WIDTH
+            avail -= HL_WIDTH + 2
+        path_width = max(8, avail)
+        if avail - (_W_RESULT_MIN + 2) >= _MIN_PATH:
+            path_width = max(_MIN_PATH, avail * 9 // 20)
+            result = avail - path_width - 2
+            if result < _W_RESULT_MIN:
+                path_width, result = avail - _W_RESULT_MIN - 2, _W_RESULT_MIN
+            columns.append("result")
+            widths["result"] = result
+        columns += tail
+        widths["path"] = path_width
+        current = [str(c.value) for c in table.columns]
+        if path_width == self._path_width and current == columns:
+            return
+        self._path_width = path_width
+        table.clear(columns=True)
+        self._shown = []
+        for key in columns:
+            label = "" if key == "mark" else key
+            table.add_column(label, width=widths[key], key=key)
+
+    def _change_ops(self, row: _Row) -> Text:
+        """The ops of one change (its temp files' writes in): ``C M R D``."""
+        ops: dict[str, int] = dict(row.change.ops) if row.change else {}
+        for _name, temp in row.temps:
+            for cat, n in temp.ops.items():
+                if cat != "rename":  # the temp's rename is the save itself
+                    ops[cat] = ops.get(cat, 0) + n
+        text = Text()
+        for cat in OPS:
+            if ops.get(cat):
+                text.append(OPS[cat][0], style=op_color(cat) or OPS[cat][1])
+        return text
+
+    def _pull_outcomes(self, row: _Row) -> dict[int, tuple[str, str, str | None]]:
+        """``{change seq: (kind, text, version)}`` of the auto-pulls after
+        ``row``'s file's changes (``_change_outcomes``), read once per redraw
+        and only for a file with pulls (watched, or kept versions): the
+        store is read only when its signature changed.
+        """
+        memo_key = ("outcomes", row.key)
+        cached = self._per_redraw.get(memo_key)
+        if cached is not None:
+            return cached
+        act = row.activity
+        out: dict[int, tuple[str, str, str | None]] = {}
+        probe = _Row(key=row.key, activity=act, watched=row.watched)
+        if act is not None and act.changes and self._unpulled_text(probe) is None:
+            sig = (
+                id(act),
+                act.change_count,
+                act.changes[-1].end,
+                act.changes[-1].writes,
+                self._store_pulls(row.key).signature,
+            )
+            hit = self._outcome_cache.get(row.key)
+            if hit is not None and hit[0] == sig:
+                out = hit[1]
+            else:
+                out = {
+                    change.seq: (kind, text, version)
+                    for change, kind, text, version in self._change_outcomes(probe)
+                    if kind
+                }
+                self._outcome_cache.pop(row.key, None)
+                self._outcome_cache[row.key] = (sig, out)
+                while len(self._outcome_cache) > 256:
+                    self._outcome_cache.pop(next(iter(self._outcome_cache)))
+        self._per_redraw[memo_key] = out
+        return out
+
+    def _settling(self, row: _Row) -> bool:
+        """The row's ★ file waits for its auto-pull (writes not quiet yet)."""
+        wl = self._watchlist_or_none()
+        info = wl.rows.get(row.key) if wl is not None else None
+        return info is not None and info.state == RowState.SETTLING
+
+    def _result_cell(self, row: _Row) -> Text:
+        """What the change did and what the auto-pull after it found:
+        ``2 writes · kept as v3: alarm_templates ~1``; ``pulling…`` on the
+        newest change of a ★ file still settling.
+        """
+        change = row.change
+        text = Text(no_wrap=True, overflow="ellipsis")
+        if change is None:
+            return text
+        text.append_text(change_words(change, row.temps))
+        kind, words, _version = self._pull_outcomes(row).get(change.seq, ("", "", None))
+        if kind == "version":
+            text.append(f" · {words}", style=_c("ok"))
+        elif kind in ("same", "first"):
+            text.append(f" · {words}", style=_c("muted"))
+        elif (
+            row.watched is not None
+            and row.activity is not None
+            and row.activity.changes
+            and row.activity.changes[-1] is change
+            and self._settling(row)
+        ):
+            text.append(" · pulling…", style=_c("muted"))
+        return text
+
+    def _memo(self, kind: str, row: _Row, fn) -> Any:
+        """``fn(row)`` once per path per redraw (privacy tags, type)."""
+        key = (kind, row.key)
+        if key not in self._per_redraw:
+            self._per_redraw[key] = fn(row)
+        return self._per_redraw[key]
+
+    def _row_cells(self, row: _Row, columns: list[str]) -> list[Text]:
+        """The cells of ``row`` for ``columns`` (both views)."""
+        if self.changes_view:
+            cells = self._change_cells(row, columns)
+        else:
+            mark, path, ops, count, last = self._cells(row)
+            cells = {
+                "mark": mark,
+                "path": path,
+                "ops": ops,
+                "count": count,
+                "last": last,
+            }
+        for col in columns:
+            if col in cells:
+                continue
+            if row.sep is not None:
+                cells[col] = Text("")
+            elif col == "ident":
+                cells[col] = self._memo("ident", row, self._privacy_cell)
+            elif col == "hl":
+                cells[col] = self._hl_cell(row)
+            elif col == "type":
+                cells[col] = self._memo("type", row, self._type_cell)
+            else:
+                cells[col] = Text("")
+        return [cells[c] for c in columns]
+
+    def _change_cells(self, row: _Row, columns: list[str]) -> dict[str, Text]:
+        """The Changes view's cells of a change, moment, line or idle ★ row."""
+        empty = Text("")
+        if row.sep is not None:
+            sep = row.sep
+            line = Text(sep.text, style=_SEP_STYLE[sep.kind](), no_wrap=True)
+            line.overflow = "ellipsis"
+            when = Text(
+                _fmt_time(sep.when) if sep.kind != "older" else "",
+                style=_SEP_STYLE[sep.kind](),
+            )
+            return {"time": when, "mark": empty, "path": line, "ops": empty}
+        if row.change is None and row.moment is None:
+            # An idle ★ row (or their fold): as in the by-file view.
+            mark, path, ops, _count, _last = self._cells(row)
+            return {"time": empty, "mark": mark, "path": path, "ops": ops}
+        when = Text(_fmt_time(row.when), style=_c("dim"))
+        if row.moment is not None:
+            stats = row.stats or SegmentStats()
+            ops = Text()
+            for letter, color in stats.op_letters():
+                ops.append(letter, style=color)
+            n = len(row.members)
+            result = Text(f"{n} changes", style=_c("dim"), no_wrap=True)
+            if stats.first and stats.last:
+                span = (stats.last - stats.first).total_seconds()
+                if span >= 0.1:
+                    result.append(f" in {span:.1f} s", style=_c("dim"))
+            return {
+                "time": when,
+                "mark": empty,
+                "path": self._path_cell(row),
+                "ops": ops,
+                "result": result,
+            }
+        cells = {
+            "time": when,
+            "mark": self._mark_cell(row),
+            "path": self._path_cell(row),
+            "ops": self._change_ops(row),
+        }
+        if "result" in columns:
+            cells["result"] = self._result_cell(row)
+        return cells
 
     def _foreign_package(self, row: _Row) -> str | None:
         """The package to show in front of a short path, or None.
@@ -2232,7 +2948,7 @@ class FilesPanel(Widget):
         """`` · open`` after an expanded group / fold row (a folded one has
         no word; the group colour and ``· N files`` say it is a group).
         """
-        if row.group in self._expanded and len(text) + 7 <= self._path_width:
+        if row.group_id in self._expanded and len(text) + 7 <= self._path_width:
             text.append(" · open", style=_c("muted"))
         return text
 
@@ -2240,7 +2956,8 @@ class FilesPanel(Widget):
         if row.fold:
             return self._fold_cell(row)
         shown = self._display_path(row.group or "")
-        n = len(row.members)
+        # A moment (Changes view) lists changes: count its files.
+        n = len({m.key for m in row.members}) if row.moment else len(row.members)
         tail = f" · {n} file{'s' if n != 1 else ''}"
         # Another app's group names its package, like its file rows.
         owner = None if self._full_paths else self._foreign_package(row)
@@ -2285,11 +3002,14 @@ class FilesPanel(Widget):
         """``(owner, shown, suffix, width)`` of a file row's path cell:
         the path before truncation and the cells it may take.
         """
-        act = row.activity
-        moved = act.moved_to if act is not None else None
+        moved = self._moved_to(row)
         # "old.txt renamed to new.txt": the renamed-away row says where the
-        # file went.
-        suffix = f" renamed to {moved.rsplit('/', 1)[-1]}" if moved else ""
+        # file went (a change row: its result says it).
+        suffix = (
+            f" renamed to {moved.rsplit('/', 1)[-1]}"
+            if moved and row.change is None
+            else ""
+        )
         under = None if self._full_paths else row.under
         if under and row.key.startswith(under + "/"):
             # Below its open group the folder is on the group row.
@@ -2321,7 +3041,7 @@ class FilesPanel(Widget):
         if self._full_paths:
             return rooms
         for row in rows:
-            if row.group is not None or row.depth:
+            if row.group is not None or row.depth or row.sep is not None:
                 continue
             _owner, shown, _suffix, width = self._cell_layout(row)
             head, sep, name = shown.rpartition("/")
@@ -2332,9 +3052,19 @@ class FilesPanel(Widget):
                 rooms[head] = min(rooms.get(head, room), room)
         return rooms
 
+    @staticmethod
+    def _moved_to(row: _Row) -> str | None:
+        """Where the row's file went: its change's rename (Changes view),
+        else the file's.
+        """
+        if row.change is not None:
+            return row.change.moved_to
+        act = row.activity
+        return act.moved_to if act is not None else None
+
     def _path_cell_inner(self, row: _Row, indent: int = 0) -> Text:
         act = row.activity
-        moved = act.moved_to if act is not None else None
+        moved = self._moved_to(row)
         owner, shown, suffix, width = self._cell_layout(row, indent)
         if not self._full_paths:
             head, sep, name = shown.rpartition("/")
@@ -2353,7 +3083,10 @@ class FilesPanel(Widget):
             text.append(f"{owner}: ", style=_c("title"))
         if sep:
             text.append(head + sep, style=_c("dim"))
-        gone = act is not None and (act.deleted or bool(moved))
+        if row.change is not None:
+            gone = row.change.deleted or bool(moved)  # this change's end
+        else:
+            gone = act is not None and (act.deleted or bool(moved))
         style = "italic" if row.pattern else ""
         if gone:
             style = f"strike {_c('muted')}"  # deleted / renamed away: gone
@@ -2413,14 +3146,23 @@ class FilesPanel(Widget):
         last = Text(_fmt_time(stats.last) if stats else "", style=_c("dim"))
         return self._mark_cell(row), self._path_cell(row), ops, count, last
 
-    def refresh_rows(self) -> None:
-        """Rebuild the table from the current model (keeps the cursor row)."""
+    def refresh_rows(self, incremental: bool = False) -> None:
+        """Rebuild the table from the current model (keeps the cursor row).
+
+        ``incremental`` (the redraw tick after monitor batches, Changes
+        view): when the table's rows are the head of the new list and the
+        layout is the same, only the new rows are added and the rows of the
+        files written since are redrawn (a full rebuild re-measured every
+        cell of up to ``tui.monitor_max_lines`` rows every 0.4 s).
+        """
         self._dirty = False
         try:
             table = self.table
         except Exception:
             return
-        keep = self._cursor_key()
+        self._per_redraw = {}
+        touched, self._touched_since = self._touched_since, set()
+        keep = self._cursor_rid()
         keep_index = table.cursor_row if table.row_count else 0
         keep_scroll = table.scroll_y
         if (
@@ -2434,6 +3176,7 @@ class FilesPanel(Widget):
             # stop following, never yank it back.
             self._follow.stop()
             self._new_keys.clear()
+            self._seq_at_stop = self._newest_seq()
         follow = self.follow_applies and self._follow.live
         self._followed_last = follow
         self._ensure_columns(table)
@@ -2443,54 +3186,93 @@ class FilesPanel(Widget):
         else:
             rows = self._live_rows()
         self._rows = rows
+        self._row_index = (rows, {r.rid: r for r in rows})
         if self.follow_applies and not self._follow.live:
-            # Rows that changed since (they move below), ★ rows included; an
-            # idle ★ row (hidden OPENs only: no stats) stays on top and is no
-            # "new below".
-            new = self._new_keys
-            self._follow.new_below = sum(
-                1
-                for r in rows
-                if not r.fold
-                and not (r.watched and r.stats is None)
-                and (
-                    r.key in new
-                    or any(m.key in new for m in r.members)
-                    or any(t.key in new for t in r.folded)
+            if self.changes_view:
+                # Changes (and moments with a change) newer than the stop.
+                stop = self._seq_at_stop
+                self._follow.new_below = sum(
+                    1
+                    for r in rows
+                    if not r.depth
+                    and (r.change is not None or r.moment is not None)
+                    and r.seq > stop
                 )
-            )
-        self._dir_rooms = self._folder_rooms(rows)
-        with self.app.batch_update():
-            table.clear()
-            order = ("mark", "path", "ops", "count", "last", "ident", "hl", "type")
-            picks = [order.index(str(c.value)) for c in table.columns]
-            for row in rows:
-                cells = (
-                    *self._cells(row),
-                    self._privacy_cell(row),
-                    self._hl_cell(row),
-                    self._type_cell(row),
-                )
-                table.add_row(*(cells[i] for i in picks), key=row.key)
-            if rows and follow:
-                table.move_cursor(row=len(rows) - 1, animate=False)
-            elif rows:
-                index = keep_index
-                if keep is not None:
-                    try:
-                        index = table.get_row_index(keep)
-                    except Exception:
-                        index = min(keep_index, len(rows) - 1)
-                index = max(0, min(index, len(rows) - 1))
-                # clear() scrolled to the top: put the viewport back unless
-                # the cursor row moved out of it (one row = one line).
-                height = max(1, table.scrollable_content_region.height)
-                in_view = keep_scroll <= index < keep_scroll + height
-                table.move_cursor(row=index, animate=False, scroll=not in_view)
-                if in_view and keep_scroll:
-                    table.call_after_refresh(
-                        table.scroll_to, y=keep_scroll, animate=False, immediate=True
+            else:
+                # Rows that changed since (they move below), ★ rows
+                # included; an idle ★ row (hidden OPENs only: no stats)
+                # stays on top and is no "new below".
+                new = self._new_keys
+                self._follow.new_below = sum(
+                    1
+                    for r in rows
+                    if not r.fold
+                    and not (r.watched and r.stats is None)
+                    and (
+                        r.key in new
+                        or any(m.key in new for m in r.members)
+                        or any(t.key in new for t in r.folded)
                     )
+                )
+        self._dir_rooms = self._folder_rooms(rows)
+        columns = [str(c.value) for c in table.columns]
+        layout = (
+            self.changes_view,
+            tuple(columns),
+            self._path_width,
+            tuple(sorted(self._dir_rooms.items())),
+            self._full_paths,
+        )
+        rids = [r.rid for r in rows]
+        old = self._shown
+        fast = (
+            incremental
+            and self.changes_view
+            and layout == self._shown_layout
+            and table.row_count == len(old)
+            and len(old) <= len(rids)
+            and rids[: len(old)] == old
+        )
+        with self.app.batch_update():
+            if fast:
+                for row in rows[: len(old)]:
+                    if self._redraw_in_place(row, touched):
+                        cells = self._row_cells(row, columns)
+                        for col, cell in zip(columns, cells, strict=True):
+                            table.update_cell(row.rid, col, cell)
+                for row in rows[len(old) :]:
+                    table.add_row(*self._row_cells(row, columns), key=row.rid)
+                if rows and follow:
+                    table.move_cursor(row=len(rows) - 1, animate=False)
+            else:
+                table.clear()
+                for row in rows:
+                    table.add_row(*self._row_cells(row, columns), key=row.rid)
+                if rows and follow:
+                    table.move_cursor(row=len(rows) - 1, animate=False)
+                elif rows:
+                    index = keep_index
+                    if keep is not None:
+                        try:
+                            index = table.get_row_index(keep)
+                        except Exception:
+                            index = min(keep_index, len(rows) - 1)
+                    index = max(0, min(index, len(rows) - 1))
+                    # clear() scrolled to the top: put the viewport back
+                    # unless the cursor row moved out of it (one row = one
+                    # line).
+                    height = max(1, table.scrollable_content_region.height)
+                    in_view = keep_scroll <= index < keep_scroll + height
+                    table.move_cursor(row=index, animate=False, scroll=not in_view)
+                    if in_view and keep_scroll:
+                        table.call_after_refresh(
+                            table.scroll_to,
+                            y=keep_scroll,
+                            animate=False,
+                            immediate=True,
+                        )
+        self._shown = rids
+        self._shown_layout = layout
         empty = not rows
         # This screen's focus, not app.focused (the top screen's): with a
         # modal open the table could be hidden while it still held this
@@ -2506,6 +3288,32 @@ class FilesPanel(Widget):
             table.focus()
         self._update_highlight_bar()
         self._update_caption()
+
+    @staticmethod
+    def _redraw_in_place(row: _Row, touched: set[str]) -> bool:
+        """An already drawn Changes row to redraw: the "older" line, and a
+        written file's newest two changes (the open change grows) or a
+        moment with such a member.
+        """
+        if row.sep is not None:
+            return row.sep.kind == "older"
+        if row.moment is not None:
+            return any(m.key in touched for m in row.members)
+        change, act = row.change, row.activity
+        if change is None or act is None or row.key not in touched:
+            return False
+        return any(c is change for c in list(act.changes)[-2:])
+
+    def _newest_seq(self) -> int:
+        """The newest change's sequence number (0: none yet)."""
+        return max(
+            (
+                act.changes[-1].seq
+                for act in self.activity.paths.values()
+                if act.changes
+            ),
+            default=0,
+        )
 
     def _empty_text(self) -> Text:
         ai = self._hl.empty_text(self._filter)
@@ -2532,6 +3340,17 @@ class FilesPanel(Widget):
                 (f"Nothing {self._segment_title()} — ", _c("dim")),
                 ("A", "bold"),
                 (" shows everything", _c("dim")),
+            )
+        if self.changes_view and self._quiet_files:
+            n = self._quiet_files
+            return Text.assemble(
+                (
+                    f"No changes yet — {n} file{'s' if n != 1 else ''} only "
+                    "read or touched; ",
+                    _c("dim"),
+                ),
+                ("t", "bold"),
+                (" lists by file", _c("dim")),
             )
         running, task = self._monitor_task()
         if not running:
@@ -2585,19 +3404,37 @@ class FilesPanel(Widget):
             modes = []
             if self._watched_only:
                 modes.append("watched only")
-            if self._sort != "recent":
+            if self.changes_view:
+                modes.append("changes")
+            elif self._sort != "recent":
                 modes.append(f"by {self._sort}")
             wl = self._watchlist_or_none()
-            n_groups = sum(1 for r in rows if r.group is not None and not r.fold)
-            n_paths = sum(
-                1 for r in rows if not r.pattern and r.group is None and not r.depth
-            )
-            n_patterns = sum(1 for r in rows if r.pattern)
-            count = f"{n_paths} path{'s' if n_paths != 1 else ''}"
-            if n_patterns:
-                count += f" + {n_patterns} pattern{'s' if n_patterns != 1 else ''}"
-            if n_groups:
-                count += f" + {n_groups} group{'s' if n_groups != 1 else ''}"
+            if self.changes_view:
+                changes = [
+                    m
+                    for r in rows
+                    if not r.depth
+                    for m in (r.members if r.moment else [r])
+                    if m.change is not None
+                ]
+                n_files = len({m.key for m in changes})
+                count = (
+                    f"{len(changes)} change{'s' if len(changes) != 1 else ''}"
+                    f" in {n_files} file{'s' if n_files != 1 else ''}"
+                )
+                if self._quiet_files:
+                    count += f" · {self._quiet_files} more without changes (t by file)"
+            else:
+                n_groups = sum(1 for r in rows if r.group is not None and not r.fold)
+                n_paths = sum(
+                    1 for r in rows if not r.pattern and r.group is None and not r.depth
+                )
+                n_patterns = sum(1 for r in rows if r.pattern)
+                count = f"{n_paths} path{'s' if n_paths != 1 else ''}"
+                if n_patterns:
+                    count += f" + {n_patterns} pattern{'s' if n_patterns != 1 else ''}"
+                if n_groups:
+                    count += f" + {n_groups} group{'s' if n_groups != 1 else ''}"
             parts.append((self._COUNT, count))
             if wl is not None and wl.summary():
                 parts.append((self._SCOPE, wl.summary()))
@@ -2756,7 +3593,8 @@ class FilesPanel(Widget):
         wl = self._watchlist_or_none()
         if wl is not None:
             wl.marks = list(self._marks)  # kept versions record their mark
-        if follow and self._marks:
+        if follow and self._marks and not self.changes_view:
+            # The Changes view keeps its list: the new note is a line in it.
             self._segment = len(self._marks)
         elif not self._marks:
             self._segment = None
@@ -2826,12 +3664,14 @@ class FilesPanel(Widget):
             return False
         path = self._known_alias(path)
         lifted = self._lift_filters_for(path)
-        row = self._file_row(path)
+        row = self._path_row(path, version)
         if row is None:
+            # The newest group (a cache folder; a moment of the Changes
+            # view) that holds the file.
             folder = next(
                 (
-                    r.group
-                    for r in self._rows
+                    r.group_id
+                    for r in reversed(self._rows)
                     if r.group is not None and any(m.key == path for m in r.members)
                 ),
                 None,
@@ -2839,7 +3679,7 @@ class FilesPanel(Widget):
             if folder is not None and folder not in self._expanded:
                 self._expanded.add(folder)
                 self.refresh_rows()
-                row = self._file_row(path)
+                row = self._path_row(path, version)
         if lifted:
             self.app.notify(
                 "To show this file: " + "; ".join(lifted) + ".",
@@ -2851,8 +3691,9 @@ class FilesPanel(Widget):
         if row is None:
             return False
         self.set_following(False)
+        self._inspected_rid = row.rid
         try:
-            self.table.move_cursor(row=self.table.get_row_index(path), animate=False)
+            self.table.move_cursor(row=self.table.get_row_index(row.rid), animate=False)
         except Exception:
             pass
         if version:
@@ -2874,7 +3715,24 @@ class FilesPanel(Widget):
 
     def _file_row(self, path: str) -> _Row | None:
         """The shown row of file ``path`` (not a group row), or None."""
-        return next((r for r in self._rows if r.key == path and r.group is None), None)
+        return self._path_row(path)
+
+    def _path_row(self, path: str, version: str | None = None) -> _Row | None:
+        """The shown row of file ``path`` (no group row): in the Changes view
+        the change whose pull kept ``version``, else the inspected change,
+        else the file's newest change row.
+        """
+        rows = [
+            r for r in self._rows if r.key == path and r.group is None and r.sep is None
+        ]
+        if len(rows) < 2:
+            return rows[0] if rows else None
+        if version is not None:
+            hit = next((r for r in rows if self._change_version(r) == version), None)
+            if hit is not None:
+                return hit
+        hit = next((r for r in rows if r.rid == self._inspected_rid), None)
+        return hit if hit is not None else rows[-1]
 
     def _lift_filters_for(self, path: str) -> list[str]:
         """Turn off what hides file ``path``'s row; what changed, in words.
@@ -2930,10 +3788,12 @@ class FilesPanel(Widget):
         row = self.current_row()
         if row is None:
             return False
-        folder = row.group
+        # A cache folder / idle fold, or a moment of the Changes view.
+        folder = row.group_id
         if folder is None and row.depth:
             folder = next(
-                (r.group for r in self._rows if r.group and row in r.members), None
+                (r.group_id for r in self._rows if r.group and row in r.members),
+                None,
             )
             if folder is None or expand:
                 return False
@@ -2948,8 +3808,8 @@ class FilesPanel(Widget):
         self.set_following(False)
         self.refresh_rows()
         try:
-            key = next(r.key for r in self._rows if r.group == folder)
-            self.table.move_cursor(row=self.table.get_row_index(key), animate=False)
+            rid = next(r.rid for r in self._rows if r.group_id == folder)
+            self.table.move_cursor(row=self.table.get_row_index(rid), animate=False)
         except Exception:
             pass
         return True
@@ -2959,9 +3819,51 @@ class FilesPanel(Widget):
     def inspect_selected(self) -> InspectorContent | None:
         row = self.current_row()
         if row is not None and row.group is not None:
-            self.expand_current(row.group not in self._expanded)
+            self.expand_current(row.group_id not in self._expanded)
             return None
-        return self._inspector_for(row) if row is not None else None
+        if row is None or row.sep is not None:
+            return None
+        self._inspected_rid = row.rid
+        if row.change is not None:
+            # Opened on the change: its kept version (and its diff), else
+            # the Changes tab with its line marked.
+            self._open_on_change(row)
+            return None
+        return self._inspector_for(row)
+
+    def _change_version(self, row: _Row) -> str | None:
+        """The kept version (folder name) the auto-pull after ``row``'s
+        change made (None: none).
+        """
+        if row.change is None:
+            return None
+        hit = self._pull_outcomes(row).get(row.change.seq)
+        return hit[2] if hit is not None and hit[0] in ("version", "first") else None
+
+    def _open_on_change(self, row: _Row) -> None:
+        """Open the file's Inspector on ``row``'s change (Enter, ``J``)."""
+        version = self._change_version(row)
+        if version is not None:
+            file_inspect.state_for(row.key).selected = version
+        ms = self._main_screen()
+        if ms is None:
+            return
+        ms.open_inspector(self._inspector_for(row))
+        self._select_inspector_tab("Versions" if version is not None else "Changes")
+
+    def _select_inspector_tab(self, name: str) -> None:
+        ms = self._main_screen()
+        if ms is None:
+            return
+        try:
+            from .lens_shell import Inspector
+
+            inspector = ms.query_one("#inspector", Inspector)
+            names = [n for n, _sections in inspector.content.tabs]
+            if name in names:
+                inspector.select_tab(names.index(name))
+        except Exception:
+            pass
 
     def _inspector_key(self, path: str) -> tuple:
         return ("files", self._scope or "live", path)
@@ -2977,8 +3879,16 @@ class FilesPanel(Widget):
         if key[1] != (self._scope or "live"):
             return
         path = key[2]
-        group = next(
-            (r for r in self._rows if r.key == path and r.group and not r.fold), None
+        inspected = self._row_index[1].get(self._inspected_rid or "")
+        if inspected is not None and inspected.key != path:
+            inspected = None
+        group = (
+            inspected
+            if inspected is not None and inspected.group and not inspected.fold
+            else next(
+                (r for r in self._rows if r.key == path and r.group and not r.fold),
+                None,
+            )
         )
         if group is not None:
             if touched is None or any(m.key in touched for m in group.members):
@@ -2986,7 +3896,11 @@ class FilesPanel(Widget):
             return
         if touched is not None and path not in touched:
             return
-        row = next((r for r in self._rows if r.key == path and r.group is None), None)
+        row = (
+            inspected
+            if inspected is not None and inspected.group is None
+            else self._path_row(path)
+        )
         if row is None:
             row = self._row_for(path)
         if row is not None:
@@ -3031,7 +3945,7 @@ class FilesPanel(Widget):
         row = self.current_row()
         if row is not None and row.group is not None:
             event.stop()
-            self.expand_current(row.group not in self._expanded)
+            self.expand_current(row.group_id not in self._expanded)
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         """While the Inspector shows a Files row, follow the cursor."""
@@ -3042,18 +3956,28 @@ class FilesPanel(Widget):
         if not (isinstance(key, tuple) and key and key[0] == "files"):
             return
         row = self.current_row()
-        if row is None or row.fold or key[2] == row.key:
+        if row is None or row.fold or row.sep is not None:
             return
+        if key[2] == row.key and (row.change is None or row.rid == self._inspected_rid):
+            return  # the same row (a redraw puts the cursor back)
+        self._inspected_rid = row.rid
         if row.group is not None:
             ms.update_inspector(self._group_inspector(row))
-        else:
-            ms.update_inspector(self._inspector_for(row))
+            return
+        if key[2] == row.key:
+            # Another change of the same file: its version selected, the
+            # tab kept.
+            version = self._change_version(row)
+            if version is not None:
+                file_inspect.state_for(row.key).selected = version
+        ms.update_inspector(self._inspector_for(row))
 
     def _group_inspector(self, row: _Row) -> InspectorContent:
         """A group row (auto-group or group rule): files, op counts, span."""
         folder = row.group or row.key.rstrip("/")
         grid = self._grid()
-        n = len(row.members)
+        # A moment of the Changes view lists changes: count its files.
+        n = len({m.key for m in row.members}) if row.moment else len(row.members)
         grid.add_row("files", f"{n} file{'s' if n != 1 else ''}")
         grid.add_row(
             "grouped",
@@ -3737,14 +4661,16 @@ class FilesPanel(Widget):
             self._pulls_cache.pop(next(iter(self._pulls_cache)))
         return pulls
 
-    def _change_outcomes(self, row: _Row) -> list[tuple[Any, str, str]]:
-        """``(change, kind, text)`` per kept change, newest first.
+    def _change_outcomes(self, row: _Row) -> list[tuple[Any, str, str, str | None]]:
+        """``(change, kind, text, version)`` per kept change, newest first.
 
         ``kind`` (what the auto-pull after the change found): ``"version"``
         (kept a version whose content differs, or could not be diffed),
         ``"same"`` (no content change: a "no change" check, or a version
         kept for changed bytes only), ``"first"`` (the file's first copy),
-        ``""`` (no pull matched: not watched, or still settling). A pull
+        ``""`` (no pull matched: not watched, or still settling).
+        ``version`` is the kept version's folder name (None: no version, a
+        "no change" check). A pull
         belongs to the change its first write falls in (``trigger_event_at``
         / ``event_at``, 1 s slack). Built once per store and activity state.
         """
@@ -3772,7 +4698,7 @@ class FilesPanel(Widget):
         if memo is not None and memo[0] == memo_key:
             return memo[1]
         slack = timedelta(seconds=1)
-        claimed: dict[int, tuple[str, str]] = {}
+        claimed: dict[int, tuple[str, str, str | None]] = {}
         lo, hi = changes[0].start - slack, last.end + slack
         for when, index in pulls.stamps if pulls is not None else []:
             if not lo <= when <= hi:
@@ -3802,11 +4728,12 @@ class FilesPanel(Widget):
             if best in claimed:
                 continue
             if index is None:
-                claimed[best] = ("same", "no content change")
+                claimed[best] = ("same", "no content change", None)
             else:
-                claimed[best] = pulls.outcome(index)
+                name = pulls.versions[index].name
+                claimed[best] = (*pulls.outcome(index), name)
         outcomes = [
-            (change, *claimed.get(i, ("", "")))
+            (change, *claimed.get(i, ("", "", None)))
             for i, change in reversed(list(enumerate(changes)))
         ]
         self._outcomes_memo = (memo_key, outcomes)
@@ -3852,7 +4779,7 @@ class FilesPanel(Widget):
             ("first", "first copy", "muted"),
         )
         for kind, words, color in buckets:
-            count = sum(1 for _c_, k, _t in outcomes if k == kind)
+            count = sum(1 for _c_, k, _t, _v in outcomes if k == kind)
             if count:
                 text.append(f" · {count} {words}", style=_c(color))
         return text
@@ -3875,14 +4802,22 @@ class FilesPanel(Widget):
                 f"last {kept} of {act.change_count:,} changes\n", style=_c("dim")
             )
         temps = _temp_changes(list(act.changes), row.folded)
-        for i, (change, kind, text) in enumerate(self._change_outcomes(row)):
+        for i, (change, kind, text, _v) in enumerate(self._change_outcomes(row)):
             if i:
                 out.append("\n")
             via = temps.get(id(change), [])
             start = min([change.start, *(t.start for _n, t in via)])
-            out.append(_fmt_time(start), style=_c("dim"))
+            # The change the Changes view's row shows: its time and words
+            # stand out (no symbol).
+            chosen = row.change is not None and change.seq == row.change.seq
+            out.append(
+                _fmt_time(start), style=f"bold {_c('title')}" if chosen else _c("dim")
+            )
             out.append("  ")
-            out.append_text(change_words(change, via))
+            words = change_words(change, via)
+            if chosen:
+                words.stylize("bold")
+            out.append_text(words)
             members = [m for m in sorted(change.members) if m]
             if members:
                 out.append(f"  with {' '.join(members)}", style=_c("dim"))
@@ -4139,7 +5074,13 @@ class FilesPanel(Widget):
             return False
         if (
             action
-            in ("toggle_since_mark", "step_mark", "mute_row", "toggle_watched_only")
+            in (
+                "toggle_since_mark",
+                "step_mark",
+                "mute_row",
+                "toggle_watched_only",
+                "toggle_view",
+            )
             and self.review
         ):
             return False
@@ -4149,8 +5090,12 @@ class FilesPanel(Widget):
 
     def _group_row_hint(self, row: _Row) -> bool:
         """``w``/``u`` on a group row (cache folder, idle ★ fold): say how to
-        reach its files instead of acting on the folder.
+        reach its files instead of acting on the folder. A line of the
+        Changes view (a note, a monitor line) is no file either.
         """
+        if row.sep is not None:
+            self.app.notify("A note line, not a file.", severity="warning", timeout=3)
+            return True
         if row.group is None:
             return False
         self.app.notify(
@@ -4315,7 +5260,7 @@ class FilesPanel(Widget):
         the selected) file, in its run's scope, on the Versions tab.
         """
         row = self._inspected_row() or self.current_row()
-        if row is None or row.group is not None:
+        if row is None or row.group is not None or row.sep is not None:
             self.app.notify("No file selected.", severity="warning", timeout=3)
             return
         if not file_inspect.recordings_of(row.key):
@@ -4442,7 +5387,7 @@ class FilesPanel(Widget):
     def _look_at_path(self, path: str) -> None:
         """``V`` submitted: ``path`` (absolute, one file) like ``v`` on its row."""
         key = self._known_alias(canonical_device_path(path))
-        row = next((r for r in self._rows if r.key == key and r.group is None), None)
+        row = self._path_row(key)
         if row is None:
             row = self._row_for(key) or _Row(key=key)
         if self._unpulled_text(row) is None:
@@ -4572,7 +5517,7 @@ class FilesPanel(Widget):
     def action_mute_row(self) -> None:
         """``M``: hide rows like the selected one (chooser, see the doc)."""
         row = self.current_row()
-        if row is None or row.fold or row.pattern:
+        if row is None or row.fold or row.pattern or row.sep is not None:
             self.app.notify("Select a file or folder row to hide.", severity="warning")
             return
         from sandroid.tui.modals.noise_rules_modal import MuteRowModal
@@ -4619,16 +5564,48 @@ class FilesPanel(Widget):
 
     def action_cycle_sort(self) -> None:
         """``O``: order the rows by recency, name (natural) or change count."""
+        if self.changes_view:
+            self.app.notify("Changes are listed in time order · t lists by file.")
+            return
         self._sort = SORT_MODES[(SORT_MODES.index(self._sort) + 1) % len(SORT_MODES)]
         self.app.notify(f"Sorted by {self._sort}.")
         self.refresh_rows()
 
     def action_clear(self) -> None:
         self.activity.reset()
+        # The Changes view's lines (notes, monitor lines) start over too.
+        self._cleared_at = datetime.now()
+        self._cap_from = None
+        self._expanded = {e for e in self._expanded if "\x1f" not in e}
+        self._outcome_cache.clear()
         self.refresh_rows()
+
+    def set_view(self, view: str) -> None:
+        """List one row per change (``"changes"``) or per file (``"files"``)."""
+        if view not in VIEWS or view == self._view:
+            return
+        self._view = view
+        self._cap_from = None
+        self._shown = []
+        self._shown_layout = None
+        self._dirty = True
+        self.refresh_rows()
+        self.refresh_bindings()
+
+    def action_toggle_view(self) -> None:
+        """``t``: one row per change in time order ↔ one row per file."""
+        self.set_view("files" if self._view == "changes" else "changes")
+        self.app.notify(
+            "One row per change, in time order (t lists by file)."
+            if self._view == "changes"
+            else "One row per file (t lists the changes in time order).",
+            timeout=3,
+        )
 
     def action_zoom(self) -> None:
         row = self._inspected_row() or self.current_row()
+        if row is not None and row.sep is not None:
+            row = None  # a note line: no file to zoom
         if row is not None and self._zoom_inspected(row):
             return
         diff: Any = None

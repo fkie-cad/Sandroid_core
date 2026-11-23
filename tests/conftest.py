@@ -604,6 +604,26 @@ _real_tl: Any = None
 
 
 @pytest.fixture(autouse=True)
+def _files_lens_by_file(_reset_singletons):
+    """The Files lens tests written for its by-file table keep it:
+    ``tui.files_view = "files"`` (the default is the Changes view). Tests of
+    the Changes view ask for ``files_changes_view``. The config is a fresh
+    copy per test.
+    """
+    from sandroid.config import get_config
+
+    get_config().tui.files_view = "files"
+
+
+@pytest.fixture
+def files_changes_view(_files_lens_by_file):
+    """The Files lens lists one row per change (``tui.files_view``)."""
+    from sandroid.config import get_config
+
+    get_config().tui.files_view = "changes"
+
+
+@pytest.fixture(autouse=True)
 def _reset_timeline():
     """Close and drop the session-timeline singleton after every test."""
     yield

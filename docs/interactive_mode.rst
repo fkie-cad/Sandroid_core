@@ -329,7 +329,39 @@ loaded snapshot. Snapshots require an emulator.
 Files (3)
 ~~~~~~~~~
 
-One table of what the app writes, one row per file (★, path, ops
+Two views of what the app writes; ``t`` switches between them for the
+session, and *Files lens lists* (Settings, Monitor tab;
+``tui.files_view``) sets the default. REVIEW always lists by file.
+
+**Changes** (the default): one row per change of every file, oldest first
+and followed live like the other lenses. A change is a burst of writes to
+one file that then went quiet for 1.5 s (at most 30 s; a database counts
+with its ``-wal`` and ``-journal``), the same wait as the auto-pull of a ★
+file. So what changed between two of your actions sits between them, and
+each ★ change says what its pull kept::
+
+    13:30:14  ★ @de/databases/alarms.db  M  2 writes · first copy as v1
+    13:30:18    @de/shared_prefs/x.xml    M  1 write
+    13:30:22  ★ @de/databases/alarms.db  M  4 writes in 1.3 s · kept as v3: …
+    13:34:50    Note 2 'disable 09:00'
+    13:35:01  ★ @de/databases/alarms.db  M  2 writes · kept as v4: …
+
+Columns: time, ★, path, the change's ops, type, result (what the change
+did and, for a ★ file, its pull: ``kept as v3: <what changed>``, ``no
+content change``, ``pulling…``), plus Identity and Highlight when there
+is room; narrow, the result goes first, then the time. Notes, sections
+and the monitor's lines (restart, lost events) are lines at their time;
+``B`` keeps the whole list here. Changes of a cache folder (or an
+auto-group) close together are one row (``cache/ · 40 files``, Enter or →
+opens it); an atomic save's temp file is part of the final file's change.
+Enter on a change opens the file's Inspector, with the file's whole
+history, on the version that change kept (else on the Changes tab, the
+change in bold); moving to another change of the same file moves the
+selection. ★ files without a change stay on top. Over the row cap
+(``tui.monitor_max_lines``) the oldest changes leave in chunks of 100 and
+a dim top line counts them. ``O`` (sort) is for the by-file view.
+
+**By file**: one table of what the app writes, one row per file (★, path, ops
 ``C``/``M``/``R``/``D``/``A``, count, last time), oldest first: a file that
 changes moves to the bottom, a watched ★ file too (it keeps its ★ and a
 tint; only the ★ rows without activity stay on top). While

@@ -389,6 +389,17 @@ _SECTION_NOTES: dict[str, str] = {
         "TLS failures you have not seen yet (e.g. '27 TLS failed')."
     ),
     "Files lens": (
+        "Two views (t switches; the default is Settings, Monitor tab, 'Files "
+        "lens lists'). Changes: one row per change of every file, oldest "
+        "first and followed live; a change is a burst of writes that went "
+        "quiet for 1.5 s (at most 30 s). Columns: Time, ★, Path, Ops, Type, "
+        "Result (what the change did, and for a ★ file what its pull kept: "
+        "'kept as v3: alarms ~1'). Your notes and sections and the monitor's "
+        "lines (restart, lost events) are lines in place; B keeps the whole "
+        "list. A cache folder's changes close together are one row (Enter "
+        "opens it). Enter on a change opens the file's Inspector on that "
+        "change's version (else its Changes tab); the Inspector keeps the "
+        "file's whole history. By file: "
         "Columns: ★ (watched), Path, Type (sqlite, xml, abx, json, image, "
         "zip and more: the newest pulled copy; shown once any pulled file "
         "has a type), Ops, Count, Last, plus Identity and Highlight when "

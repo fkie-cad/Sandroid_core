@@ -548,6 +548,24 @@ class SettingsScreen(ModalScreen[SandroidConfig | None]):
             classes="setting-help",
         )
 
+        # Files lens: one row per change in time order, or one per file.
+        with Horizontal(classes="setting-row"):
+            yield Label("Files lens lists:", classes="setting-label")
+            yield Select(
+                [("changes, in time order", "changes"), ("files", "files")],
+                value=getattr(config.tui, "files_view", "changes"),
+                id="setting-tui--files_view",
+                classes="setting-select",
+                allow_blank=False,
+            )
+        yield Static(
+            "[dim]Changes: one row per change (writes that went quiet for "
+            "~1.5 s) of every file, oldest first, with your notes in between. "
+            "Files: one row per file with its change count. t switches in the "
+            "lens.[/dim]",
+            classes="setting-help",
+        )
+
         # App mode: follow the app (all processes, restarts), not one PID.
         with Horizontal(classes="setting-row"):
             yield Label("Follow the app:", classes="setting-label")

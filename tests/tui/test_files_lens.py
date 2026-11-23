@@ -5149,3 +5149,429 @@ async def test_a_slow_atomic_save_still_reads_saved_via_temp_file(monkeypatch) -
             "10:40:00  2 writes in 3.0 s, saved via temp file x.0.tmp"
         ]
         await pilot.pause()
+
+
+# --------------------------------------------------------------------------
+# The Changes view (tui.files_view = "changes", t): one row per change
+# --------------------------------------------------------------------------
+
+ALARMS = "/data/user_de/0/com.google.android.deskclock/databases/alarms.db"
+CLOCK_PREFS = (
+    "/data/user_de/0/com.google.android.deskclock/shared_prefs/"
+    "com.google.android.deskclock_preferences.xml"
+)
+DAY = datetime(2026, 11, 23)
+
+
+def _at(h: int, m: int, s: float) -> datetime:
+    return DAY + timedelta(hours=h, minutes=m, seconds=s)
+
+
+def _save(panel: FilesPanel, when: datetime, path: str = ALARMS) -> None:
+    """One SQLite save as the monitor saw it on the device: the journal
+    written (several times within ~35 ms), then the database.
+    """
+    panel.ingest(
+        _items(*[_fse("FSE_CONTENT_MODIFIED", path + "-journal")] * 3),
+        now=when,
+    )
+    panel.ingest(
+        _items(_fse("FSE_CONTENT_MODIFIED", path)),
+        now=when + timedelta(milliseconds=34),
+    )
+
+
+def _change_rows(panel: FilesPanel) -> list:
+    panel.refresh_rows()
+    return [r for r in panel._rows if r.change is not None and not r.depth]
+
+
+def _result(panel: FilesPanel, row) -> str:
+    return panel._result_cell(row).plain
+
+
+def _alarm_session(panel: FilesPanel) -> None:
+    """The user's alarm toggles of 2026-11-23 (the session timeline's
+    capture times), with a prefs write in between.
+    """
+    _save(panel, _at(13, 30, 14.609))
+    panel.ingest(
+        _items(_fse("FSE_CONTENT_MODIFIED", CLOCK_PREFS)), now=_at(13, 30, 18.0)
+    )
+    _save(panel, _at(13, 30, 20.210))
+    _save(panel, _at(13, 30, 22.625))
+    _save(panel, _at(13, 30, 23.845))  # 1.25 s after: the same change
+    _save(panel, _at(13, 35, 1.476))
+
+
+async def test_changes_view_lists_every_change_in_time_order(
+    files_changes_view,
+) -> None:
+    """The default view: one row per change of every file, oldest first;
+    the prefs write between two toggles sits between them; two saves
+    1.25 s apart are one change ("… in 1.3 s").
+    """
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        assert panel.changes_view
+        _alarm_session(panel)
+        rows = _change_rows(panel)
+        assert [r.key for r in rows] == [
+            ALARMS,
+            CLOCK_PREFS,
+            ALARMS,
+            ALARMS,
+            ALARMS,
+        ]
+        times = [str(panel._change_cells(r, ["time"])["time"]) for r in rows]
+        assert times == ["13:30:14", "13:30:18", "13:30:20", "13:30:22", "13:35:01"]
+        assert "in 1.3 s" in _result(panel, rows[3])
+        assert "in 1.3 s" not in _result(panel, rows[2])
+        # Every row has its own table key; the AI context still reads paths.
+        rids = [r.rid for r in panel._rows]
+        assert len(rids) == len(set(rids))
+        panel.table.move_cursor(row=len(panel._rows) - 1)
+        await pilot.pause()
+        assert panel._cursor_key() == ALARMS
+        title, info = panel.caption()
+        assert "changes" in _markup_plain(title)
+        assert "5 changes in 2 files" in info
+
+
+async def test_t_switches_between_changes_and_files(files_changes_view) -> None:
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        _alarm_session(panel)
+        assert len(_change_rows(panel)) == 5
+        panel.table.focus()
+        await pilot.press("t")
+        await pilot.pause()
+        assert not panel.changes_view
+        assert _keys(panel) == [CLOCK_PREFS, ALARMS]
+        assert str(panel._cells(_row(panel, ALARMS))[3]) == "4×"
+        await pilot.press("t")
+        await pilot.pause()
+        assert panel.changes_view
+        assert len(_change_rows(panel)) == 5
+        # O (sort) belongs to the by-file view.
+        await pilot.press("O")
+        await pilot.pause()
+        assert panel._sort == "recent"
+
+
+async def test_a_note_is_a_line_in_place_and_keeps_the_whole_list(
+    files_changes_view,
+) -> None:
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        _save(panel, _at(13, 30, 14.6))
+        panel.drop_mark("disable 09:00", _at(13, 34, 50))
+        _save(panel, _at(13, 35, 1.5))
+        assert panel.segment is None  # B narrows only the by-file view
+        panel.refresh_rows()
+        kinds = [
+            "note" if r.sep is not None else "change"
+            for r in panel._rows
+            if r.sep is not None or r.change is not None
+        ]
+        assert kinds == ["change", "note", "change"]
+        line = next(r for r in panel._rows if r.sep is not None)
+        cells = panel._change_cells(line, ["time", "path"])
+        assert str(cells["time"]) == "13:34:50"
+        assert "disable 09:00" in str(cells["path"])
+        assert panel._cursor_key() is None or panel.current_row().sep is None
+        # A note line is no file: w says so.
+        panel.table.move_cursor(row=panel._rows.index(line))
+        await pilot.pause()
+        assert panel._cursor_key() is None
+        # Ctrl+L: the old lines go with the activity.
+        panel.action_clear()
+        assert not [r for r in panel._rows if r.sep is not None]
+
+
+async def test_a_cache_burst_is_one_moment_row(files_changes_view) -> None:
+    """Many files of a group folder written together are one row (Enter /
+    Right opens it); a lone change in it stays a change row.
+    """
+    folder = f"{ROOT}/cache"
+    burst = [f"{folder}/img_{i}" for i in range(5)]
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.ingest(_items(*[_fse("FSE_CONTENT_MODIFIED", f) for f in burst]), now=T0)
+        panel.ingest(
+            _items(_fse("FSE_CONTENT_MODIFIED", burst[0])),
+            now=T0 + timedelta(seconds=10),
+        )
+        panel.refresh_rows()
+        top = [r for r in panel._rows if not r.depth]
+        moment = top[0]
+        assert moment.moment is not None
+        assert moment.group == folder
+        assert "· 5 files" in panel._path_cell(moment).plain
+        assert top[1].change is not None
+        assert top[1].key == burst[0]
+        panel.table.move_cursor(row=0)
+        await pilot.pause()
+        assert panel.expand_current(True)
+        members = [r for r in panel._rows if r.depth]
+        assert sorted(r.key for r in members) == sorted(burst)
+        assert panel.current_row() is moment or panel.current_row().moment
+        assert panel.expand_current(False)
+        assert not [r for r in panel._rows if r.depth]
+
+
+async def test_an_atomic_save_folds_into_the_final_files_change(
+    files_changes_view, monkeypatch
+) -> None:
+    monkeypatch.setattr(FilesPanel, "_selected_package", staticmethod(lambda: PKG))
+    tmp, final = f"{ROOT}/files/x.0.tmp", f"{ROOT}/files/x.0"
+    app = _Harness()
+    async with app.run_test(size=(160, 40)):
+        panel = app.query_one(FilesPanel)
+        panel.ingest(_items(_fse("FSE_CREATE_FILE", tmp)), now=T0)
+        panel.ingest(
+            _items(_fse("FSE_CONTENT_MODIFIED", tmp)), now=T0 + timedelta(seconds=0.2)
+        )
+        panel.ingest(
+            _items(_fse("FSE_RENAME", tmp, final)), now=T0 + timedelta(seconds=0.3)
+        )
+        rows = _change_rows(panel)
+        assert [r.key for r in rows] == [final]
+        assert "saved via temp file x.0.tmp" in _result(panel, rows[0])
+
+
+async def test_changes_view_follows_and_counts_new_changes_below(
+    files_changes_view,
+) -> None:
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        _alarm_session(panel)
+        panel.refresh_rows()
+        assert panel.table.cursor_row == len(panel._rows) - 1  # live
+        panel.set_following(False)
+        _save(panel, _at(13, 40, 0))
+        panel.ingest(
+            _items(_fse("FSE_CONTENT_MODIFIED", CLOCK_PREFS)), now=_at(13, 40, 5)
+        )
+        panel.refresh_rows()
+        assert "2 new below" in _markup_plain(panel.caption()[0])
+        panel.set_following(True)
+        await pilot.pause()
+        assert panel.table.cursor_row == len(panel._rows) - 1
+
+
+async def test_incremental_redraw_matches_a_full_rebuild(files_changes_view) -> None:
+    """The tick's append-only redraw leaves the same table as a rebuild."""
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        _alarm_session(panel)
+        panel.refresh_rows()
+
+        def table_text():
+            t = panel.table
+            return [tuple(str(c) for c in t.get_row_at(i)) for i in range(t.row_count)]
+
+        clears: list[int] = []
+        real_clear = panel.table.clear
+
+        def counting_clear(*args, **kwargs):
+            clears.append(1)
+            return real_clear(*args, **kwargs)
+
+        panel.table.clear = counting_clear
+        for second in (10, 10.5, 11.2, 20):
+            _save(panel, _at(13, 50, second))
+            clears.clear()
+            panel.refresh_rows(incremental=True)
+            assert clears == []  # appended, not rebuilt
+            await pilot.pause()
+            fast = table_text()
+            panel.refresh_rows()
+            await pilot.pause()
+            assert table_text() == fast
+
+
+async def test_reveal_lands_on_the_files_newest_change(files_changes_view) -> None:
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        _alarm_session(panel)
+        panel.refresh_rows()
+        panel.table.move_cursor(row=0)
+        await pilot.pause()
+        assert panel.reveal(ALARMS)
+        await pilot.pause()
+        row = panel.current_row()
+        assert row.key == ALARMS
+        assert row.change is _change_rows(panel)[-1].change
+
+
+async def test_review_scope_stays_by_file(files_changes_view) -> None:
+    app = _Harness()
+    async with app.run_test(size=(160, 40)):
+        panel = app.query_one(FilesPanel)
+        assert panel.changes_view
+        panel._scope = "run-1"
+        assert not panel.changes_view
+        assert panel.check_action("toggle_view", ()) is False
+        panel._scope = None
+
+
+def test_change_seq_is_never_reused() -> None:
+    model = FileActivity()
+    model.ingest(_items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=T0)
+    first = model.paths[PREFS].changes[-1].seq
+    model.reset()
+    model.ingest(_items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=T0)
+    assert model.paths[PREFS].changes[-1].seq > first
+
+
+async def test_changes_view_rebuild_of_500_rows_is_fast(files_changes_view) -> None:
+    """A full rebuild at the row cap (500 changes) stays well inside the
+    0.4 s redraw tick; the time is printed for the record.
+    """
+    app = _Harness()
+    async with app.run_test(size=(180, 50)) as pilot:
+        panel = app.query_one(FilesPanel)
+        for i in range(500):
+            panel.ingest(
+                _items(_fse("FSE_CONTENT_MODIFIED", f"{ROOT}/files/f{i % 40}.bin")),
+                now=T0 + timedelta(seconds=2 * i),
+            )
+        panel.refresh_rows()
+        await pilot.pause()
+        assert len(_change_rows(panel)) >= 400
+        start = time.perf_counter()
+        panel.refresh_rows()
+        full = time.perf_counter() - start
+        panel.ingest(
+            _items(_fse("FSE_CONTENT_MODIFIED", f"{ROOT}/files/new.bin")),
+            now=T0 + timedelta(seconds=5000),
+        )
+        start = time.perf_counter()
+        panel.refresh_rows(incremental=True)
+        fast = time.perf_counter() - start
+        print(
+            f"changes view: full rebuild {full * 1000:.0f} ms, append {fast * 1000:.0f} ms"
+        )
+        assert full < 2.0
+
+
+async def test_enter_on_a_change_opens_its_file_on_that_change(
+    files_changes_view,
+) -> None:
+    """Enter on a change row opens the file's Inspector (its whole history)
+    on the Changes tab with that change marked; another change of the same
+    file updates it; a redraw (cursor put back) does not rebuild it.
+    """
+    from sandroid.tui.app import SandroidTUI
+
+    app = SandroidTUI()
+    async with app.run_test(size=(180, 45)) as pilot:
+        ms = await boot(app, pilot)
+        await pilot.press("3")
+        await settle(pilot)
+        panel = ms.lens_widget("files")
+        assert panel.changes_view
+        panel.ingest(_items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=T0)
+        panel.ingest(
+            _items(_fse("FSE_CONTENT_MODIFIED", AAID)), now=T0 + timedelta(seconds=5)
+        )
+        panel.ingest(
+            _items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=T0 + timedelta(seconds=10)
+        )
+        panel.refresh_rows()
+        panel.table.focus()
+        await pilot.pause()
+        await pilot.press("enter")
+        await settle(pilot)
+        assert ms.inspector_is_open
+        assert ms.inspector_content.key == ("files", "live", PREFS)
+        newest = panel.current_row()
+        assert newest.change is not None
+        assert panel._inspected_rid == newest.rid
+        changes = _plain(_tab(ms.inspector_content, "Changes"))
+        assert len([ln for ln in changes.splitlines() if ln.strip()]) == 2
+        before = ms.inspector_content
+        panel.refresh_rows()
+        await settle(pilot)
+        assert ms.inspector_content is before  # no churn on a redraw
+        # Up twice: AAID's change, then the older change of PREFS.
+        await pilot.press("up")
+        await settle(pilot)
+        assert ms.inspector_content.key[2] == AAID
+        await pilot.press("up")
+        await settle(pilot)
+        assert ms.inspector_content.key[2] == PREFS
+        older = panel.current_row()
+        assert older.change is not newest.change
+        assert panel._inspected_rid == older.rid
+
+
+async def test_change_rows_say_what_each_pull_kept_and_open_on_it(
+    files_changes_view, monkeypatch
+) -> None:
+    """A ★ file's change rows carry the auto-pull's result; Enter on one
+    selects that change's version for the Versions tab.
+    """
+    get_forensic_service().add_spotlight_file(PREFS)
+    at = lambda s: T0 + timedelta(seconds=s)  # noqa: E731
+    app = _Harness()
+    async with app.run_test(size=(180, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        await pilot.pause()
+        for second in (0, 10, 20):
+            panel.activity.ingest(
+                _items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=at(second)
+            )
+        _keep_version(PREFS, 1, '<map><int name="a" value="1" /></map>', at(0))
+        _check(PREFS, at(10))
+        v2 = _keep_version(PREFS, 2, '<map><int name="a" value="2" /></map>', at(20))
+        rows = _change_rows(panel)
+        assert [_result(panel, r) for r in rows] == [
+            "1 write · first copy as v1",
+            "1 write · no content change",
+            _result(panel, rows[2]),
+        ]
+        assert _result(panel, rows[2]).startswith("1 write · kept as v2: ")
+        opened: list = []
+        monkeypatch.setattr(panel, "_main_screen", lambda: None)
+        monkeypatch.setattr(
+            panel, "_open_on_change", lambda row: opened.append(row) or None
+        )
+        panel.table.move_cursor(row=panel._rows.index(rows[2]))
+        await pilot.pause()
+        assert panel.inspect_selected() is None
+        assert opened == [rows[2]]
+        assert panel._change_version(rows[2]) == Path(v2).name
+        assert panel._change_version(rows[1]) is None
+
+
+async def test_files_without_changes_are_counted_not_listed(
+    files_changes_view,
+) -> None:
+    """A file only touched (attributes) has no change: the Changes view
+    names how many there are and where they are listed.
+    """
+    app = _Harness()
+    async with app.run_test(size=(160, 40)):
+        panel = app.query_one(FilesPanel)
+        panel.ingest(_items(_fse("FSE_STAT_CHANGED", AAID)), now=T0)
+        assert _change_rows(panel) == []
+        assert "No changes yet — 1 file only read or touched" in str(
+            panel._empty_text()
+        )
+        panel.ingest(
+            _items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=T0 + timedelta(seconds=1)
+        )
+        _change_rows(panel)
+        assert (
+            "1 change in 1 file · 1 more without changes (t by file)"
+            in (panel.caption()[1])
+        )

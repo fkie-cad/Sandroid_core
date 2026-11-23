@@ -1342,6 +1342,13 @@ class TUIConfig(BaseModel):
         "digits, hex, UUIDs) fold from 2/5 of it (8 at the default). "
         "Watched and AI-highlighted files keep their own rows.",
     )
+    files_view: Literal["changes", "files"] = Field(
+        default="changes",
+        description="Files lens: 'changes' lists one row per change (a burst "
+        "of writes that went quiet for 1.5 s) of every file in time order, "
+        "newest last; 'files' lists one row per file with its change count. "
+        "t switches between them for the session.",
+    )
     keybindings: dict[str, str] = Field(
         default_factory=dict,
         description=(

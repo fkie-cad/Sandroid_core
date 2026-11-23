@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import bisect
 import fnmatch
+import itertools
 import math
 import re
 from collections import deque
@@ -467,6 +468,9 @@ class FileEvent:
     process_name: str = ""
 
 
+#: Sequence numbers of :class:`FileChange` (process-wide, monotonic).
+_CHANGE_SEQ = itertools.count(1)
+
 #: Writes to a file closer together than this are one change: the quiet
 #: period the watchlist's auto-pull waits for (``AUTO_PULL_QUIET``), so a
 #: watched file's auto-pull usually follows one change (a change running
@@ -505,6 +509,11 @@ class FileChange:
     folder: str | None = None
     #: False for a rename-away with no change before it: shown, not counted.
     counted: bool = True
+    #: Process-wide sequence number (:data:`_CHANGE_SEQ`): the change's
+    #: identity in the Files lens Changes view, never reused (not by a
+    #: cleared lens nor a file dropped at the row cap and seen again).
+    #: 0 for a rename-away line (no row of its own).
+    seq: int = 0
 
     @property
     def seconds(self) -> float:
@@ -870,6 +879,7 @@ class PathActivity:
         if event.via and event.category == "create":
             return None  # a companion's create joins a change, never starts one
         change = FileChange(event.when, event.when, 1, {event.via}, gone)
+        change.seq = next(_CHANGE_SEQ)
         change.note(event)
         self.changes.append(change)
         self.change_count += 1
