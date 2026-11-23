@@ -638,6 +638,15 @@ def test_mark_caps(store, monkeypatch):
     assert (out["applied"], out["capped"]) == (1, 1)
 
 
+def test_a_row_whose_marks_are_all_capped_does_not_join(store, monkeypatch):
+    monkeypatch.setattr(rh, "MAX_MARKS_PER_SET", 1)
+    hs = store.create("network", "a", reasons={"f1": "row"})
+    out = store.apply_marks(hs.id, {"f1": [_mark("x")], "f2": [_mark("y")]})
+    assert out == {"applied": 1, "removed": 0, "rows": 1, "capped": 1}
+    assert store.get(hs.id).reasons == {"f1": "row"}
+    assert not store.lookup("network", "f2")
+
+
 def test_marks_persist_and_load_leniently(tmp_path, notes):
     store = HighlightStore()
     store.bind_folder(tmp_path)
@@ -686,6 +695,35 @@ def test_schema_1_file_still_loads(tmp_path, notes):
     store.bind_folder(tmp_path)
     assert store.get("h1").marks == {}
     assert store.marks_for("network", "f1") == ()
+
+
+def test_unknown_schema_warns_but_loads(tmp_path, notes, caplog):
+    path = tmp_path / "ai" / "highlights.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema": "sandroid-row-highlights/9",
+                "next_id": 2,
+                "filters": {},
+                "sets": [
+                    {
+                        "id": "h1",
+                        "lens": "network",
+                        "label": "new",
+                        "short": "new",
+                        "slot": 1,
+                        "reasons": {"f1": "r"},
+                    }
+                ],
+            }
+        )
+    )
+    store = HighlightStore()
+    with caplog.at_level("WARNING", logger=rh.logger.name):
+        store.bind_folder(tmp_path)
+    assert store.get("h1").reasons == {"f1": "r"}
+    assert "unknown schema" in caplog.text
 
 
 def test_snapshot_copies_one_level(store):

@@ -113,7 +113,19 @@ NEGATIVE_STATUSES = (
 #: stat + sha256sum, then ``adb pull`` served by adbd): the monitor sees them
 #: on the app's files; the AI tool rows leave them out of "by" and the
 #: event count.
-OWN_READ_PROCESSES = frozenset({"head", "cat", "stat", "su", "id", "sha256sum", "adbd"})
+OWN_READ_PROCESSES = frozenset(
+    {
+        "head",
+        "cat",
+        "stat",
+        "su",
+        "id",
+        "sha256sum",
+        # On purpose: adb pull is served by adbd; it is filtered only inside
+        # noted tool-read windows (tool_read_at), never as a blanket rule.
+        "adbd",
+    }
+)
 
 
 def is_own_read_process(name: Any) -> bool:

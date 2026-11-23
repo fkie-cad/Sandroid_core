@@ -360,6 +360,18 @@ def json_matches(nodes: list[JsonNode], pattern: tuple[Segment, ...]) -> list[Js
     return [nd for nd in nodes if path_matches(pattern, nd.path)]
 
 
+def _under_secret(path: tuple) -> bool:
+    """Whether a JSON value sits inside a secret-named member.
+
+    With ``ai.mask_sensitive`` on, such a member's whole value shows only as
+    its type and length (the digest's rule), so nothing inside it may be
+    probed. The secret-named key itself stays visible.
+    """
+    from sandroid.ai import row_classifier as rc
+
+    return any(isinstance(seg, str) and rc.is_secret_name(seg) for seg in path[:-1])
+
+
 def _json_has(nodes: list[JsonNode], pattern: tuple[Segment, ...]) -> list[str]:
     """Names next to where *pattern* failed: the members of the deepest
     existing parent of the path (a root object's keys at worst).
@@ -844,8 +856,10 @@ def resolve_network(
         anchor: A canonical anchor (:func:`canonical_network_anchor`).
         detail: The flow's ``read_flow_detail`` (None: not stored).
         row: The lens row (``url`` / ``host`` + ``path``, ``kind``).
-        masked: ``ai.mask_sensitive`` is on: a ``text`` anchor must also
-            occur in the masked body (no probing of masked secrets).
+        masked: ``ai.mask_sensitive`` is on: a ``text`` anchor is searched
+            in the masked body only (and must also be in the raw body to be
+            drawn), and nothing inside a secret-named JSON member resolves
+            or is listed in ``has`` (no probing of masked secrets).
 
     Returns:
         ``(ok, found, why, has)``: ``found`` = places matched; ``why`` says
@@ -885,6 +899,9 @@ def resolve_network(
         nodes = scan_json(text)
         if not nodes:
             return False, 0, f"the {side} body is not JSON", []
+        if masked:
+            # Inside a secret-named member: masked to type and length.
+            nodes = [nd for nd in nodes if not _under_secret(nd.path)]
         pattern = parse_json_path(anchor["json"])
         found = json_matches(nodes, pattern)
         if found:
@@ -898,19 +915,19 @@ def resolve_network(
         if n:
             return True, n, "", []
         return False, 0, "no such form field", _unique(names)
-    needle = str(anchor.get("text") or "")
-    n = text.lower().count(needle.lower())
+    needle = str(anchor.get("text") or "").lower()
+    if masked:
+        # Only the masked body is searched and counted, and one message
+        # covers every miss: whether the raw body holds the text is never
+        # told (no probing of masked secrets).
+        shown = masked_body_text(body, content_type(detail, side, row))
+        n = shown.lower().count(needle)
+        if not n or needle not in text.lower():
+            return False, 0, f"the text is not in the masked {side} body", []
+        return True, n, "", []
+    n = text.lower().count(needle)
     if not n:
         return False, 0, f"the text is not in the {side} body", []
-    if masked:
-        shown = masked_body_text(body, content_type(detail, side, row))
-        if needle.lower() not in shown.lower():
-            return (
-                False,
-                0,
-                "with masking on, the text must appear in the masked body",
-                [],
-            )
     return True, n, "", []
 
 

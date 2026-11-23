@@ -864,20 +864,16 @@ class HighlightStore:
                         else:
                             new_marks.pop(key, None)
                     continue
-                if key not in new_reasons:
-                    if len(new_reasons) >= MAX_KEYS_PER_SET:
-                        out["capped"] += len(items)
-                        continue
-                    first = next((str(m.get("reason") or "") for m in items), "")
-                    reason = (reasons or {}).get(raw_key) or (reasons or {}).get(key)
-                    new_reasons[key] = _clip(
-                        reason or first or "marked by the assistant", REASON_MAX
-                    )
+                is_new_row = key not in new_reasons
+                if is_new_row and len(new_reasons) >= MAX_KEYS_PER_SET:
+                    out["capped"] += len(items)
+                    continue
+                stored = 0
                 for mark in items:
                     aid = anchor_id(mark["anchor"])
                     if aid in current:
                         current[aid] = mark
-                        out["applied"] += 1
+                        stored += 1
                         continue
                     if (
                         len(current) >= MAX_MARKS_PER_ROW
@@ -888,9 +884,18 @@ class HighlightStore:
                         continue
                     current[aid] = mark
                     set_total += 1
-                    out["applied"] += 1
-                if current:
-                    new_marks[key] = tuple(current.values())
+                    stored += 1
+                out["applied"] += stored
+                if not stored:
+                    # Every mark was capped: a new row does not join the set.
+                    continue
+                if is_new_row:
+                    first = next((str(m.get("reason") or "") for m in items), "")
+                    reason = (reasons or {}).get(raw_key) or (reasons or {}).get(key)
+                    new_reasons[key] = _clip(
+                        reason or first or "marked by the assistant", REASON_MAX
+                    )
+                new_marks[key] = tuple(current.values())
                 touched.add(key)
             out["rows"] = len(touched)
             if not touched and not out["removed"]:
@@ -1069,6 +1074,10 @@ class HighlightStore:
         """Validate a whole file's content (raises :class:`_BadFileError`)."""
         if not isinstance(data, dict):
             raise _BadFileError("not a JSON object")
+        schema = data.get("schema")
+        if schema is not None and schema not in SCHEMAS_READ:
+            # Not refused: a newer or foreign tag is read as far as it fits.
+            logger.warning("Highlights file has an unknown schema %r", schema)
         raw_sets = data.get("sets", [])
         raw_filters = data.get("filters", {})
         if not isinstance(raw_sets, list) or not isinstance(raw_filters, dict):

@@ -51,6 +51,22 @@ def test_every_registered_native_tool_has_a_table_entry():
     assert missing == []
 
 
+def test_every_native_tool_dispatches_to_a_function_of_its_own_name():
+    """A helper between ``@sandroid_tool`` and the tool's def gets registered.
+
+    The meta tools (``tool_search``/``call_tool``/``read_result``) wrap private
+    ``_<name>`` functions on purpose; every other tool's func carries its name.
+    """
+    meta = {"tool_search": "_tool_search", "call_tool": "_call_tool"}
+    meta["read_result"] = "_read_result"
+    wrong = []
+    for spec in _native_specs():
+        expected = meta.get(spec.name, spec.name)
+        if getattr(spec.func, "__name__", None) != expected:
+            wrong.append((spec.name, getattr(spec.func, "__name__", None)))
+    assert wrong == []
+
+
 def test_every_table_name_is_registered_except_optional_agent_tools():
     registered = set(get_tool_registry().names())
     stale = [

@@ -322,3 +322,55 @@ def test_masked_text_must_appear_in_the_masked_body():
     assert "masked" in why
     city = {"part": "body", "side": "request", "text": "Berlin"}
     assert _res(city, detail, masked=True)[0] is True
+
+
+def test_masked_text_probe_gets_one_answer_and_masked_counts():
+    """With masking on, a text probe cannot tell "in raw" from "not anywhere"."""
+    detail = {
+        "request_body": {
+            "content": '{"token": "Berlin-secret-1", "city": "Berlin"}',
+            "size_bytes": 46,
+        }
+    }
+
+    def text(needle, masked=True):
+        place = {"part": "body", "side": "request", "text": needle}
+        return _res(place, detail, masked=masked)
+
+    assert text("secret-1", masked=False)[0] is True
+    assert text("secret-1") == text("nowhere")
+    assert text("secret-1")[0] is False
+    # Counted in the masked body only: the token's "Berlin" is hidden there.
+    assert text("berlin", masked=False)[:2] == (True, 2)
+    assert text("berlin")[:2] == (True, 1)
+    # Text only in the masked rendering (a placeholder) is not drawable.
+    assert text("chars]")[0] is False
+    assert text("chars]") == text("nowhere")
+
+
+def test_masked_json_hides_members_inside_secret_named_objects():
+    detail = {
+        "response_body": {
+            "content": json.dumps(
+                {"auth": {"refresh": "r1", "scope": "all"}, "user": {"id": 7}}
+            ),
+            "size_bytes": 70,
+        }
+    }
+    inner = {"part": "body", "side": "response", "json": "$.auth.refresh"}
+    assert _res(inner, detail)[0] is True
+    ok, n, why, has = _res(inner, detail, masked=True)
+    assert (ok, n) == (False, 0)
+    # The probe for a real inner key and for a made-up one look the same.
+    made_up = {"part": "body", "side": "response", "json": "$.auth.nope"}
+    assert _res(made_up, detail, masked=True) == (ok, n, why, has)
+    assert "refresh" not in has
+    assert "scope" not in has
+    # The secret-named key itself shows in the masked body; it stays listed.
+    assert has == ["auth", "user"]
+    assert _res(made_up, detail)[3] == ["refresh", "scope"]
+    # The secret-named member itself still resolves, other members too.
+    top = {"part": "body", "side": "response", "json": "$.auth"}
+    assert _res(top, detail, masked=True)[:2] == (True, 1)
+    user = {"part": "body", "side": "response", "json": "$.user.id"}
+    assert _res(user, detail, masked=True)[:2] == (True, 1)

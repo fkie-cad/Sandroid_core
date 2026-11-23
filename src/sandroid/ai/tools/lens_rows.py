@@ -2649,12 +2649,14 @@ def highlight_rows(
                 if mark_req.wanted:
                     result["marks"] = mark_req.summary({})
                 return result
+            # Rows that come only from marks join through apply_marks below,
+            # and only when at least one of their marks is stored.
             set_id = _create_set(
                 store,
                 lens,
                 label or "picked rows",
                 short=short,
-                reasons=applied,
+                reasons={k: applied[k] for k in known},
                 origin="manual",
                 query="",
                 scope=None,
@@ -2686,11 +2688,16 @@ def highlight_rows(
                 set_id,
                 mark_req.stored,
                 action=mark_action,
-                reasons=reason_map,
+                reasons=applied if existing is None else reason_map,
                 generation=gen,
             )
             current = store.get(set_id)
             total = current.count if current is not None else total
+            if existing is None and not total:
+                # Every mark was capped: drop the empty new set again.
+                store.remove(set_id, generation=gen)
+                set_id = None
+                note = "no mark could be stored (mark caps); nothing created"
     except HighlightError as exc:
         if store.generation == gen and (
             existing is None or store.get(existing.id) is not None
@@ -2702,7 +2709,8 @@ def highlight_rows(
     hidden = _hidden(by_key, list(applied)) if by_key else 0
     result: dict[str, Any] = {
         "highlight_id": set_id,
-        "applied": len(known) - dropped,
+        # A new set holds exactly the rows this call put in it.
+        "applied": total if existing is None else len(known) - dropped,
         "action": action if existing is not None else "create",
         "mode": (
             "filter"
@@ -2933,6 +2941,21 @@ def clear_highlights(
 # =============================================================================
 
 
+def _row_marks(item: dict[str, Any], lens: str, key: str) -> None:
+    """``marks`` (set, where, reason; at most 30) of one ``get_rows`` row."""
+    from sandroid.services.content_marks import mark_words
+
+    placed = _store().marks_for(lens, key)
+    if not placed:
+        return
+    item["marks"] = [
+        {"highlight_id": m.group, "where": mark_words(m.anchor), "reason": m.reason}
+        for m in placed[:MAX_ROW_MARKS]
+    ]
+    if len(placed) > MAX_ROW_MARKS:
+        item["marks_more"] = len(placed) - MAX_ROW_MARKS
+
+
 @sandroid_tool(
     name="get_rows",
     description=(
@@ -2977,21 +3000,6 @@ def clear_highlights(
     risk=RiskTier.READ_ONLY,
     category="lens_rows",
 )
-def _row_marks(item: dict[str, Any], lens: str, key: str) -> None:
-    """``marks`` (set, where, reason; at most 30) of one ``get_rows`` row."""
-    from sandroid.services.content_marks import mark_words
-
-    placed = _store().marks_for(lens, key)
-    if not placed:
-        return
-    item["marks"] = [
-        {"highlight_id": m.group, "where": mark_words(m.anchor), "reason": m.reason}
-        for m in placed[:MAX_ROW_MARKS]
-    ]
-    if len(placed) > MAX_ROW_MARKS:
-        item["marks_more"] = len(placed) - MAX_ROW_MARKS
-
-
 def get_rows(
     lens: str,
     keys: list[str] | None = None,

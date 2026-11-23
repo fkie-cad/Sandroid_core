@@ -708,6 +708,16 @@ def test_get_rows_pages_and_reads_keys(store, flow_dir):
         lens_rows.get_rows("network", keys=[f"k{i}" for i in range(21)])
 
 
+def test_get_rows_dispatches_through_the_registry(store, flow_dir):
+    """The registry entry is get_rows itself, not a helper the decorator caught."""
+    spec = get_tool_registry().get_spec("get_rows")
+    assert spec.func is lens_rows.get_rows
+    page = get_tool_registry().dispatch(
+        "get_rows", {"lens": "network", "limit": 2, "include_content": False}
+    )
+    assert [r["key"] for r in page["rows"]] == ["a1", "a2"]
+
+
 # -- live state + session binding --------------------------------------------------------------
 
 
@@ -1823,6 +1833,28 @@ def test_highlight_rows_marks_create_a_set_and_resolve(store, flow_dir):
     placed = store.marks_for("network", "a1")
     assert [m.anchor["part"] for m in placed] == ["header", "body", "query"]
     assert placed[0].anchor["name"] == "authorization"
+
+
+def test_highlight_rows_marks_only_create_counts_rows_and_skips_capped(
+    store, flow_dir, monkeypatch
+):
+    out = lens_rows.highlight_rows(
+        "network",
+        label="m",
+        marks={"a1": [{"part": "url"}], "a3": [{"part": "url"}]},
+    )
+    assert out["applied"] == 2
+    assert out["total"] == 2
+    # Every mark capped: the rows do not join and no empty set is left.
+    monkeypatch.setattr(rh, "MAX_MARKS_TOTAL", 2)
+    capped = lens_rows.highlight_rows(
+        "network", label="none", marks={"a2": [{"part": "url"}]}
+    )
+    assert capped["highlight_id"] is None
+    assert capped["applied"] == 0
+    assert capped["marks"]["capped"] == 1
+    assert [s.id for s in store.sets()] == [out["highlight_id"]]
+    assert store.lookup("network", "a2") == ()
 
 
 def test_highlight_rows_mark_actions(store, flow_dir):
