@@ -2969,7 +2969,7 @@ def test_network_lines_say_it_in_words_not_glyphs(monkeypatch):
 
 
 async def test_inspector_footer_and_ticker_keys_are_words(flow_dir):
-    """N3-V4: "Left/Right: tab   [ ] tabs   esc close" and "^Y AI"."""
+    """N3-V4: "Left/Right: tab   [ ] tabs   esc close"; the ticker hint."""
     app = _app()
     async with app.run_test(size=SIZE) as pilot:
         ms, panel = await _lens_with_flows(app, pilot, flow_dir)
@@ -2978,7 +2978,7 @@ async def test_inspector_footer_and_ticker_keys_are_words(flow_dir):
         footer = ms.query_one("#inspector").border_subtitle
         assert footer == "Left/Right tab · [ ] tabs · Esc close"
         hint = str(ms.query_one("#log-ticker-hint").render())
-        assert hint.startswith("Ctrl+Y AI")
+        assert hint == "` log"
 
 
 def test_tool_names_are_spelled_one_way():

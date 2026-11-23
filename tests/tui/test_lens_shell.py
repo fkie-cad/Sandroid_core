@@ -192,7 +192,9 @@ async def test_lens_activation_hook_is_called(monkeypatch) -> None:
 
 
 async def test_ticker_attention_badge_names_ctrl_y_once() -> None:
-    """The ticker read "⚠ approval needed · ^Y · ^Y AI · ` log"."""
+    """The ticker read "⚠ approval needed · ^Y · ^Y AI · ` log"; the hint
+    has no "Ctrl+Y AI" at all now (user: not needed).
+    """
     from textual.app import App, ComposeResult
 
     from sandroid.tui.widgets.lens_shell import LogTicker
@@ -209,7 +211,7 @@ async def test_ticker_attention_badge_names_ctrl_y_once() -> None:
         def hint() -> str:
             return label.render().plain
 
-        assert hint() == "Ctrl+Y AI · ` log"
+        assert hint() == "` log"
         ticker.set_attention("approval needed · Ctrl+Y")
         await settle(pilot)
         assert hint() == "approval needed · Ctrl+Y · ` log"
@@ -219,7 +221,7 @@ async def test_ticker_attention_badge_names_ctrl_y_once() -> None:
         assert hint() == "approval needed · Ctrl+Y · ` close log"
         ticker.set_attention(None)
         await settle(pilot)
-        assert hint() == "Ctrl+Y AI · ` close log"
+        assert hint() == "` close log"
         assert not label.has_class("-attention")
 
 
@@ -313,6 +315,136 @@ async def test_backtick_toggles_drawer_and_ticker_mirrors_log() -> None:
         await pilot.press("escape")
         await settle(pilot)
         assert not ms.log_drawer_is_open
+
+
+def _ticker_rows(ticker) -> list[str]:
+    line = ticker.query_one("#log-ticker-line")
+    return [
+        "".join(seg.text for seg in strip).rstrip()
+        for strip in line.render_lines(line.region.reset_offset)
+    ]
+
+
+def _log_rows(log) -> list[str]:
+    """The drawer's visible rows, as painted (scroll offset applied)."""
+    return [
+        "".join(seg.text for seg in log.render_line(y)).rstrip()
+        for y in range(log.scrollable_content_region.height)
+    ]
+
+
+async def test_open_drawer_leaves_the_ticker_its_hint_row_only() -> None:
+    """User report: with the drawer open the ticker still showed its three
+    lines right above the drawer's copy of them. Open, the drawer is the
+    log: the ticker is the hint row only and the lens gets the freed rows;
+    closed, the ticker's lines are back (and current).
+    """
+    from sandroid.tui.widgets import ActivityLog
+
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        log = ms.query_one("#activity-log", ActivityLog)
+        ticker = ms.query_one("#log-ticker")
+        hint = ticker.query_one("#log-ticker-hint")
+        for word in ("one", "two", "three"):
+            log.log_info(f"dup line {word}")
+        await until(pilot, lambda: ticker.last_line.endswith("dup line three"))
+        await settle(pilot)
+        rows = _ticker_rows(ticker)
+        assert ticker.size.height == 3
+        assert ["one" in rows[0], "two" in rows[1], "three" in rows[2]] == [True] * 3
+        workspace = ms.query_one("#workspace").size.height
+        assert hint.render().plain == "` log"
+
+        await pilot.click("#log-ticker")
+        await settle(pilot)
+        assert ms.log_drawer_is_open
+        assert ticker.size.height == 1
+        assert not any(_ticker_rows(ticker))
+        assert hint.render().plain == "` close log"
+        assert hint.region.height == 1
+        assert hint.region.y == ticker.region.y
+        drawer = ms.query_one("#log-drawer")
+        assert drawer.region.y == ticker.region.bottom
+        assert drawer.region.height == 12
+        # The ticker's two freed rows go to the lens, not to the drawer.
+        assert ms.query_one("#workspace").size.height == workspace - 10
+        # A line while the drawer is open shows there, not in the ticker.
+        log.log_info("dup line four")
+        await until(pilot, lambda: ticker.last_line.endswith("dup line four"))
+        await settle(pilot)
+        assert not any(_ticker_rows(ticker))
+        assert "dup line four" in [r for r in _log_rows(log) if r][-1]
+
+        await pilot.press("grave_accent")
+        await settle(pilot)
+        assert not ms.log_drawer_is_open
+        assert ticker.size.height == 3
+        assert ms.query_one("#workspace").size.height == workspace
+        rows = _ticker_rows(ticker)
+        assert ["two" in rows[0], "three" in rows[1], "four" in rows[2]] == [True] * 3
+        assert hint.render().plain == "` log"
+        assert hint.region.bottom == ticker.content_region.bottom
+
+
+@pytest.mark.parametrize("opened_before", [False, True])
+async def test_opening_the_drawer_shows_the_newest_line(opened_before) -> None:
+    """The screenshot's drawer ended one line above the ticker's newest line
+    ("Frida: frida-server already running"). Opening scrolls to the end
+    after the closed-drawer lines are rendered, and the drawer follows.
+    """
+    from sandroid.tui.widgets import ActivityLog
+
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        log = ms.query_one("#activity-log", ActivityLog)
+        if opened_before:  # a stale (closed) geometry from the last open
+            ms.toggle_log_drawer()
+            await settle(pilot)
+            ms.toggle_log_drawer()
+            await settle(pilot)
+        for n in range(30):
+            log.log_info(f"filler {n}")
+        log.log_info("Fetching user-installed packages...")
+        log.log_info("Found 15 packages")
+        log.log_message("frida-server already running", "Frida")
+        await settle(pilot)
+        await pilot.click("#log-ticker")
+        await settle(pilot)
+        assert log.max_scroll_y > 0
+        assert log.scroll_y == log.max_scroll_y
+        rows = _log_rows(log)
+        assert "Frida: frida-server already running" in rows[-1]
+        assert "Found 15 packages" in rows[-2]
+        log.log_info("newer still")
+        await settle(pilot)
+        assert "newer still" in _log_rows(log)[-1]
+
+
+async def test_attention_badge_shows_with_the_drawer_open() -> None:
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        ms = await boot(app, pilot)
+        ticker = ms.query_one("#log-ticker")
+        hint = ticker.query_one("#log-ticker-hint")
+        ms.toggle_log_drawer()
+        await settle(pilot)
+        ticker.set_attention("approval needed · Ctrl+Y")
+        await settle(pilot)
+        assert hint.render().plain == "approval needed · Ctrl+Y · ` close log"
+        assert hint.has_class("-attention")
+        assert ticker.size.height == 1
+        assert hint.region.height == 1
+        assert hint.region.width >= len("approval needed · Ctrl+Y · ` close log")
+        assert not any(_ticker_rows(ticker))
+        ms.toggle_log_drawer()
+        await settle(pilot)
+        assert hint.render().plain == "approval needed · Ctrl+Y · ` log"
+        ticker.set_attention(None)
+        await settle(pilot)
+        assert hint.render().plain == "` log"
 
 
 # --------------------------------------------------------------------------

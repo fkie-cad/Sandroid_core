@@ -120,7 +120,7 @@ async def test_ctrl_y_opens_focuses_and_closes(saved) -> None:
         panel = ms.query_one("#chat-panel")
         assert ms.chat_mode == "closed"
         assert not dock.display
-        assert ms.query_one("#log-ticker-hint").render().plain == "Ctrl+Y AI · ` log"
+        assert ms.query_one("#log-ticker-hint").render().plain == "` log"
 
         await pilot.press("ctrl+y")
         await settle(pilot)
@@ -880,7 +880,7 @@ async def test_approval_in_a_closed_dock_shows_without_stealing_focus(
         ticker = ms.query_one("#log-ticker")
         assert ticker.attention
         assert "approval" in ticker.attention
-        # Ctrl+Y once (the badge names it; the hint leaves "Ctrl+Y AI" out), no glyph.
+        # Ctrl+Y once (the badge names it), no glyph.
         hint = ms.query_one("#log-ticker-hint").render().plain
         assert hint == "approval needed · Ctrl+Y · ` log"
         assert "⚠" not in hint
@@ -897,7 +897,7 @@ async def test_approval_in_a_closed_dock_shows_without_stealing_focus(
         await until(pilot, lambda: not ticker.attention)
         await settle(pilot)
         hint = ms.query_one("#log-ticker-hint").render().plain
-        assert hint.startswith("Ctrl+Y AI · ")
+        assert hint == "` log"
 
 
 async def test_approval_while_typing_in_the_chat_swallows_stray_letters(

@@ -228,19 +228,23 @@ class ActivityLog(RichLog):
     def on_show(self, _event) -> None:
         self.call_after_refresh(self._reflow_if_needed)
 
-    def reflow_when_shown(self, tries: int = 5) -> None:
+    def reflow_when_shown(self, tries: int = 5, scroll_end: bool = False) -> None:
         """Render kept lines as soon as the log has a width again.
 
         The owner calls this when it shows the log (the drawer opens). It
         retries after each refresh until layout gave the log a width, so a
-        line written while hidden can never be lost.
+        line written while hidden can never be lost. ``scroll_end``: then
+        scroll to the newest line (after the next refresh, so on the shown
+        log's real height, not the hidden one's).
         """
         self._ensure_size_known()
         if self._content_width() > 0:
             self._reflow_if_needed()
+        elif tries > 0:
+            self.call_after_refresh(self.reflow_when_shown, tries - 1, scroll_end)
             return
-        if tries > 0:
-            self.call_after_refresh(self.reflow_when_shown, tries - 1)
+        if scroll_end:
+            self.scroll_end(animate=False)
 
     def _ensure_size_known(self) -> None:
         """Mark RichLog's size as known once the log is laid out with a width.

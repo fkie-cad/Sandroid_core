@@ -15,7 +15,8 @@ Layout (top to bottom, see ``MainScreen.compose``)::
         #side-slot  ``split: right`` slot: Inspector #inspector (full height
                     beside the lens and a narrow chat)
       #device-col live device screen (Ctrl+G; hidden while closed)
-    LogTicker     #log-ticker     newest log line + "Ctrl+Y AI · ` log" hint
+    LogTicker     #log-ticker     newest log lines + "` log" hint (only the
+                                  hint row while the drawer is open)
     LogDrawer     #log-drawer     hidden; ` toggles it; holds ActivityLog #activity-log
     SandroidFooter
 
@@ -216,7 +217,6 @@ from textual.message import Message
 from textual.widgets import Header, Static
 from textual.widgets._header import HeaderClock, HeaderTitle
 
-from sandroid.tui.key_display import key_words
 from sandroid.tui.themes import lens_palette
 
 if TYPE_CHECKING:
@@ -1496,15 +1496,17 @@ def _first_rendered_line(renderable: Any) -> str:
 class LogTicker(Horizontal):
     """The newest meaningful log lines (``ROWS``, newest at the bottom),
     plus a dim key hint on the bottom row.
+
+    While the log drawer is open the drawer is the log: the ticker shrinks
+    to its hint row (no lines, which the drawer shows right below anyway)
+    and the lens gets the freed rows. It keeps collecting lines meanwhile,
+    so they are current again when the drawer closes.
     """
 
-    #: The hint (AI chat + log drawer keys), drawer closed / open.
-    HINT = key_words("^Y AI · ` log")
-    HINT_OPEN = key_words("^Y AI · ` close log")
-    #: The same without the AI key, for while an attention badge (which
-    #: names Ctrl+Y itself) stands before it.
-    HINT_LOG = "` log"
-    HINT_LOG_OPEN = "` close log"
+    #: The hint (the log drawer key), drawer closed / open. An attention
+    #: badge (which names Ctrl+Y itself) stands before it.
+    HINT = "` log"
+    HINT_OPEN = "` close log"
     #: Log lines shown (the widget's height).
     ROWS = 3
 
@@ -1528,6 +1530,12 @@ class LogTicker(Horizontal):
         color: #5b6479;
         padding: 0 0 0 2;
     }
+    /* The drawer is open: the hint row only (the drawer is the log). */
+    LogTicker.-drawer-open,
+    LogTicker.-drawer-open #log-ticker-line,
+    LogTicker.-drawer-open #log-ticker-hint {
+        height: 1;
+    }
     """
 
     def __init__(self, **kwargs) -> None:
@@ -1537,8 +1545,7 @@ class LogTicker(Horizontal):
         self.lines: list[str] = []
         self._renderables: list[Any] = []
         self._drawer_open = False
-        #: A badge shown before the hint (e.g. "approval needed · Ctrl+Y"); it
-        #: carries the Ctrl+Y key, so the hint then leaves "Ctrl+Y AI" out.
+        #: A badge shown before the hint (e.g. "approval needed · Ctrl+Y").
         self.attention: str | None = None
 
     def compose(self) -> ComposeResult:
@@ -1578,17 +1585,25 @@ class LogTicker(Horizontal):
         self.last_line = plain
         self.lines = [*self.lines, plain][-self.ROWS :]
         self._renderables = [*self._renderables, renderable][-self.ROWS :]
-        # Blank rows on top, so the newest line always sits on the bottom.
-        blanks = [Text("") for _ in range(self.ROWS - len(self._renderables))]
+        self._paint_lines()
+
+    def _paint_lines(self) -> None:
+        """The kept lines, or nothing while the drawer (the full log) is open."""
+        if self._drawer_open:
+            shown: Any = ""
+        else:
+            # Blank rows on top, so the newest line always sits on the bottom.
+            blanks = [Text("") for _ in range(self.ROWS - len(self._renderables))]
+            shown = Group(*blanks, *self._renderables)
         try:
-            self.query_one("#log-ticker-line", Static).update(
-                Group(*blanks, *self._renderables)
-            )
+            self.query_one("#log-ticker-line", Static).update(shown)
         except Exception:
             pass
 
     def set_drawer_open(self, is_open: bool) -> None:
         self._drawer_open = is_open
+        self.set_class(is_open, "-drawer-open")
+        self._paint_lines()
         self._sync_hint()
 
     def set_attention(self, text: str | None) -> None:
@@ -1597,12 +1612,12 @@ class LogTicker(Horizontal):
         self._sync_hint()
 
     def _sync_hint(self) -> None:
+        log = self.HINT_OPEN if self._drawer_open else self.HINT
         if self.attention:
             # The badge in the warn colour (words, no glyph); the key dim.
-            log = self.HINT_LOG_OPEN if self._drawer_open else self.HINT_LOG
             hint = Content.assemble((self.attention, "bold $lens-warn"), f" · {log}")
         else:
-            hint = Content(self.HINT_OPEN if self._drawer_open else self.HINT)
+            hint = Content(log)
         try:
             label = self.query_one("#log-ticker-hint", Static)
             label.update(hint)

@@ -2551,11 +2551,12 @@ class MainScreen(Screen):
             except Exception:
                 log = None
             if log is not None:
-                log.scroll_end(animate=False)
                 # Lines written while the drawer was closed are only kept;
                 # render them once the drawer has its width again. A Resize
                 # alone is not reliable here (it can arrive before layout).
-                log.reflow_when_shown()
+                # The scroll to the newest line comes after that render (it
+                # ran before it, on the closed drawer's geometry).
+                log.reflow_when_shown(scroll_end=True)
         else:
             focused = self.focused
             if focused is None or drawer in focused.ancestors or focused is drawer:
