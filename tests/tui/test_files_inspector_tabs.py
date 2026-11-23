@@ -30,6 +30,7 @@ from pilot_helpers import boot, settle, until
 
 from sandroid.core import file_diff
 from sandroid.core import file_inspect as fi
+from sandroid.core import rewind as rewind_mod
 from sandroid.core import watchlist_store as store
 from sandroid.services import get_forensic_service
 from sandroid.tui.widgets import file_inspect as fins
@@ -1101,3 +1102,227 @@ def test_privacy_needles_skip_binary_matches(monkeypatch):
     assert fins._privacy_needles("/data/data/x/f.db", "v1") == [
         "jane.canary@example.org"
     ]
+
+
+# ---------------------------------------------------------------------------
+# live copies vs a recording's copies (Versions split by scope)
+# ---------------------------------------------------------------------------
+
+TXT = f"/data/data/{PKG}/files/state.txt"
+REC = "rec-20261123-103800-abcd"
+
+
+def _txt(tmp_path: Path, name: str, text: str) -> Path:
+    src = tmp_path / name / "state.txt"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_text(text)
+    return src
+
+
+def _tag(role: str, run: int) -> dict:
+    return {"rewind": {"role": role, "rec_id": REC, "run": run}}
+
+
+def _recording_versions(tmp_path) -> list[Path]:
+    """v1 live, v2 After, v3 Before, v4 After (replay) of REC."""
+    t0 = _minutes_ago(10)
+    return [
+        _keep(TXT, _txt(tmp_path, "a", "one\n"), t0),
+        _keep(TXT, _txt(tmp_path, "b", "two\n"), t0 + timedelta(minutes=1),
+              _tag("after", 1)),
+        _keep(TXT, _txt(tmp_path, "c", "one\n"), t0 + timedelta(minutes=2),
+              _tag("before", 2)),
+        _keep(TXT, _txt(tmp_path, "d", "two\n"), t0 + timedelta(minutes=3),
+              _tag("after_replay", 2)),
+    ]  # fmt: skip
+
+
+def test_live_versions_leave_a_recordings_copies_out(tmp_path):
+    dirs = _recording_versions(tmp_path)
+    t0 = _minutes_ago(5)
+    # A recording's check is listed in its run only; a live pull that found
+    # the device unchanged since After (replay) keeps that copy in the list.
+    store.append_check(
+        TXT,
+        {"at": store.iso_tz(t0), "trigger": "rewind-after_replay",
+         "same_as": "v002", "note": "no change",
+         "rewind": {**_tag("after_replay", 3)["rewind"], "version": dirs[1].name}},
+    )  # fmt: skip
+    store.append_check(
+        TXT,
+        {"at": store.iso_tz(t0 + timedelta(minutes=1)), "trigger": "manual",
+         "same_as": "v004", "note": "no change"},
+    )  # fmt: skip
+    fins.clear_caches()
+    live = fins.live_versions(TXT)
+    assert [v.number for v in live] == [1, 4]  # the global numbers stay
+    assert fins.recordings_of(TXT) == [REC]
+    sections = fins.versions_sections(TXT)
+    assert sections[0][1].plain.startswith("In 1 recording: 10:38")
+    listing = _render(sections[1][1], 100).splitlines()
+    assert len(listing) == 3
+    assert "manual" in listing[0]
+    assert "checked, no change" in listing[0]
+    assert listing[1].lstrip().startswith("v4")
+    assert "same as After (replay) (recording 10:38)" in listing[1]
+    assert listing[2].lstrip().startswith("v1")
+    # v4 against v1 (not neighbours): never v4's own diff.json (against v3).
+    assert "Diff  v4" in _sections_text(sections, 100)
+    assert "← v1" in _sections_text(sections, 100)
+    # Keys and clicks act on the live list.
+    assert fins.select_version_row(TXT, 2)
+    assert fins.state_for(TXT).selected == dirs[0].name
+    assert not fins.step_version(TXT, -1)
+    assert fins.step_version(TXT, 1)
+    assert fins.content_file(TXT) == live[-1].file
+
+
+def test_a_file_without_live_copies_names_its_recordings(tmp_path):
+    t0 = _minutes_ago(5)
+    _keep(TXT, _txt(tmp_path, "a", "one\n"), t0, _tag("after", 1))
+    fins.clear_caches()
+    assert fins.live_versions(TXT) == []
+    text = _sections_text(fins.versions_sections(TXT), 90)
+    assert text.startswith("In 1 recording: 10:38")
+    assert "No live copy yet" in text
+
+
+def _recording(versions: list[Path]) -> rewind_mod.Recording:
+    rec = rewind_mod.Recording(rec_id=REC, name="Login", pkg=PKG, serial="s")
+    rec.runs = [
+        {"n": 2, "kind": "rewind-replay", "result": "replayed",
+         "changed_paths": [TXT], "verdicts": {TXT: rewind_mod.SAME}},
+        {"n": 3, "kind": "rewind", "result": "rewound"},
+        {"n": 4, "kind": "rewind-replay", "result": "diverged",
+         "diverged_at_step": 2, "verdicts": {TXT: rewind_mod.DIFFERENT}},
+    ]  # fmt: skip
+    rec.set_role(TXT, "after", versions[1].name)
+    rec.set_role(TXT, "before", versions[2].name)
+    rec.set_role(TXT, "after_replay", versions[3].name, 2)
+    rec.set_role(TXT, "after_replay", versions[0].name, 4)
+    return rec
+
+
+def test_run_scope_lists_before_after_and_each_replay(tmp_path):
+    dirs = _recording_versions(tmp_path)
+    fins.clear_caches()
+    rec = _recording(dirs)
+    copies = fins.recording_copies(rec, TXT)
+    assert [c.label for c in copies] == [
+        "Before",
+        "After (yours)",
+        "After (replay 1)",
+        "After (replay 2)",
+    ]
+    assert copies[0].version.number == 3  # ordered by device state, not pulls
+    sections = fins.run_versions_sections("scope", TXT, rec)
+    listing = _render(sections[0][1], 110).splitlines()
+    assert listing[0].startswith("Before")
+    assert "start point" in listing[0]
+    assert "same change in the replay" in listing[2]
+    assert "replay changed it differently" in listing[3]
+    assert "diverged at step 2, left out" in listing[3]
+    assert "no change" in listing[3]  # v1 holds what Before holds
+    text = _sections_text(sections, 110)
+    assert "After (yours) ← Before" in text  # After (yours) is picked first
+    assert fins.step_run_version("scope", TXT, rec, 1)
+    text = _sections_text(fins.run_versions_sections("scope", TXT, rec), 110)
+    assert "After (replay 1) ← Before" in text
+    assert fins.select_run_version_row("scope", TXT, rec, 0)
+    text = _sections_text(fins.run_versions_sections("scope", TXT, rec), 110)
+    assert "Before · the start point" in text
+    assert not fins.select_run_version_row("scope", TXT, rec, 9)
+    assert fins.zoom_run_versions("scope", TXT, rec)[0] == "Before · the start point"
+    # The live list's state is its own.
+    assert fins.state_for(TXT).selected is None
+
+
+def test_run_scope_says_new_deleted_and_not_copied(tmp_path):
+    dirs = _recording_versions(tmp_path)
+    fins.clear_caches()
+    rec = rewind_mod.Recording(rec_id=REC, name="R", pkg=PKG, serial="s")
+    rec.set_role(TXT, "before", rewind_mod.ABSENT)
+    rec.set_role(TXT, "after", dirs[1].name)
+    rec.set_role(TXT, "after_replay", rewind_mod.ABSENT, 2)
+    rec.set_role(TXT, "after_replay", None, 3)
+    listing = _render(fins.run_versions_sections("s", TXT, rec)[0][1], 110)
+    lines = listing.splitlines()
+    assert "not on the device" in lines[0]
+    assert "new file" in lines[1]
+    assert "not on the device" in lines[2]
+    assert "not copied" in lines[3]
+    assert fins.recording_copies(rec, "/data/data/x/other") == []
+
+
+async def test_j_opens_the_newest_recording_on_its_versions(tmp_path, monkeypatch):
+    """Live Versions name the recordings; J (or a click on that line)
+    switches to the newest one's run with the file's Versions open.
+    """
+    from sandroid.core import run_history
+    from sandroid.tui.app import SandroidTUI
+    from sandroid.tui.widgets import files_panel
+
+    dirs = _recording_versions(tmp_path)
+    monkeypatch.setattr(rewind_mod, "recordings_root", lambda: tmp_path / "recs")
+    rec = _recording(dirs)
+    rec.run_id = "run-1"
+    rewind_mod.save_recording(rec)
+    record = run_history.RunRecord(
+        schema_version=run_history.SCHEMA_VERSION,
+        run_id="run-1",
+        label="Login",
+        recorded_at="2026-11-23T10:38:00",
+        completed_at="2026-11-23T10:40:00",
+        device_name="d",
+        recording_path="",
+        duration=10,
+        changed_files=[TXT],
+        mode="rewind-replay",
+        rec_id=REC,
+        rewind={"counts": {"runs": 2, "files": {TXT: 2}, "left_out": []}},
+    )
+    run_dir = tmp_path / "runs" / "run-1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.json").write_text("{}")
+    monkeypatch.setattr(run_history, "run_dir_for_scope", lambda scope: run_dir)
+    monkeypatch.setattr(run_history, "scope_for_run", lambda run_id: str(run_dir))
+    monkeypatch.setattr(files_panel, "_load_run_record", lambda scope: record)
+    get_forensic_service().add_spotlight_file(TXT)
+    app = SandroidTUI()
+    async with app.run_test(size=(160, 45)) as pilot:
+        ms = await boot(app, pilot)
+        await pilot.press("3")
+        await settle(pilot)
+        panel = ms.lens_widget("files")
+        panel.refresh_rows()
+        panel.table.focus()
+        await settle(pilot)
+        assert panel.current_row().key == TXT
+        await pilot.press("enter")
+        await until(pilot, lambda: ms.inspector_is_open)
+        text = _sections_text(ms.inspector_content.tabs[1][1], 90)
+        assert text.startswith("In 1 recording: 10:38")
+        await pilot.press("J")
+        await until(pilot, lambda: ms.scope_run == str(run_dir))
+        await until(pilot, lambda: ms.query_one("#inspector").tab_name == "Versions")
+        tabs = dict(ms.inspector_content.tabs)
+        assert list(tabs) == ["Summary", "Diff", "Versions"]
+        assert "changed in 2 of 2 runs" in _sections_text(tabs["Summary"], 90)
+        listing = _render(tabs["Versions"][0][1], 110)
+        assert listing.splitlines()[0].startswith("Before")
+        # { } move through the recording's copies; J does nothing here.
+        await pilot.press("right_curly_bracket")
+        await settle(pilot)
+        text = _sections_text(dict(ms.inspector_content.tabs)["Versions"], 110)
+        assert "After (replay 1) ← Before" in text
+        # Back to live: a click on the "In 1 recording" line opens it again.
+        await pilot.press("L")
+        await until(pilot, lambda: ms.scope_run is None)
+        await settle(pilot)
+        panel.table.focus()
+        await pilot.press("enter")
+        await until(pilot, lambda: ms.inspector_is_open)
+        await pilot.press("right_square_bracket")
+        await until(pilot, lambda: ms.query_one("#inspector").tab_name == "Versions")
+        await pilot.click("#inspector-body", offset=(3, 0))
+        await until(pilot, lambda: ms.scope_run == str(run_dir))

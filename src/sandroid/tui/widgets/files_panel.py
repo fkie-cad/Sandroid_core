@@ -865,6 +865,12 @@ class FilesPanel(Widget):
         Binding("z", "zoom", "Zoom (a database: browse it)", show=False),
         Binding("O", "cycle_sort", "Sort: recent / name / count", show=False),
         Binding("ctrl+l", "clear", "Clear activity", show=False),
+        Binding(
+            "J",
+            "open_recording",
+            "Open the file's newest recording (In N recordings)",
+            show=False,
+        ),
     ]
 
     DEFAULT_CSS = """
@@ -978,6 +984,9 @@ class FilesPanel(Widget):
         self._review_rows: list[_Row] = []
         self._review_record: Any = None
         self._review_error: str | None = None
+        #: A file to inspect (Versions tab) once a run's scope has loaded
+        #: ("In N recordings" opened the run).
+        self._pending_inspect: str | None = None
         self._rows: list[_Row] = []
         self._dirty = True
         self._path_width = 0
@@ -1168,6 +1177,8 @@ class FilesPanel(Widget):
         self.focus()
 
     def on_scope_changed(self, message: ScopeChanged) -> None:
+        if message.run_id is None:
+            self._pending_inspect = None
         self._scope = message.run_id
         self._scope_label = message.label
         self._review_rows = []
@@ -1634,6 +1645,8 @@ class FilesPanel(Widget):
                 record, error = _load_run_record(scope), None
             except Exception as exc:
                 record, error = None, str(exc)
+            # The recording's copies (Versions tab): read here, not on the UI.
+            file_inspect.recording_for(getattr(record, "rec_id", None))
             self._post(self._apply_review, scope, record, error)
 
         if self.is_running:
@@ -1673,6 +1686,37 @@ class FilesPanel(Widget):
         self._review_rows = list(unique.values())
         self._dirty = True
         self.refresh_rows()
+        pending, self._pending_inspect = self._pending_inspect, None
+        if pending:
+            self._inspect_pending(pending, unique.get(pending))
+
+    def _inspect_pending(self, path: str, row: _Row | None) -> None:
+        """The run opened from "In N recordings": ``path`` under the cursor,
+        its Inspector on the Versions tab.
+        """
+        if row is None:
+            row = _Row(key=path, review_kind="changed")
+        try:
+            self.table.move_cursor(row=self.table.get_row_index(path), animate=False)
+        except Exception:
+            pass
+        ms = self._main_screen()
+        if ms is None:
+            return
+        ms.open_inspector(self._inspector_for(row))
+        try:
+            from .lens_shell import Inspector
+
+            inspector = ms.query_one("#inspector", Inspector)
+            names = [name for name, _sections in inspector.content.tabs]
+            if "Versions" in names:
+                inspector.select_tab(names.index("Versions"))
+        except Exception:
+            pass
+
+    def _review_rec(self) -> Any:
+        """The recording of the run under review (None: not a recording)."""
+        return file_inspect.recording_for(getattr(self._review_record, "rec_id", None))
 
     def _review_title(self) -> str:
         record = self._review_record
@@ -2753,6 +2797,16 @@ class FilesPanel(Widget):
                 ("Summary", self._review_summary(row) + self._hl_sections(row)),
                 ("Diff", [("", self._review_diff(row))]),
             ]
+            rec = self._review_rec()
+            if rec is not None and file_inspect.has_recording_copies(rec, row.key):
+                tabs.append(
+                    (
+                        "Versions",
+                        file_inspect.run_versions_sections(
+                            self._scope, row.key, rec, self._inspect_notify
+                        ),
+                    )
+                )
             content = file_inspect.review_content_sections(
                 self._scope, row.key, row.review_kind, self._inspect_notify
             )
@@ -2885,7 +2939,12 @@ class FilesPanel(Widget):
             ms.update_inspector(self._inspector_for(row))
 
     def _inspect_step(self, row: _Row, tab: str | None, delta: int) -> None:
-        if tab == "Content":
+        if tab == "Versions" and row.review_kind is not None:
+            rec = self._review_rec()
+            moved = rec is not None and file_inspect.step_run_version(
+                self._scope, row.key, rec, delta
+            )
+        elif tab == "Content":
             state_key, file, _label = self._content_target(row)
             moved = file_inspect.step_table(state_key, file, delta)
         elif tab == "Versions" and self._unpulled_text(row) is None:
@@ -2906,9 +2965,19 @@ class FilesPanel(Widget):
         self._reinspect(row)
 
     def _inspect_click(self, row: _Row, tab: str | None, line: int) -> bool:
-        if tab == "Versions" and row.review_kind is None:
+        if tab == "Versions" and row.review_kind is not None:
+            rec = self._review_rec()
+            done = rec is not None and file_inspect.select_run_version_row(
+                self._scope, row.key, rec, line
+            )
+        elif tab == "Versions":
             if self._unpulled_text(row) is not None:
                 return False
+            if file_inspect.recordings_of(row.key):
+                # Line 0: "In N recordings"; the list starts below it.
+                if line == 0:
+                    return self._open_recording(row.key)
+                line -= file_inspect.RECORDINGS_LINES
             done = file_inspect.select_version_row(row.key, line)
         elif tab == "Content":
             state_key, file, _label = self._content_target(row)
@@ -2956,6 +3025,18 @@ class FilesPanel(Widget):
             title, body, wide = zoom
             self.app.push_screen(file_inspect.InspectZoomModal(title, body, wide))
             return True
+        rec = self._review_rec() if row.review_kind is not None else None
+        if tab == "Versions" and rec is not None:
+            zoom = file_inspect.zoom_run_versions(self._scope, row.key, rec)
+            if zoom is not None:
+                heading, body = zoom
+                self.app.push_screen(
+                    file_inspect.InspectZoomModal(
+                        Path(row.key).name or row.key,
+                        Group(Text(heading, style=f"bold {_c('muted')}"), body),
+                    )
+                )
+                return True
         if row.review_kind is not None:
             body = file_inspect.review_diff_body(
                 self._scope, row.key, row.review_diff, full=True
@@ -3451,8 +3532,23 @@ class FilesPanel(Widget):
         when = getattr(record, "completed_at", "") or getattr(record, "recorded_at", "")
         if when:
             grid.add_row("when", str(when).replace("T", " ")[:19])
+        runs = self._runs_words(row)
+        if runs:
+            grid.add_row("runs", runs)
         grid.add_row("watch", self._watch_text(row))
         return [("", grid)]
+
+    def _runs_words(self, row: _Row) -> str:
+        """``changed in 2 of 3 runs`` from the Sessions row ("" with one run)."""
+        from sandroid.core import rewind
+
+        info = getattr(self._review_record, "rewind", None) or {}
+        counts = info.get("counts") if isinstance(info, dict) else None
+        total = (counts or {}).get("runs")
+        if not isinstance(total, int) or total < 2:
+            return ""
+        n = (counts.get("files") or {}).get(row.key)
+        return rewind.count_words(n, total) if isinstance(n, int) else ""
 
     def _review_diff(self, row: _Row):
         body = file_inspect.review_diff_body(
@@ -3625,7 +3721,9 @@ class FilesPanel(Widget):
     # -- actions ----------------------------------------------------------------------
 
     def check_action(self, action: str, parameters: tuple) -> bool | None:
-        if action in ("pull", "pull_all", "quick_look_path") and self.review:
+        if action in ("pull", "pull_all", "quick_look_path", "open_recording") and (
+            self.review
+        ):
             return False
         if (
             action
@@ -3799,6 +3897,47 @@ class FilesPanel(Widget):
             if wl is not None and row.key in wl.rows and not wl.is_pulling(row.key):
                 wl.pull([row.key])
         self._open_content(row)
+
+    def action_open_recording(self) -> None:
+        """``J``: open the newest recording that copied the inspected (else
+        the selected) file, in its run's scope, on the Versions tab.
+        """
+        row = self._inspected_row() or self.current_row()
+        if row is None or row.group is not None:
+            self.app.notify("No file selected.", severity="warning", timeout=3)
+            return
+        if not file_inspect.recordings_of(row.key):
+            self.app.notify(
+                "No recording copied this file.", severity="warning", timeout=3
+            )
+            return
+        self._open_recording(row.key)
+
+    def _open_recording(self, path: str) -> bool:
+        """Switch to the run of the newest recording that copied ``path``
+        (MainScreen.set_scope) and inspect ``path`` there once it loads.
+        """
+        from sandroid.core import run_history
+
+        rec_ids = file_inspect.recordings_of(path)
+        rec = file_inspect.recording_for(rec_ids[-1]) if rec_ids else None
+        run_id = ""
+        if rec is not None:
+            run_id = rec.run_id or (rec.runs[-1].get("run_id") if rec.runs else "")
+        if not run_id or run_history.run_dir_for_scope(run_id) is None:
+            self.app.notify(
+                "That recording has no row in Sessions (it is from another "
+                "session, or it was deleted).",
+                severity="warning",
+                timeout=4,
+            )
+            return True
+        ms = self._main_screen()
+        if ms is None:
+            return False
+        self._pending_inspect = path
+        ms.set_scope(run_history.scope_for_run(run_id), rec.name)
+        return True
 
     def _inspected_row(self) -> _Row | None:
         """The file row the open Inspector shows, also one that is not in

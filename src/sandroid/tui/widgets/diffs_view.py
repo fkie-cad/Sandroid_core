@@ -1378,6 +1378,15 @@ class DiffsView(FilesSubViewBase):
         info = getattr(record, "rewind", None) or {}
         out: list[tuple[str, Any]] = []
         verdicts = getattr(record, "verdicts", None) or {}
+        counts = info.get("counts") or {}
+        left_out = counts.get("left_out") or []
+        if isinstance(counts.get("runs"), int) and (counts["runs"] > 1 or left_out):
+            body = Text(f"{counts['runs']}")
+            if left_out:
+                body.append(f" ({len(left_out)} left out)", style=_c("warn"))
+            for line in rewind.left_out_lines(left_out):
+                body.append(f"\n{line}", style=_c("dim"))
+            out.append(("Runs", body))
         if info.get("diverged_at_step"):
             at = info.get("diverged_at_step")
             body = Text(str(info.get("diverged") or f"step {at}"), style=_c("bad"))

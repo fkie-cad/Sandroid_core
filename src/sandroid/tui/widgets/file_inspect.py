@@ -32,6 +32,13 @@ Heavy work (SQLite diffs of large files) runs on a thread with a
 "computing..." placeholder; results are cached per version pair (kept
 versions never change).
 
+Live and recordings: in LIVE the Versions tab lists the live copies only
+(auto-pull, manual pull, quick look) plus one line "In N recordings: 10:38"
+(a click or ``J`` opens the newest one's run). A recording's own copies
+(Before, After, After (replay)) are listed in its run's scope
+(:func:`run_versions_sections`): Before, After (yours), After (replay 1...n),
+each with what changed from Before and, per replay, the verdict.
+
 Identity profile values: when the privacy scan found seeded values in the
 selected version, the Versions tab lists them (where, how encoded, the found
 text) and both tabs draw the found text on a warn-coloured background
@@ -919,6 +926,8 @@ _PENDING_LOCK = threading.Lock()
 
 
 def clear_caches() -> None:
+    with _RECORDINGS_LOCK:
+        _RECORDINGS.clear()
     _DIFFS.clear()
     _PREVIEWS.clear()
     _SUMMARIES.clear()
@@ -1027,6 +1036,12 @@ class Version:
         return ((self.record or {}).get("rewind") or {}).get("role")
 
     @property
+    def rec_id(self) -> str | None:
+        """The recording this copy was pulled for (None: a live copy)."""
+        rec_id = ((self.record or {}).get("rewind") or {}).get("rec_id")
+        return rec_id if isinstance(rec_id, str) and rec_id else None
+
+    @property
     def trigger(self) -> str:
         record = self.record or {}
         role = self.role
@@ -1052,6 +1067,88 @@ def load_versions(path: str) -> list[Version]:
         record = store.version_record(d)
         out.append(Version(n, d, file, store.version_time(d), size, record))
     return out
+
+
+def _checks_of(path: str) -> list[dict]:
+    from sandroid.core import watchlist_store as store
+
+    try:
+        return [c for c in store.version_checks(path) if isinstance(c, dict)]
+    except Exception:
+        return []
+
+
+def _check_tag(check: dict) -> dict | None:
+    tag = check.get("rewind")
+    return tag if isinstance(tag, dict) else None
+
+
+def _live_of(versions: list[Version], checks: list[dict]) -> list[Version]:
+    """The live copies: versions no recording pulled, plus a recording's
+    copy a live pull found unchanged (its ``same_as``): that is what the
+    device held then. ``Version.number`` stays the global one.
+    """
+    seen = {
+        str(c.get("same_as") or "")
+        for c in checks
+        if _check_tag(c) is None and c.get("same_as")
+    }
+    return [v for v in versions if v.rec_id is None or v.name.split("_", 1)[0] in seen]
+
+
+def live_versions(path: str) -> list[Version]:
+    """The Versions tab's list in LIVE (see :func:`_live_of`), oldest first."""
+    versions = load_versions(path)
+    if not any(v.rec_id for v in versions):
+        return versions
+    return _live_of(versions, _checks_of(path))
+
+
+def _rec_ids(versions: list[Version], checks: list[dict]) -> list[str]:
+    ids = {v.rec_id for v in versions if v.rec_id}
+    for check in checks:
+        rec_id = (_check_tag(check) or {}).get("rec_id")
+        if isinstance(rec_id, str) and rec_id:
+            ids.add(rec_id)
+    return sorted(i for i in ids if i)
+
+
+def recordings_of(path: str) -> list[str]:
+    """The recordings (``rec_id``, oldest first) that pulled a copy of
+    ``path`` or checked it (version and check tags; nothing else is read).
+    """
+    return _rec_ids(load_versions(path), _checks_of(path))
+
+
+def rec_time(rec_id: str) -> str:
+    """``10:38``: when a recording started (from its id,
+    ``rec-YYYYmmdd-HHMMSS-xxxx``); "" when the id has no time.
+    """
+    parts = str(rec_id or "").split("-")
+    if len(parts) >= 3 and len(parts[2]) == 6 and parts[2].isdigit():
+        return f"{parts[2][:2]}:{parts[2][2:4]}"
+    return ""
+
+
+def recordings_text(rec_ids: list[str]) -> Text:
+    """``In 2 recordings: 10:38, 11:02`` (the newest opens on a click / J)."""
+    n = len(rec_ids)
+    times = [rec_time(r) or r for r in rec_ids]
+    # One line (never wrapped): a click on it is matched by its line number.
+    out = Text(
+        f"In {n} recording{'s' if n != 1 else ''}: ",
+        style=_c("muted"),
+        no_wrap=True,
+        overflow="ellipsis",
+    )
+    out.append(", ".join(times), style=f"bold {_c('text')}")
+    out.append("  J opens the newest", style=_c("dim"))
+    return out
+
+
+#: Lines the "In N recordings" line takes above the version list (the line
+#: and the blank line after it).
+RECORDINGS_LINES = 2
 
 
 def _stored_diff(version: Version) -> str | None:
@@ -1090,27 +1187,24 @@ def stored_structured(version: Version) -> fi.StructuredDiff | None:
 SUMMARY_DIFF_BYTES = 1024 * 1024
 
 
-#: Version-list summary of a Rewind Before (no backwards chain diff).
-BEFORE_NOTE = "compare with After in Review"
-
-
 def version_summary(version: Version, previous: Version | None = None) -> str:
-    """Short change summary of a version against the one before it.
+    """Short change summary of a version against ``previous``.
 
-    From the version's ``diff.json``; for folders without one (kept before
-    it existed) from a structured diff of the two copies when it is cached
-    or both are small, else from the legacy text diff stored with it.
+    The version's ``diff.json`` (and its text ``diff.txt``) are against the
+    version kept right before it: they are used only when ``previous`` is
+    that one (the live list leaves a recording's copies out, so neighbours
+    there need not be). Otherwise a structured diff of the two copies when
+    it is cached or both are small.
     """
-    if version.role == "before" and previous is not None:
-        # Pulled after its After: against the version before it, the change
-        # would read backwards. Rewind compares Before with After itself.
-        return BEFORE_NOTE
+    if previous is not None and previous.name == version.name:
+        return "no change"
     key = ("summary", str(version.dir), str(previous.dir) if previous else "")
     cached = _SUMMARIES.get(key)
     if cached is not None:
         return cached
     summary = None
-    if previous is not None:
+    adjacent = previous is not None and previous.number == version.number - 1
+    if adjacent:
         stored = stored_structured(version)
         if stored is not None:
             summary = stored.summary()
@@ -1126,6 +1220,8 @@ def version_summary(version: Version, previous: Version | None = None) -> str:
             diff, _pending = structured_for(previous.file, version.file)
         if diff is not None and not diff.error:
             summary = diff.summary()
+    if summary is None and previous is not None and not adjacent:
+        summary = "no summary (large or missing copies)"
     if summary is None:
         text = _stored_diff(version)
         if text is None:
@@ -1175,6 +1271,8 @@ def load_checks(path: str, versions: list[Version]) -> dict[int, CheckGroup]:
     index = {v.name.split("_", 1)[0]: i for i, v in enumerate(versions)}
     groups: dict[int, CheckGroup] = {}
     for check in checks:
+        if isinstance(check, dict) and _check_tag(check) is not None:
+            continue  # a recording's check: listed in its run's scope
         i = index.get(str(check.get("same_as") or ""))
         if i is None:
             continue
@@ -1271,7 +1369,16 @@ class VersionList:
                 summary.append("sha256 mismatch ", style=f"bold {_c('bad')}")
             if v.name == self.base:
                 summary.append("base ", style=f"bold {_c('warn')}")
-            text = version_summary(v, self.versions[i - 1] if i else None)
+            if v.rec_id is not None:
+                # A recording's copy a live pull found unchanged.
+                from sandroid.core.rewind import ROLE_WORDS
+
+                when = rec_time(v.rec_id)
+                text = f"same as {ROLE_WORDS.get(v.role or '', 'a copy')}" + (
+                    f" (recording {when})" if when else " (a recording)"
+                )
+            else:
+                text = version_summary(v, self.versions[i - 1] if i else None)
             summary.append(
                 text,
                 style=_c("text")
@@ -1448,11 +1555,19 @@ def versions_sections(
     notify: Callable[[], None] | None = None,
     status: Text | None = None,
 ) -> list[Section]:
-    """The Versions tab of a watched file."""
-    versions = load_versions(path)
+    """The Versions tab of a watched file in LIVE: the live copies, and one
+    line naming the recordings that copied the file (:func:`recordings_of`).
+    """
+    every = load_versions(path)
+    checks = _checks_of(path) if every else []
+    rec_ids = _rec_ids(every, checks)
+    versions = _live_of(every, checks) if rec_ids else every
     sections: list[Section] = []
+    if rec_ids:
+        sections.append(("", recordings_text(rec_ids)))
     if not versions:
-        msg = Text("Not pulled yet — ", style=_c("dim"))
+        first = "No live copy yet — " if rec_ids else "Not pulled yet — "
+        msg = Text(first, style=_c("dim"))
         msg.append("u", style="bold")
         msg.append(
             " pulls a first version; with auto-pull on, every write the file "
@@ -1465,8 +1580,8 @@ def versions_sections(
         return sections
     state = state_for(path)
     index = _selected_index(versions, state)
-    checks = load_checks(path, versions)
-    sections.append(("", VersionList(versions, index, state.base, checks)))
+    groups = load_checks(path, versions)
+    sections.append(("", VersionList(versions, index, state.base, groups)))
     sections.append(("", Text(HINT_VERSIONS, style=_c("dim"))))
     if status is not None:
         sections.append(("", status))
@@ -1519,16 +1634,8 @@ def version_diff_body(
         f"v{older.number} {_when(older.when)}{based}"
     )
     parts: list = [record_text(selected), Text("")]
-    if older.number == newer.number - 1 and newer.role == "before" and not state.base:
-        parts.append(
-            Text(
-                "This is the Before of a rewind, copied after its After. "
-                "What your action changed (Before to After) is in Review "
-                "(p) and in the Sessions lens. * picks another version to "
-                "compare with.",
-                style=_c("dim"),
-            )
-        )
+    if older.name == newer.name:
+        parts.append(Text("The same copy: no change.", style=_c("dim")))
         return heading, Group(*parts)
     if older.number == newer.number - 1:
         # The diff kept with the version (diff.json) -- no copy is opened.
@@ -1609,7 +1716,7 @@ def content_sections_for_file(
 
 def content_label(path: str) -> str:
     """``v3 10:42:07 (newest)`` -- the version the Content tab shows."""
-    versions = load_versions(path)
+    versions = live_versions(path)
     if not versions:
         return ""
     v = versions[_selected_index(versions, state_for(path))]
@@ -1618,7 +1725,7 @@ def content_label(path: str) -> str:
 
 def content_sections(path: str, notify=None) -> list[Section]:
     """The Content tab of a watched file: the selected version's copy."""
-    versions = load_versions(path)
+    versions = live_versions(path)
     if not versions:
         msg = Text("Pull the file (", style=_c("dim"))
         msg.append("u", style="bold")
@@ -1865,13 +1972,289 @@ def review_content_sections(
 
 
 # ---------------------------------------------------------------------------
+# a recording's copies (the Versions tab in a run's scope)
+# ---------------------------------------------------------------------------
+
+_RECORDINGS: dict[str, tuple[int, Any]] = {}
+_RECORDINGS_LOCK = threading.Lock()
+
+
+def recording_for(rec_id: str | None) -> Any:
+    """The :class:`~sandroid.core.rewind.Recording` ``rec_id`` of this
+    session folder (None: unknown), cached until its ``recording.json``
+    changes (a whole device recording.json is large; any thread).
+    """
+    if not rec_id:
+        return None
+    from sandroid.core import rewind
+
+    try:
+        target = rewind.recording_dir(rec_id) / "recording.json"
+        stamp = target.stat().st_mtime_ns
+    except (OSError, ValueError):
+        return None
+    with _RECORDINGS_LOCK:
+        hit = _RECORDINGS.get(rec_id)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    rec = rewind.load_recording(rec_id)
+    with _RECORDINGS_LOCK:
+        _RECORDINGS[rec_id] = (stamp, rec)
+        while len(_RECORDINGS) > 16:
+            _RECORDINGS.pop(next(iter(_RECORDINGS)))
+    return rec
+
+
+def _roles_of(rec: Any, path: str) -> tuple[str, dict]:
+    """``(key, roles)``: ``path``'s entry in ``rec.versions`` (a SQLite
+    companion's rows use their database's copies).
+    """
+    from sandroid.core.rewind import main_database
+
+    versions = getattr(rec, "versions", None) or {}
+    for key in dict.fromkeys((path, main_database(path))):
+        roles = versions.get(key)
+        if isinstance(roles, dict) and roles:
+            return key, roles
+    return path, {}
+
+
+@dataclass
+class RunCopy:
+    """One copy of a recording: Before, After (yours) or After (replay N).
+
+    ``version`` is the kept copy (None: not copied, or its folder is gone);
+    ``absent``: the file was not on the device then. ``verdict`` and
+    ``left_out`` (why a replay is not counted) are set for replays.
+    """
+
+    label: str
+    role: str
+    version: Version | None
+    absent: bool = False
+    replay: int | None = None
+    verdict: str | None = None
+    left_out: str | None = None
+
+
+def recording_copies(rec: Any, path: str) -> list[RunCopy]:
+    """``path``'s copies in ``rec`` in device-state order: Before, After
+    (yours), After (replay 1...n). Built from ``rec.versions`` (folder
+    names) and ``rec.replay_runs`` (which run each replay copy is from).
+    """
+    from sandroid.core import rewind
+
+    key, roles = _roles_of(rec, path)
+    if not roles:
+        return []
+    by_name = {v.name: v for v in load_versions(key)}
+
+    def copy(label: str, role: str, name: Any, **kw: Any) -> RunCopy:
+        if name == rewind.ABSENT:
+            return RunCopy(label, role, None, absent=True, **kw)
+        return RunCopy(label, role, by_name.get(str(name)) if name else None, **kw)
+
+    out = [
+        copy("Before", "before", roles.get("before")),
+        copy("After (yours)", "after", roles.get("after")),
+    ]
+    replays = roles.get("after_replay") or []
+    if not isinstance(replays, list):
+        replays = [replays]
+    numbers = {run.get("n"): (i, run) for i, run in rewind.replays_of(rec)}
+    runs = rec.replay_runs_of(key) if hasattr(rec, "replay_runs_of") else []
+    for j, name in enumerate(replays):
+        n = runs[j] if j < len(runs) else None
+        i, run = numbers.get(n, (None, None))
+        verdict = ((run or {}).get("verdicts") or {}).get(key)
+        out.append(
+            copy(
+                f"After (replay {i})" if i else "After (replay)",
+                "after_replay",
+                name,
+                replay=i,
+                verdict=verdict if isinstance(verdict, str) else None,
+                left_out=rewind.left_out_words(run) if run else None,
+            )
+        )
+    return out
+
+
+def has_recording_copies(rec: Any, path: str) -> bool:
+    return bool(_roles_of(rec, path)[1])
+
+
+def _copy_change(before: RunCopy, copy: RunCopy) -> str:
+    """What changed from Before to ``copy`` (plain words)."""
+    if copy.absent and before.absent:
+        return "not on the device"
+    if copy.absent:
+        return "deleted"
+    if copy.version is None:
+        return "not copied"
+    if before.absent:
+        return "new file"
+    if before.version is None:
+        return "Before not copied"
+    return version_summary(copy.version, before.version)
+
+
+def _run_selected(copies: list[RunCopy], state: InspectState) -> int:
+    for i, c in enumerate(copies):
+        if c.label == state.selected:
+            return i
+    return 1 if len(copies) > 1 else 0  # After (yours)
+
+
+class RunVersionList:
+    """A recording's copies, one line each (Before first), with what
+    changed from Before and each replay's verdict.
+    """
+
+    def __init__(self, copies: list[RunCopy], selected: int) -> None:
+        self.copies = copies
+        self.selected = selected
+
+    def __rich_console__(
+        self, console: Console, options: ConsoleOptions
+    ) -> RenderResult:
+        from sandroid.core import rewind
+
+        width = options.max_width
+        grid = Table.grid(padding=(0, 1), expand=True)
+        grid.add_column(no_wrap=True)  # label
+        grid.add_column(no_wrap=True)  # time
+        if width >= 58:
+            grid.add_column(no_wrap=True, justify="right")  # size
+        grid.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
+        before = self.copies[0]
+        for i, c in enumerate(self.copies):
+            sel = i == self.selected
+            v = c.version
+            cells: list = [
+                Text(
+                    c.label,
+                    style=f"bold {_c('title')}" if sel else f"bold {_c('text')}",
+                ),
+                Text(
+                    _when(v.when) if v is not None else "",
+                    style=_c("text") if sel else _c("muted"),
+                ),
+            ]
+            if width >= 58:
+                cells.append(Text(fi.format_size(v.size) if v else "", style=_c("dim")))
+            if i == 0:
+                start = "not copied" if v is None else "start point"
+                what = Text("not on the device" if c.absent else start, style=_c("dim"))
+            else:
+                what = Text(
+                    _copy_change(before, c), style=_c("text") if sel else _c("muted")
+                )
+            if c.verdict:
+                color = {
+                    rewind.SAME: _c("ok"),
+                    rewind.VOLATILE: _c("warn"),
+                    rewind.DIFFERENT: _c("bad"),
+                }.get(c.verdict, _c("muted"))
+                what.append(" · ", style=_c("dim"))
+                what.append(c.verdict, style=color)
+            if c.left_out:
+                what.append(f" · {c.left_out}, left out", style=_c("warn"))
+            cells.append(what)
+            grid.add_row(*cells, style=_sel() if sel else "")
+        yield grid
+
+
+#: Keys of the Versions tab in a run's scope (no base: Before is the base).
+HINT_RUN_VERSIONS = "{ } up/down · z zoom · click picks"
+
+
+def _run_diff_body(
+    copies: list[RunCopy], index: int, notify, full: bool
+) -> tuple[str, Any]:
+    before, copy = copies[0], copies[index]
+    if index == 0:
+        body: list = []
+        if before.version is not None:
+            body += [record_text(before.version), Text("")]
+        body.append(
+            Text(
+                "The file at the start point. Pick an After to see what "
+                "changed from it.",
+                style=_c("dim"),
+            )
+        )
+        return "Before · the start point", Group(*body)
+    heading = f"{copy.label} ← Before"
+    if before.version is None or copy.version is None:
+        return heading, Text(_copy_change(before, copy), style=_c("dim"))
+    versions = [before.version, copy.version]
+    _heading, body = version_diff_body(
+        "", versions, 1, InspectState(), notify, full=full
+    )
+    return heading, body
+
+
+def run_versions_sections(
+    scope: str | None, path: str, rec: Any, notify=None
+) -> list[Section]:
+    """The Versions tab in a run's scope: the recording's copies of
+    ``path`` (:func:`recording_copies`) and the selected one's change
+    from Before.
+    """
+    copies = recording_copies(rec, path)
+    if not copies:
+        return [("", Text("The recording kept no copy of this file.", style=_c("dim")))]
+    state = state_for(f"{scope}|{path}")
+    index = _run_selected(copies, state)
+    sections: list[Section] = [
+        ("", RunVersionList(copies, index)),
+        ("", Text(HINT_RUN_VERSIONS, style=_c("dim"))),
+    ]
+    heading, body = _run_diff_body(copies, index, notify, full=False)
+    sections.append((heading, body))
+    return sections
+
+
+def step_run_version(scope: str | None, path: str, rec: Any, delta: int) -> bool:
+    """``delta`` -1 = up (towards Before), +1 = down. True when it moved."""
+    copies = recording_copies(rec, path)
+    if not copies:
+        return False
+    state = state_for(f"{scope}|{path}")
+    index = _run_selected(copies, state)
+    new = max(0, min(len(copies) - 1, index + delta))
+    if new == index:
+        return False
+    state.selected = copies[new].label
+    return True
+
+
+def select_run_version_row(scope: str | None, path: str, rec: Any, row: int) -> bool:
+    """Select the copy on list line ``row`` (0 = Before)."""
+    copies = recording_copies(rec, path)
+    if not 0 <= row < len(copies):
+        return False
+    state_for(f"{scope}|{path}").selected = copies[row].label
+    return True
+
+
+def zoom_run_versions(scope: str | None, path: str, rec: Any) -> tuple[str, Any] | None:
+    copies = recording_copies(rec, path)
+    if not copies:
+        return None
+    index = _run_selected(copies, state_for(f"{scope}|{path}"))
+    return _run_diff_body(copies, index, None, full=True)
+
+
+# ---------------------------------------------------------------------------
 # interaction (keys / clicks) and zoom
 # ---------------------------------------------------------------------------
 
 
 def step_version(path: str, delta: int) -> bool:
     """``delta`` -1 = older, +1 = newer. True when the selection moved."""
-    versions = load_versions(path)
+    versions = live_versions(path)
     if not versions:
         return False
     state = state_for(path)
@@ -1887,7 +2270,7 @@ def select_version_row(path: str, row: int) -> bool:
     """Select the version on list line ``row`` (0 = the top line). A
     "checked, no change" line selects the version it found unchanged.
     """
-    versions = load_versions(path)
+    versions = live_versions(path)
     layout = list_layout(versions, load_checks(path, versions))
     if not 0 <= row < len(layout):
         return False
@@ -1901,7 +2284,7 @@ def toggle_base(path: str) -> str | None:
     """Mark the selected version as the diff base (again: clear). Returns a
     short notice for the user.
     """
-    versions = load_versions(path)
+    versions = live_versions(path)
     if len(versions) < 2:
         return "Needs two kept versions."
     state = state_for(path)
@@ -1921,7 +2304,7 @@ def _preview_of(key: str, file: Path | None) -> fi.Preview | None:
 
 
 def content_file(path: str) -> Path | None:
-    versions = load_versions(path)
+    versions = live_versions(path)
     if not versions:
         return None
     return versions[_selected_index(versions, state_for(path))].file
@@ -1953,7 +2336,7 @@ def select_table_row(key: str, file: Path | None, row: int) -> bool:
 
 
 def zoom_versions(path: str) -> tuple[str, Any] | None:
-    versions = load_versions(path)
+    versions = live_versions(path)
     if not versions:
         return None
     state = state_for(path)

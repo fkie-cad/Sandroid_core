@@ -273,6 +273,10 @@ class Recording:
     #: process wrote a listed file). None: unknown (older recordings).
     monitor_on: bool | None = None
     monitor_on_stop: bool | None = None
+    #: Per path: the run number (``runs[i]["n"]``) of each ``after_replay``
+    #: entry in ``versions``, aligned by index. Kept here, not in
+    #: ``versions[path]``: every value there is a version folder name.
+    replay_runs: dict[str, list[int | None]] = field(default_factory=dict)
 
     @property
     def start_point_name(self) -> str | None:
@@ -302,12 +306,48 @@ class Recording:
             return value[-1] if value else None
         return value
 
-    def set_role(self, path: str, role: str, version: str | None) -> None:
+    def set_role(
+        self, path: str, role: str, version: str | None, run: int | None = None
+    ) -> None:
+        """Keep ``version`` as ``role`` of ``path``; ``run`` (the run's
+        ``n``) goes with an ``after_replay`` entry (:meth:`replay_runs_of`).
+        """
         roles = self.versions.setdefault(path, {})
         if role == "after_replay":
+            older = self.replay_runs_of(path, skip=run)  # aligned before it
             roles.setdefault("after_replay", []).append(version)
+            self.replay_runs[path] = [*older, run]
         else:
             roles[role] = version
+
+    def replay_runs_of(self, path: str, skip: int | None = None) -> list[int | None]:
+        """The run ``n`` of each ``after_replay`` entry of ``path``.
+
+        Recordings made before ``replay_runs`` existed: the replays that
+        copied After (replay) (``replay_copied``; else every Rewind +
+        Replay), the newest ones last, aligned from the end (a file
+        selected late has entries for the later replays only). None: unknown.
+        ``skip``: a run whose copy is not among the entries yet.
+        """
+        entries = self.versions.get(path, {}).get("after_replay") or []
+        if not isinstance(entries, list) or not entries:
+            return []
+        stored = list(self.replay_runs.get(path) or [])
+        if len(stored) >= len(entries):
+            return stored[len(stored) - len(entries) :]
+        missing = len(entries) - len(stored)
+        replays = [
+            r
+            for r in self.runs
+            if r.get("kind") == "rewind-replay" and (skip is None or r.get("n") != skip)
+        ]
+        copied = [r for r in replays if r.get("replay_copied", True)] or replays
+        first = min((n for n in stored if isinstance(n, int)), default=None)
+        guess = [
+            r.get("n") for r in copied if first is None or (r.get("n") or 0) < first
+        ]
+        head: list[int | None] = list(guess[-missing:])
+        return [None] * (missing - len(head)) + head + stored
 
 
 def device_timezone(shell: Callable[[str], str]) -> str | None:
@@ -1542,6 +1582,156 @@ def diverged_note(run: dict[str, Any] | None) -> str:
     )
 
 
+# -- repeat runs: "changed in N of M runs" ----------------------------------
+
+#: Replay results that count as a run: it went through (with or without
+#: unchecked steps). Diverged and stopped replays are left out, and a plain
+#: Rewind is never a run (it does not repeat the action).
+COUNTED_RESULTS = frozenset({"replayed", UNCHECKED})
+#: The "Runs:" filter of Review: ``(key, words)``, "all runs" first.
+RUN_FILTERS = (
+    ("all", "all runs"),
+    ("every", "in every run"),
+    ("not_every", "not in every run"),
+)
+#: What the counts are, in plain words (Review shows it under the lists).
+COUNTS_NOTE = (
+    "Runs: your run and each Rewind + Replay that went through. Plain "
+    "Rewinds, stopped and diverged replays are not counted."
+)
+
+
+def request_key(req: dict[str, Any]) -> str:
+    """A request across runs as one string: ``GET host /path`` (method +
+    host + path, :func:`flow_key`; JSON-safe).
+    """
+    return " ".join(flow_key(req))
+
+
+def replays_of(rec: Recording) -> list[tuple[int, dict[str, Any]]]:
+    """``(replay number, run)`` of every Rewind + Replay, oldest first
+    (replay 1 is the first one; plain Rewinds are not numbered).
+    """
+    out = []
+    for run in rec.runs:
+        if run.get("kind") == "rewind-replay":
+            out.append((len(out) + 1, run))
+    return out
+
+
+def left_out_words(run: dict[str, Any]) -> str | None:
+    """Why a Rewind + Replay is left out of the counts (``diverged at step
+    2``, ``stopped``, ``has no file list``), None when it counts.
+    """
+    result = run.get("result") or "stopped"
+    if result in COUNTED_RESULTS:
+        if not isinstance(run.get("changed_paths"), list):
+            return "has no file list"
+        return None
+    if result == DIVERGED:
+        return result_words(run)
+    at = run.get("stopped_at_step")
+    return f"stopped at step {at}" if at else "stopped"
+
+
+@dataclass
+class RunCounts:
+    """How many runs changed each file / sent each request.
+
+    ``total`` (M) is your run plus every counted replay; ``counted`` the
+    replay numbers that count, ``left_out`` ``(replay number, why)``.
+    ``files`` maps the paths of your run's changes, ``requests`` the
+    :func:`request_key` of your run's requests, to N.
+    """
+
+    total: int = 1
+    counted: list[int] = field(default_factory=list)
+    left_out: list[tuple[int, str]] = field(default_factory=list)
+    files: dict[str, int] = field(default_factory=dict)
+    requests: dict[str, int] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        """For the Sessions row (string keys only; the per-row counts only
+        when there is more than one run).
+        """
+        many = self.total > 1
+        return {
+            "runs": self.total,
+            "counted": list(self.counted),
+            "left_out": [{"replay": i, "why": why} for i, why in self.left_out],
+            "files": dict(self.files) if many else {},
+            "requests": dict(self.requests) if many else {},
+        }
+
+
+def run_counts(rec: Recording) -> RunCounts:
+    """N of M for the rows of your run (see :class:`RunCounts`).
+
+    Run 1 is your run. A replay counts when it went through
+    (:data:`COUNTED_RESULTS`) and its file list was taken
+    (``changed_paths``); the others are in ``left_out``.
+    """
+    paths = list(
+        dict.fromkeys(str(e.get("path")) for e in rec.changed if e.get("path"))
+    )
+    keys = list(dict.fromkeys(request_key(r) for r in rec.requests))
+    out = RunCounts(files=dict.fromkeys(paths, 1), requests=dict.fromkeys(keys, 1))
+    for i, run in replays_of(rec):
+        why = left_out_words(run)
+        if why is not None:
+            out.left_out.append((i, why))
+            continue
+        out.total += 1
+        out.counted.append(i)
+        changed = set(run.get("changed_paths") or [])
+        for path in paths:
+            if path in changed:
+                out.files[path] += 1
+        seen = {str(k) for k in run.get("request_keys") or []}
+        for key in keys:
+            if key in seen:
+                out.requests[key] += 1
+    return out
+
+
+def count_words(n: int, m: int, verb: str = "changed") -> str:
+    """``changed in 2 of 3 runs`` (``verb``: ``changed`` / ``seen``)."""
+    return f"{verb} in {n} of {m} run{'s' if m != 1 else ''}"
+
+
+def filter_by_count(
+    entries: Iterable[Any],
+    counts: dict[str, int],
+    total: int,
+    mode: str,
+    key: Callable[[Any], str] = lambda e: str(e.get("path") or ""),
+) -> list[Any]:
+    """The entries the "Runs:" filter ``mode`` shows (``all`` / ``every`` /
+    ``not_every``, :data:`RUN_FILTERS`); an entry without a count is in
+    one run (yours).
+    """
+    entries = list(entries)
+    if mode == "every":
+        return [e for e in entries if counts.get(key(e), 1) >= total]
+    if mode == "not_every":
+        return [e for e in entries if counts.get(key(e), 1) < total]
+    return entries
+
+
+def left_out_lines(left_out: Iterable[Any]) -> list[str]:
+    """``Replay 3 diverged at step 2: left out of the counts.`` per replay
+    (``left_out``: ``(replay, why)`` pairs or the Sessions row's dicts).
+    """
+    out = []
+    for item in left_out:
+        if isinstance(item, dict):
+            i, why = item.get("replay"), item.get("why")
+        else:
+            i, why = item
+        out.append(f"Replay {i} {why}: left out of the counts.")
+    return out
+
+
 def file_result(
     rec: Recording,
     path: str,
@@ -1808,7 +1998,9 @@ class RewindDeps:
     (watch versions) and returns the version that holds its content.
     ``replay(rec, runner)`` repeats the steps (Step 2; ``None``: not built).
     ``stop_reason()`` says why the run was stopped once ``cancelled()`` is
-    true (``stopped``, ``stopped by quit``).
+    true (``stopped``, ``stopped by quit``). ``list_files(stage, run)``
+    lists the device's files (``stage``: ``start`` right after the load,
+    ``end`` after the replay) for "changed in N of M runs"; None: no list.
     """
 
     load_snapshot: Callable[[str, str | None], bool]
@@ -1822,6 +2014,9 @@ class RewindDeps:
     clock_fix: Callable[[], None] = lambda: None
     emit: Callable[..., int | None] | None = None
     stop_reason: Callable[[], str] = lambda: "stopped"
+    list_files: Callable[[str, int], dict[str, FileFact] | None] = (
+        lambda _stage, _run: None
+    )
 
 
 @dataclass
@@ -1849,6 +2044,9 @@ class RunOutcome:
     recorded_first_step_at: float | None = None
     #: This run copied After (replay) (its window is the one compared).
     replay_copied: bool = False
+    #: Files the replay changed (its end list against the list taken right
+    #: after the load); None: not listed.
+    changed_paths: list[str] | None = None
 
 
 def unchecked_words(out: RunOutcome) -> str:
@@ -1941,8 +2139,19 @@ class RewindRunner:
                 errors[path] = out.error
                 if role != "after_replay":
                     continue  # keep an earlier good copy of this role
-            self.rec.set_role(path, role, out.version)
+            self.rec.set_role(path, role, out.version, run)
         return errors
+
+    def list_files(self, stage: str, run: int) -> dict[str, FileFact] | None:
+        """The device's file list (``deps.list_files``); None on a failure
+        (the run goes on without counts).
+        """
+        self.deps.progress("Listing the device's files")
+        try:
+            return self.deps.list_files(stage, run)
+        except Exception:
+            logger.debug("rewind: file list failed", exc_info=True)
+            return None
 
     # -- the run ------------------------------------------------------------
 
@@ -1997,8 +2206,14 @@ class RewindRunner:
             self._check()
             pids = self.pause_app()
             out.paused = list(pids)
+            baseline = None
             try:
                 errors = self.pull_role("before", n)
+                if replay:
+                    # The replay's baseline: the device after the load and
+                    # its preparation (a change they make is not the
+                    # replay's), while the app is still paused.
+                    baseline = self.list_files("start", n)
             finally:
                 self.resume_app(pids)
             for path, err in errors.items():
@@ -2036,6 +2251,12 @@ class RewindRunner:
             out.replay_copied = True
             for path, err in errors.items():
                 self.deps.progress(f"Could not copy {path}: {err}.")
+            if baseline is not None and not report.get("error"):
+                end = self.list_files("end", n)
+                if end is not None:
+                    out.changed_paths = sorted(
+                        str(e["path"]) for e in diff_file_lists(baseline, end)
+                    )
             if report.get("error"):
                 out.error = report["error"]
                 out.result = "stopped"
@@ -2082,6 +2303,7 @@ class RewindRunner:
                 "first_step_at": out.first_step_at,
                 "recorded_first_step_at": out.recorded_first_step_at,
                 "replay_copied": out.replay_copied,
+                "changed_paths": out.changed_paths,
             }
             rec.runs.append(run)
             summary = {

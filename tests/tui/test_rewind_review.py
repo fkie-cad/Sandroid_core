@@ -2277,3 +2277,162 @@ def test_renaming_in_review_renames_the_sessions_row(controller, monkeypatch):
     rec.run_id = "20261123_100000_aaaaaa"
     controller.rename("Login flow")
     assert labels == [("20261123_100000_aaaaaa", "Login flow")]
+
+
+# ---------------------------------------------------------------------------
+# repeat runs: "changed in N of M runs"
+# ---------------------------------------------------------------------------
+
+
+def test_a_replays_file_lists_skip_owners_and_follow_an_old_first_list(
+    controller, monkeypatch
+):
+    calls: list[str] = []
+    out = (
+        "5|10|t|c|7|10100|660|/data/data/org.x/files/a\n"
+        "5|10|t|c|8|1000|600|/data/system/x\n"
+    )
+
+    def shell(serial, timeout=60):
+        return lambda cmd: calls.append(cmd) or out
+
+    monkeypatch.setattr(type(controller), "_shell", staticmethod(shell))
+    warnings: list[str] = []
+    controller._log_warning = warnings.append
+    rec = _rec()
+    folder = rewind.recording_dir(rec.rec_id)
+    folder.mkdir(parents=True)
+    assert set(controller._replay_list(rec, "start", 2)) == {
+        "/data/data/org.x/files/a",
+        "/data/system/x",
+    }
+    assert (folder / "files_run2_start.tsv").is_file()
+    assert controller._replay_list(rec, "end", 2) is not None
+    assert (folder / "files_run2.tsv").is_file()
+    assert all(rewind.PACKAGES_LIST_COMMAND not in c for c in calls)
+    assert warnings == []  # a short list warns at the recording only
+    # A first list of the app's folders only (older recording): the same.
+    (folder / "files_start.tsv").write_text("1\t1\tt\t/data/data/org.x/files/a\n")
+    rec.file_lists["start"] = "files_start.tsv"
+    assert set(controller._replay_list(rec, "end", 3)) == {"/data/data/org.x/files/a"}
+
+
+def test_each_replay_adds_a_run_and_the_row_carries_the_counts(controller, monkeypatch):
+    from sandroid.core import run_history
+
+    saved: list = []
+    monkeypatch.setattr(run_history, "save_run", saved.append)
+    monkeypatch.setattr(
+        "sandroid.core.timeline.timeline_folder", lambda: rewind.recordings_root()
+    )
+    replay_lines = [
+        {"src": "net", "kind": "flow", "seq": 50, "t": 1000.0, "ref": {"id": "a"},
+         "data": {"method": "POST", "host": "c.example", "path": "/v1"}},
+    ]  # fmt: skip
+    monkeypatch.setattr(controller, "_replay_lines", lambda rec, run: replay_lines)
+    sqlite = "/data/data/org.x/databases/c.sqlite"
+    lists = {
+        "start": {sqlite: rewind.FileFact(1, 1, "a")},
+        "end": {sqlite: rewind.FileFact(2, 2, "b")},
+    }
+    controller._deps = lambda rec, view, replay: rewind.RewindDeps(
+        load_snapshot=lambda name, serial: True,
+        shell=lambda cmd: "",
+        pull=lambda path, role, rec_id, run: rewind.PullOutcome(f"v-{role}"),
+        replay=lambda rec, runner: {"steps": []},
+        emit=lambda *a, **k: 1,
+        list_files=lambda stage, run: lists[stage],
+    )
+    rec = _rec()
+    rec.selected = [sqlite]
+    controller._rec = rec
+    for _ in range(2):
+        controller._state = "running"
+        assert controller._rewind_worker(rec, True, controller.view)["success"]
+    assert [r["n"] for r in rec.runs] == [2, 3]
+    assert rec.runs[-1]["request_keys"] == ["POST c.example /v1"]
+    assert rec.versions[sqlite]["after_replay"] == ["v-after_replay"] * 2
+    assert rec.replay_runs_of(sqlite) == [2, 3]
+    counts = saved[-1].rewind["counts"]
+    assert counts["runs"] == 3
+    assert counts["files"] == {sqlite: 3, "/data/data/org.x/files/new.json": 1}
+    assert counts["requests"] == {"POST c.example /v1": 3}
+    ai = controller.review_dict(rec)
+    assert ai["run_counts"] == {"runs": 3, "left_out": []}
+    assert {r["path"]: r["changed_in_runs"] for r in ai["changed_files"]} == {
+        sqlite: 3,
+        "/data/data/org.x/files/new.json": 1,
+    }
+    assert ai["requests"][0]["seen_in_runs"] == 3
+    from types import SimpleNamespace
+
+    from sandroid.tui.widgets.diffs_view import DiffsView
+
+    fake = SimpleNamespace(_short_path=DiffsView._short_path)
+    sections = dict(DiffsView._rewind_sections(fake, saved[-1]))
+    assert sections["Runs"].plain == "3"
+
+
+def _counted_rec() -> rewind.Recording:
+    rec = _rec()
+    rec.runs = [
+        {"n": 2, "kind": "rewind-replay", "result": "replayed",
+         "changed_paths": ["/data/data/org.x/databases/c.sqlite"],
+         "request_keys": []},
+        {"n": 3, "kind": "rewind-replay", "result": "diverged",
+         "diverged_at_step": 2},
+    ]  # fmt: skip
+    return rec
+
+
+async def test_review_counts_runs_and_filters_by_them():
+    from textual.widgets import Select
+
+    modal = ReviewModal(_counted_rec(), FakeController())
+    app = Host(modal)
+    async with app.run_test(size=(160, 50)) as pilot:
+        await until(pilot, lambda: app.screen is modal)
+        await settle(pilot)
+        files = modal.query_one("#review-files", SelectionList)
+
+        def prompts() -> list[str]:
+            return [
+                str(files.get_option_at_index(i).prompt)
+                for i in range(files.option_count)
+            ]
+
+        shown = prompts()
+        assert "changed in 2 of 2 runs" in shown[1]
+        assert "changed in 1 of 2 runs" in shown[2]
+        counts = str(modal.query_one("#review-counts", Static).render())
+        assert "2 runs: yours and 1 replay." in counts
+        assert "Replay 2 diverged at step 2: left out of the counts." in counts
+        reqs = modal.query_one("#review-requests", SelectionList)
+        assert "seen in 1 of 2 runs" in str(reqs.get_option_at_index(0).prompt)
+        runs = modal.query_one("#review-runs", Select)
+        assert runs.display
+        runs.value = "every"
+        await until(pilot, lambda: files.option_count == 2)
+        assert "c.sqlite" in prompts()[1]
+        more = str(modal.query_one("#files-more", Static).render())
+        assert more == "1 more file not shown (Runs: in every run)"
+        assert reqs.option_count == 0
+        runs.value = "not_every"
+        await until(pilot, lambda: "new.json" in prompts()[-1])
+        assert files.option_count == 2
+        assert reqs.option_count == 1
+
+
+async def test_review_with_one_run_shows_no_counts():
+    modal = ReviewModal(_rec(), FakeController())
+    app = Host(modal)
+    async with app.run_test(size=(160, 50)) as pilot:
+        await until(pilot, lambda: app.screen is modal)
+        await settle(pilot)
+        files = modal.query_one("#review-files", SelectionList)
+        assert all(
+            "runs" not in str(files.get_option_at_index(i).prompt)
+            for i in range(files.option_count)
+        )
+        assert not modal.query_one("#review-runs").display
+        assert not modal.query_one("#review-counts", Static).display

@@ -638,16 +638,18 @@ class RecordingController:
     #: Separates the file list from packages.list in one shell call.
     _OWNERS_MARK = "--sandroid-owners--"
 
-    def _file_list(self, rec: Any, name: str) -> dict | None:
+    def _file_list(self, rec: Any, name: str, replay: bool = False) -> dict | None:
         """List the whole device's files, keep the list as TSV, and read who
         owns each app id (``packages.list``) in the same shell call.
+
+        ``replay``: a Rewind + Replay's list (no owners, no warning; see
+        :meth:`_replay_list`).
         """
         from sandroid.core import rewind
 
-        command = (
-            f"{rewind.file_list_command()}; echo {self._OWNERS_MARK}; "
-            f"{rewind.PACKAGES_LIST_COMMAND}"
-        )
+        command = rewind.file_list_command()
+        if not replay:
+            command += f"; echo {self._OWNERS_MARK}; {rewind.PACKAGES_LIST_COMMAND}"
         try:
             text = self._shell(rec.serial, timeout=180)(command)
         except Exception:
@@ -658,7 +660,7 @@ class RecordingController:
         owners = rewind.parse_packages_list(packages)
         if owners:
             rec.owners = {str(k): v for k, v in owners.items()}
-        if len(facts) < rewind.LIST_FEW_LINES:
+        if len(facts) < rewind.LIST_FEW_LINES and not replay:
             self._ui(
                 self._log_warning,
                 f"The file list has only {len(facts)} files: adb may not run as "
@@ -666,6 +668,25 @@ class RecordingController:
             )
         with contextlib.suppress(Exception):
             rewind.write_file_list(rewind.recording_dir(rec.rec_id) / name, facts)
+        return facts
+
+    def _replay_list(self, rec: Any, stage: str, run: int) -> dict | None:
+        """A Rewind + Replay's file list: ``start`` right after the load,
+        ``end`` after the replay (``files_run<n>_start.tsv`` /
+        ``files_run<n>.tsv``). A recording whose first list has the app's
+        folders only (made before whole device lists) gets the app's
+        folders only here too, so the two runs count the same files.
+        """
+        from sandroid.core import rewind
+
+        name = f"files_run{run}.tsv" if stage == "end" else f"files_run{run}_start.tsv"
+        facts = self._file_list(rec, name, replay=True)
+        if facts is None:
+            return None
+        if rec.file_lists.get("start"):
+            first = rewind.recording_dir(rec.rec_id) / rec.file_lists["start"]
+            if rewind.list_version(first) == 1:
+                facts = rewind.only_app_dirs(facts, rec.pkg)
         return facts
 
     def _delete_start_point(self, rec: Any) -> None:
@@ -1329,6 +1350,7 @@ class RecordingController:
             cancelled=self._cancel.is_set,
             replay=self._replay if replay else None,
             stop_reason=lambda: self._stop_reason,
+            list_files=lambda stage, run: self._replay_list(rec, stage, run),
         )
 
     def _rewind_worker(self, rec: Any, replay: bool, view: Any) -> dict[str, Any]:
@@ -1345,6 +1367,7 @@ class RecordingController:
             outcome = runner.run(replay=replay)
             if outcome.monitor_config is not None:
                 self._ui(self._resume_after, outcome.monitor_config)
+            self._keep_request_keys(rec)
             # The id the save below uses (the replay sweep's records carry it).
             run_id = self._row_id(rec)
             if replay and not self._cancel.is_set():
@@ -1398,6 +1421,24 @@ class RecordingController:
             "diverged_at_step": None if outcome is None else outcome.diverged_at_step,
             "unchecked_steps": [] if outcome is None else list(outcome.unchecked_steps),
         }
+
+    def _keep_request_keys(self, rec: Any) -> None:
+        """Keep the requests the latest replay sent (method + host + path,
+        ``run["request_keys"]``) for "seen in N of M runs" (the same lines
+        as the Sessions row's requests per run; the run ends after its
+        copies and file list, so the request log has caught up).
+        """
+        from sandroid.core import rewind
+
+        last = rec.runs[-1] if rec.runs else None
+        if not last or last.get("kind") != "rewind-replay":
+            return
+        try:
+            reqs = rewind.requests_in(self._replay_lines(rec, last))
+        except Exception:
+            logger.debug("replay requests unavailable", exc_info=True)
+            return
+        last["request_keys"] = sorted({rewind.request_key(r) for r in reqs})
 
     def _resume_after(self, config: Any) -> None:
         """Restart the monitor after a Rewind (offer it if that fails)."""
@@ -1745,6 +1786,8 @@ class RecordingController:
                 "start_point_gone": bool(rec.emulator and not rec.start_point_name),
                 "monitor_on": rec.monitor_on,
                 "monitor_on_stop": rec.monitor_on_stop,
+                # "changed in N of M runs" (your run + counted replays).
+                "counts": rewind.run_counts(rec).to_dict(),
             },
         )
         return record, verdicts
@@ -1909,9 +1952,13 @@ class RecordingController:
             scope = rewind.default_scope(rec.pkg)
         shown = rewind.scope_filter(rec.changed, scope, rec.pkg, rec.custom_paths)
         groups = rewind.group_changes(shown, rec.pkg, rec.owners)
+        counts = rewind.run_counts(rec)
+        many = counts.total > 1
         rows = [
             {**e, "owner": rewind.owner_words(e.get("uid"), rec.owners, rec.pkg,
-                                              e.get("path"))}
+                                              e.get("path")),
+             **({"changed_in_runs": counts.files.get(e.get("path"), 1)}
+                if many else {})}
             for e in shown[: self.AI_ROWS]
         ]  # fmt: skip
         hidden = len(rec.changed) - len(shown)
@@ -1946,7 +1993,19 @@ class RecordingController:
             "notes": notes,
             "run_id": rec.run_id or None,
             "selected": list(rec.selected),
-            "requests": rec.requests,
+            # Your run + each Rewind + Replay that went through (N of M).
+            "run_counts": {
+                "runs": counts.total,
+                "left_out": rewind.left_out_lines(counts.left_out),
+            },
+            "requests": [
+                (
+                    {**r, "seen_in_runs": counts.requests.get(rewind.request_key(r), 1)}
+                    if many
+                    else r
+                )
+                for r in rec.requests
+            ],
             "selected_requests": rec.selected_flows,
             "runs": [
                 {

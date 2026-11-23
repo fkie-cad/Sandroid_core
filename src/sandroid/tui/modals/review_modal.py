@@ -157,6 +157,9 @@ class ReviewModal(ForensicModal[None]):
     ReviewModal #review-scope {
         width: 30;
     }
+    ReviewModal #review-runs {
+        width: 26;
+    }
     """
 
     #: Rows one group shows at most (the rest is counted in one line).
@@ -189,6 +192,10 @@ class ReviewModal(ForensicModal[None]):
         #: path -> its Review entry; database -> its rows' option indexes.
         self._entries: dict[str, dict[str, Any]] = {}
         self._rows_of: dict[str, list[int]] = {}
+        #: "Runs:" (``all`` / ``every`` / ``not_every``) and the N of M counts
+        #: (refreshed with the lists; shown only with more than one run).
+        self._runs = "all"
+        self._counts = rewind.run_counts(rec)
 
     # -- layout ----------------------------------------------------------------
 
@@ -214,7 +221,15 @@ class ReviewModal(ForensicModal[None]):
                         allow_blank=False,
                         id="review-scope",
                     )
+                    yield Label("Runs", id="review-runs-label")
+                    yield Select(
+                        [(words, key) for key, words in self._run_filters()],
+                        value=self._runs,
+                        allow_blank=False,
+                        id="review-runs",
+                    )
                 yield Static("", id="review-monitor", classes="review-hint")
+                yield Static("", id="review-counts", classes="review-hint")
                 yield SelectionList[str](id="review-files")
                 yield Static("", id="files-more", classes="review-hint")
                 yield Static(
@@ -292,12 +307,53 @@ class ReviewModal(ForensicModal[None]):
             (words, key) for key, words in rewind.SCOPES if key != "app" or self.rec.pkg
         ]
 
+    @staticmethod
+    def _run_filters() -> tuple[tuple[str, str], ...]:
+        from sandroid.core import rewind
+
+        return rewind.RUN_FILTERS
+
+    def _many_runs(self) -> bool:
+        """More than one run counts: the N of M words and "Runs:" show."""
+        return self._counts is not None and self._counts.total > 1
+
+    def _fill_counts(self) -> None:
+        """Recount the runs; show "Runs:" and the counts line only when
+        there is more than one run.
+        """
+        from sandroid.core import rewind
+
+        self._counts = rewind.run_counts(self.rec)
+        many = self._many_runs()
+        if not many and self._runs != "all":
+            self._runs = "all"
+            with contextlib.suppress(Exception):
+                self.query_one("#review-runs", Select).value = "all"
+        for wid in ("#review-runs", "#review-runs-label"):
+            with contextlib.suppress(Exception):
+                self.query_one(wid).display = many
+        lines: list[str] = []
+        if many or self._counts.left_out:
+            lines.append(rewind.COUNTS_NOTE)
+        if many:
+            replays = self._counts.total - 1
+            lines.insert(
+                0,
+                f"{self._counts.total} runs: yours and {replays} "
+                f"replay{'s' if replays != 1 else ''}.",
+            )
+        lines += rewind.left_out_lines(self._counts.left_out)
+        line = self.query_one("#review-counts", Static)
+        line.update(plain("\n".join(lines)))
+        line.display = bool(lines)
+
     def refresh_lists(self, filling: bool | None = None) -> None:
         """Rebuild the file and request lists, results and buttons."""
         if filling is not None:
             self._filling = filling
         self._building = True
         try:
+            self._fill_counts()
             self._fill_files()
             self._fill_requests()
             self._fill_results()
@@ -329,6 +385,9 @@ class ReviewModal(ForensicModal[None]):
         elif entry.get("uid") is not None:
             who = rewind.owner_words(entry["uid"], self.rec.owners, self.rec.pkg, path)
             line.append(f"  {who}", style="dim")
+        if self._many_runs():
+            n = self._counts.files.get(path, 1)
+            line.append(f"  {rewind.count_words(n, self._counts.total)}", style="dim")
         from sandroid.core.rewind import main_database
 
         main = main_database(path)
@@ -359,9 +418,19 @@ class ReviewModal(ForensicModal[None]):
         line.display = bool(monitor)
         shown = rewind.scope_filter(rec.changed, self._scope, rec.pkg, rec.custom_paths)
         hidden = len(rec.changed) - len(shown)
+        by_runs = 0
+        if self._many_runs() and self._runs != "all":
+            kept = rewind.filter_by_count(
+                shown, self._counts.files, self._counts.total, self._runs
+            )
+            by_runs = len(shown) - len(kept)
+            shown = kept
         more = self.query_one("#files-more", Static)
-        more.update(self._more_text(hidden))
-        more.display = bool(hidden)
+        text = "\n".join(
+            t for t in (self._more_text(hidden), self._runs_text(by_runs)) if t
+        )
+        more.update(text)
+        more.display = bool(text)
         hint = self.query_one("#files-hint", Static)
         if not shown:
             hint.update(self._empty_text())
@@ -415,6 +484,16 @@ class ReviewModal(ForensicModal[None]):
         )
         return f"{hidden} more {files} changed {where} (Show: Whole device)"
 
+    def _runs_text(self, hidden: int, what: str = "file") -> str:
+        """The rows the "Runs:" choice leaves out (never hidden silently)."""
+        if not hidden:
+            return ""
+        words = dict(self._run_filters()).get(self._runs, self._runs)
+        return (
+            f"{hidden} more {what}{'s' if hidden != 1 else ''} not shown "
+            f"(Runs: {words})"
+        )
+
     def _empty_text(self) -> str:
         rec = self.rec
         if self._scope == "custom" and not rec.custom_paths:
@@ -441,22 +520,42 @@ class ReviewModal(ForensicModal[None]):
         for widget in (sel, title, hint):
             widget.display = True
         title.update(f"Requests during the recording ({len(reqs)})")
-        hint.update(
+        rows = list(enumerate(reqs))
+        hidden = 0
+        many = self._many_runs()
+        if many and self._runs != "all":
+            kept = rewind.filter_by_count(
+                rows,
+                self._counts.requests,
+                self._counts.total,
+                self._runs,
+                key=lambda ir: rewind.request_key(ir[1]),
+            )
+            hidden = len(rows) - len(kept)
+            rows = kept
+        text = (
             "Select a request to compare it with the replay. Requests are "
             "compared after Rewind + Replay; Rewind alone does not compare them."
         )
+        more = self._runs_text(hidden, "request")
+        hint.update(f"{more}\n{text}" if more else text)
         chosen = {(r.get("seq"), r.get("flow_id")) for r in self.rec.selected_flows}
-        sel.add_options(
-            [
+        options = []
+        for i, r in rows:
+            prompt = Text(rewind.request_text(r))
+            if many:
+                n = self._counts.requests.get(rewind.request_key(r), 1)
+                words = rewind.count_words(n, self._counts.total, "seen")
+                prompt.append(f"  {words}", style="dim")
+            options.append(
                 Selection(
-                    Text(rewind.request_text(r)),
+                    prompt,
                     str(i),
                     (r.get("seq"), r.get("flow_id")) in chosen,
                     disabled=r.get("kind") != "flow",
                 )
-                for i, r in enumerate(reqs)
-            ]
-        )
+            )
+        sel.add_options(options)
 
     def _fill_results(self) -> None:
         """Compare the copies on a worker (structured diffs of large files,
@@ -501,6 +600,9 @@ class ReviewModal(ForensicModal[None]):
         widgets: list[Any] = [
             Static(f"Results of the last {word} ({result})", classes="review-section")
         ]
+        counts = _rewind.run_counts(rec)
+        for line in _rewind.left_out_lines(counts.left_out):
+            widgets.append(Static(plain(line), classes="review-warn"))
         if last.get("error"):
             widgets.append(Static(plain(str(last["error"])), classes="review-warn"))
         if last.get("result") == "diverged":
@@ -712,19 +814,28 @@ class ReviewModal(ForensicModal[None]):
                 self.controller.select_flow(self.rec.requests[int(value)], on)
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        """The "Show:" choice changed: the same list, another view of it."""
-        if event.select.id != "review-scope":
+        """Show or Runs changed: the same lists, another view of them."""
+        if event.select.id not in ("review-scope", "review-runs"):
             return
         event.stop()
         value = event.value
-        if not isinstance(value, str) or value == self._scope:
+        if not isinstance(value, str):
             return
-        self._scope = value
+        if event.select.id == "review-scope":
+            if value == self._scope:
+                return
+            self._scope = value
+        else:
+            if value == self._runs:
+                return
+            self._runs = value
         self._building = True
         try:
             self._fill_files()
+            if event.select.id == "review-runs":
+                self._fill_requests()
         except Exception:
-            logger.debug("Review scope change failed", exc_info=True)
+            logger.debug("Review view change failed", exc_info=True)
         finally:
             self._building = False
 

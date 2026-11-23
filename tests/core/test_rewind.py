@@ -1116,13 +1116,30 @@ def test_main_database_of_companions():
     assert rewind.main_database("/d/c.sqlite") == "/d/c.sqlite"
 
 
-def test_before_version_summary_never_reads_backwards():
-    from sandroid.tui.widgets.file_inspect import BEFORE_NOTE, Version, version_summary
+def test_version_summary_reads_a_stored_diff_only_against_the_one_before(
+    files_root,
+):
+    """diff.json is against the version kept right before; a summary
+    against another one (the live list leaves a recording's copies out)
+    never reads it.
+    """
+    import json
 
-    a = Version(1, Path("/x/v001"), Path("/x/v001/f"), None, 1, {})
-    b = Version(2, Path("/x/v002"), Path("/x/v002/f"), None, 1,
-                {"rewind": {"role": "before"}})  # fmt: skip
-    assert version_summary(b, a) == BEFORE_NOTE
+    from sandroid.tui.widgets import file_inspect as fins
+
+    path = "/data/data/p/files/c.txt"
+    _version(path, "v001_10-00-00", b"one\n")
+    _version(path, "v002_10-01-00", b"two\n")
+    _version(path, "v003_10-02-00", b"three\n")
+    fins.clear_caches()
+    v1, v2, v3 = fins.load_versions(path)
+    (v3.dir / "diff.json").write_text(
+        json.dumps({"kind": "text", "summary": "stored summary"})
+    )
+    for v in (v1, v2, v3):
+        v.file.unlink()
+    assert fins.version_summary(v3, v1) == "no summary (large or missing copies)"
+    assert fins.version_summary(v3, v3) == "no change"
 
 
 def test_find_element_reads_the_merged_web_target_shape():
@@ -2151,3 +2168,102 @@ def test_a_hit_test_that_answers_nothing_is_not_called_covered():
     assert (step["way"], step["reason"], step["check"]) == (
         "by position", "not hit-tested", "unchecked",
     )  # fmt: skip
+
+
+# ---------------------------------------------------------------------------
+# repeat runs: which run each After (replay) is from, the replay's file lists
+# ---------------------------------------------------------------------------
+
+
+def test_each_after_replay_keeps_its_run():
+    rec = rewind.Recording(rec_id="rec-1", name="R", pkg="p", serial="s")
+    path = "/data/data/p/a"
+    rec.set_role(path, "after_replay", "v002", 2)
+    rec.set_role(path, "after_replay", "v004", 4)
+    assert rec.versions[path]["after_replay"] == ["v002", "v004"]
+    assert rec.replay_runs_of(path) == [2, 4]
+    assert rewind.Recording.from_dict(rec.to_dict()).replay_runs == {path: [2, 4]}
+
+
+def test_replay_runs_of_an_older_recording_come_from_its_runs():
+    rec = rewind.Recording(rec_id="rec-1", name="R", pkg="p", serial="s")
+    late, early = "/data/data/p/late", "/data/data/p/early"
+    rec.runs = [
+        {"n": 2, "kind": "rewind-replay", "replay_copied": True},
+        {"n": 3, "kind": "rewind"},
+        {"n": 4, "kind": "rewind-replay", "replay_copied": False},  # stopped early
+        {"n": 5, "kind": "rewind-replay", "replay_copied": True},
+    ]
+    rec.versions = {
+        early: {"after_replay": ["v1", "v2"]},
+        late: {"after_replay": ["v9"]},  # selected after the first replay
+    }
+    assert rec.replay_runs_of(early) == [2, 5]
+    assert rec.replay_runs_of(late) == [5]
+    # A new replay on top of the guessed ones keeps them aligned.
+    rec.runs.append({"n": 6, "kind": "rewind-replay", "replay_copied": True})
+    rec.set_role(early, "after_replay", "v3", 6)
+    assert rec.replay_runs_of(early) == [2, 5, 6]
+    # Runs saved before replay_copied existed: every Rewind + Replay.
+    old = rewind.Recording(rec_id="rec-2", name="R", pkg="p", serial="s")
+    old.runs = [{"n": 2, "kind": "rewind-replay"}, {"n": 3, "kind": "rewind-replay"}]
+    old.versions = {early: {"after_replay": ["v1", "v2", "v3"]}}
+    assert old.replay_runs_of(early) == [None, 2, 3]
+
+
+def test_a_replay_lists_files_after_the_load_and_after_the_replay(
+    tmp_path, monkeypatch
+):
+    dev = FakeDevice()
+    rec = _rec(tmp_path, monkeypatch)
+    before = {"/data/data/p/a": rewind.FileFact(1, 1, "s1"),
+              "/data/data/p/gone": rewind.FileFact(1, 1, "s1")}  # fmt: skip
+    after = {"/data/data/p/a": rewind.FileFact(2, 2, "s2"),
+             "/data/data/p/new": rewind.FileFact(1, 1, "s1")}  # fmt: skip
+    lists = {"start": before, "end": after}
+
+    def list_files(stage, run):
+        dev.calls.append(f"list {stage} {run}")
+        return lists[stage]
+
+    def replay(r, runner):
+        dev.calls.append("replay")
+        return {"steps": [], "stopped_at_step": None}
+
+    deps = dev.deps(replay)
+    deps.list_files = list_files
+    out = rewind.RewindRunner(rec, deps).run(replay=True)
+    calls = dev.calls
+    # The baseline while the app is still paused (after Before), the end
+    # list after After (replay).
+    assert calls.index("pull before /data/data/p/b") < calls.index("list start 2")
+    assert calls.index("list start 2") < calls.index("kill -CONT")
+    assert calls.index("kill -CONT") < calls.index("replay")
+    assert calls.index("pull after_replay /data/data/p/b") < calls.index("list end 2")
+    assert out.result == "replayed"
+    assert rec.runs[-1]["changed_paths"] == [
+        "/data/data/p/a",
+        "/data/data/p/gone",
+        "/data/data/p/new",
+    ]
+    assert rec.replay_runs_of("/data/data/p/a") == [2]
+    assert rewind.run_counts(rec).total == 2
+
+
+def test_a_plain_rewind_or_a_stopped_replay_takes_no_end_list(tmp_path, monkeypatch):
+    dev = FakeDevice()
+    rec = _rec(tmp_path, monkeypatch)
+    stages: list[str] = []
+    deps = dev.deps(lambda r, runner: {"steps": [], "error": "Replay stopped."})
+    deps.list_files = lambda stage, run: stages.append(stage) or {}
+    rewind.RewindRunner(rec, deps).run(replay=True)
+    assert stages == ["start"]
+    assert rec.runs[-1]["changed_paths"] is None
+    stages.clear()
+    rewind.RewindRunner(rec, deps).run(replay=False)
+    assert stages == []
+    # The default lists nothing: the run goes on without counts.
+    plain = FakeDevice().deps(lambda r, runner: {"steps": []})
+    rewind.RewindRunner(rec, plain).run(replay=True)
+    assert rec.runs[-1]["result"] == "replayed"
+    assert rewind.left_out_words(rec.runs[-1]) == "has no file list"
