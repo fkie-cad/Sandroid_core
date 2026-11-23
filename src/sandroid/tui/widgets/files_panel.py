@@ -547,12 +547,13 @@ def atomic_rename_target(act: PathActivity | None) -> str | None:
     onto ``x.0``. The lens showed two rows for it (about a third of
     Firefox's rows). The temp file folds into its final file's row when it
     was renamed away (and nothing re-created it) within its folder onto a
-    name it starts with that is not longer than its own, or onto a name it
-    holds between a prefix and a suffix (Chromium's
-    ``.org.chromium.Chromium.local_prefs.json.XXXXXX`` onto
-    ``local_prefs.json``; also its plain ``.org.chromium.Chromium.XXXXXX``).
-    ``prefs.xml`` -> ``prefs.xml.bak`` (a backup) stays a row. Only a rename
-    the monitor saw folds anything.
+    name it starts with that is not longer than its own, or when it is
+    Chromium's / Chrome's temp file (``.org.chromium.Chromium.XXXXXX``,
+    ``.com.google.Chrome.XXXXXX``, also with the target's name before the
+    random part). ``prefs.xml`` -> ``prefs.xml.bak`` (a backup) stays a
+    row, and so do a restore or swap from another name
+    (``backup.prefs.xml`` -> ``prefs.xml``, ``evil.history.db`` ->
+    ``history.db``). Only a rename the monitor saw folds anything.
     """
     moved = act.moved_to if act is not None else None
     if not moved:
@@ -569,13 +570,6 @@ def atomic_rename_target(act: PathActivity | None) -> str | None:
         return moved
     if _CHROMIUM_TEMP_RE.match(src):
         return moved
-    # ".<prefix>.<dst>.<suffix>" / "<prefix>.<dst>~": the target's whole
-    # name inside the temp's, after a dot.
-    at = core.find("." + dst)
-    if at > 0:
-        rest = core[at + 1 + len(dst) :]
-        if not rest or rest[0] in ".~-_":
-            return moved
     return None
 
 
@@ -1252,7 +1246,10 @@ class FilesPanel(Widget):
             if is_valid_package_name(name):
                 return f"/data/data/{name}/"
         target = self._monitor_target_path()
-        package = app_package(canonical_device_path(target)) if target else None
+        # canonical_device_path drops the trailing "/": put it back, or the
+        # app's own folder (the usual Path target) names no package.
+        folder = canonical_device_path(target).rstrip("/") + "/" if target else None
+        package = app_package(folder) if folder else None
         return f"/data/data/{package}/" if package else None
 
     def _monitor_target_path(self) -> str | None:
@@ -1524,8 +1521,12 @@ class FilesPanel(Widget):
             if self._notice_kind == "playback":
                 self._set_notice(None)
             self._on_monitor_started()
-        elif self._notice_kind == "backend":
-            self._set_notice(None)
+        else:
+            # Stopped: no read window can claim a held open any more than
+            # now; the undecided ones count as the app's.
+            self.activity.settle(force_all=True)
+            if self._notice_kind == "backend":
+                self._set_notice(None)
         self._dirty = True
         self.refresh_rows()
 
@@ -1668,6 +1669,8 @@ class FilesPanel(Widget):
                 # path or a directory it happens to match.
                 watched = None
             stats = act.stats(segment)
+            if stats is not None and stats.count == 0 and watched is not None:
+                stats = None  # only Sandroid's own reads: still idle
             if watched is not None:
                 row = pinned.setdefault(key, _Row(key=key, watched=watched))
                 row.activity = act
@@ -3607,9 +3610,10 @@ class FilesPanel(Widget):
         ][: self._MAX_OLDER_NOTES]
         pending = [m for m in pending if m.when >= oldest] + notes + older[:1]
         kept = len(act.events)
-        if act.count > kept:
-            # Only the newest EVENTS_PER_PATH are kept per file: say so.
-            out.append(f"last {kept} of {act.count:,} events", style=_c("dim"))
+        if act.event_total > kept:
+            # Only the newest EVENTS_PER_PATH are kept per file (Sandroid's
+            # own reads among them): say so.
+            out.append(f"last {kept} of {act.event_total:,} events", style=_c("dim"))
         # Identical consecutive events (the same op, companion, process and
         # other side; times differ) are one line with a count, newest time.
         run: list = []
@@ -4013,20 +4017,15 @@ class FilesPanel(Widget):
         else:
             shown = {key for key, ok, _seq, _last in self._hl_live_items() if ok}
             paths = dict.fromkeys([*self.activity.paths, *(wl.rows if wl else ())])
-            out = []
-            for path in paths:
-                act = self.activity.paths.get(path)
-                snap = file_snapshot(
+            out = [
+                file_snapshot(
                     path,
                     shown=canonical_key(path) in shown,
-                    act=act,
+                    act=self.activity.paths.get(path),
                     watched=wl is not None and wl.watched_by(path) is not None,
                 )
-                if act is not None:
-                    # The model already leaves Sandroid's own reads out of
-                    # the count; file_snapshot takes them off once more.
-                    snap["count"] = act.count
-                out.append(snap)
+                for path in paths
+            ]
         unique: dict[str, dict] = {}
         for row in out:
             unique.setdefault(row["key"], row)

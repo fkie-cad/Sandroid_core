@@ -4366,7 +4366,7 @@ def test_sandroids_own_reads_count_nowhere(monkeypatch, process) -> None:
     assert act.ops == {"modify": 1}
     assert act.first == now + timedelta(seconds=10)
     assert act.last == now + timedelta(seconds=10)
-    assert act.stats(0) is None  # the segment had only our read
+    assert act.stats(0).count == 0  # the segment had only our read
     assert act.stats(1).count == 1
     assert act.stats(None).count == 1
     assert act.change_count == 1
@@ -4434,7 +4434,7 @@ async def test_a_watched_file_only_pulled_by_sandroid_stays_idle(monkeypatch) ->
         ("local_prefs.json~", "local_prefs.json"),
         ("local_prefs.json.tmp", "local_prefs.json"),
         ("local_prefs.json.new", "local_prefs.json"),
-        (".x.local_prefs.json-tmp", "local_prefs.json"),
+        (".com.google.Chrome.Q9w8E7", "Preferences"),
     ],
 )
 def test_common_temp_names_fold_onto_their_target(temp, target) -> None:
@@ -4457,6 +4457,11 @@ def test_unrelated_renames_do_not_fold() -> None:
         ("a.json", "b.json"),
         ("xlocal_prefs.json.tmp", "local_prefs.json"),  # no dot before it
         ("other/local_prefs.json.tmp", "local_prefs.json"),  # another folder
+        # A restore or swap from another name is no atomic save of the file.
+        ("backup.prefs.xml", "prefs.xml"),
+        ("evil.history.db", "history.db"),
+        ("a.log.1", "log"),
+        (".x.local_prefs.json.tmp", "local_prefs.json"),
     ):
         a, b = f"{ROOT}/files/{src}", f"{ROOT}/files/{dst}"
         model.ingest(_items(_fse("FSE_CREATE_FILE", a)), now=T0)
@@ -4603,11 +4608,15 @@ def test_companion_deletes_at_close_are_no_change_and_no_d() -> None:
     # The WAL checkpoint: a write of the main file is a change.
     _write_at(model, _fse("FSE_CONTENT_MODIFIED", DB), 30)
     assert act.change_count == 3
-    # A row with only companion deletes is no activity by default.
+    # A row with only companion deletes stays visible (an uncommitted WAL
+    # dropped can be anti-forensics), with an empty count.
     other = f"{ROOT}/databases/other.db"
-    _write_at(model, _fse("FSE_DELETE", other + "-shm"), 40)
+    _write_at(model, _fse("FSE_DELETE", other + "-wal"), 40)
     model.visibility = {"noise": "verbose"}
-    assert model.hide_reason(model.paths[other]) == "open-only"
+    row = model.paths[other]
+    assert model.hide_reason(row) is None
+    assert model.drop_tier(row) == 2
+    assert row.change_count == 0
 
 
 @pytest.mark.asyncio
@@ -4639,3 +4648,206 @@ async def test_a_segment_summary_gives_this_part_and_the_session() -> None:
         line = next(ln for ln in summary.splitlines() if ln.startswith("changes"))
         assert line.split(None, 1)[1].strip() == "4 (4 events)"
         await pilot.pause()
+
+
+# -- review round: app folder targets, fast path, visibility ---------------
+
+
+@pytest.mark.parametrize(
+    "target",
+    [ROOT, f"{ROOT}/", f"/data/user/0/{PKG}", f"/data/user/0/{PKG}/"],
+)
+def test_a_path_target_on_the_apps_own_folder_names_the_app(target) -> None:
+    """canonical_device_path drops the trailing "/", and the app's folder
+    itself named no package: the session-start pulls took every app's
+    watched files and the prefill fell back to the Spotlight app.
+    """
+    from types import SimpleNamespace
+
+    task = SimpleNamespace(
+        app_name=target,
+        instance=SimpleNamespace(config=MonitorConfig(target_path=target)),
+    )
+    lens = SimpleNamespace(_monitor_task=lambda: (True, task))
+    lens._monitor_target_path = lambda: FilesPanel._monitor_target_path(lens)
+    assert FilesPanel._app_root(lens) == f"{ROOT}/"
+    pulls: list = []
+    lens._app_root = lambda: FilesPanel._app_root(lens)
+    lens._watchlist_or_none = lambda: SimpleNamespace(
+        pull_session_baselines=pulls.append
+    )
+    FilesPanel._on_monitor_started(lens)
+    assert pulls == [PKG]  # only this app's watched files
+
+
+def test_a_path_target_outside_one_app_pulls_every_baseline() -> None:
+    from types import SimpleNamespace
+
+    for target in ("/data/data/", "/sdcard/Download"):
+        task = SimpleNamespace(
+            app_name=target,
+            instance=SimpleNamespace(config=MonitorConfig(target_path=target)),
+        )
+        lens = SimpleNamespace(_monitor_task=lambda task=task: (True, task))
+        lens._monitor_target_path = lambda lens=lens: FilesPanel._monitor_target_path(
+            lens
+        )
+        assert FilesPanel._app_root(lens) is None
+
+
+def test_rows_without_held_opens_read_plain_fields(monkeypatch) -> None:
+    """The ingest hot path (eviction at the row cap reads first / last /
+    ops of every row on every batch) never builds stats objects.
+    """
+    from sandroid.tui.widgets.monitor_view import PathActivity
+
+    model = FileActivity(max_paths=50)
+    for i in range(60):
+        _write_at(model, _fse("FSE_CONTENT_MODIFIED", f"{ROOT}/files/d{i}/f"), i)
+
+    def boom(*_a, **_k):
+        raise AssertionError("slow path used")
+
+    monkeypatch.setattr(PathActivity, "stats", boom)
+    monkeypatch.setattr(PathActivity, "_pending_app", boom)
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", f"{ROOT}/files/new"), 99)
+    assert len(model.paths) <= 50  # evicted: every row's age and tier read
+    assert model.dropped > 0
+    act = model.paths[f"{ROOT}/files/new"]
+    assert act.ops is act.base_ops
+    assert (act.count, act.first, act.last) == (1, act.base_first, act.base_last)
+
+
+def test_an_own_read_with_a_known_window_is_decided_at_ingest(monkeypatch) -> None:
+    """Claimed at once and for good: the 8 windows kept per path can drop
+    its window before any settle.
+    """
+    files = _own_read_setup(monkeypatch)
+    now = datetime.now().replace(microsecond=0)
+    t = now.timestamp()
+    files.note_tool_read(PREFS, "emu", t - 1, t + 1)
+    model = FileActivity()
+    model.ingest(_items(_proc_open("sha256sum", PREFS)), now=now)
+    act = model.paths[PREFS]
+    assert (act.own_reads, act.own_pending) == (1, [])
+    for n in range(10):  # newer reads push the old window out
+        files.note_tool_read(PREFS, "emu", t + 100 + n, t + 101 + n)
+    assert files.tool_read_windows(PREFS, "emu")[0][0] > t
+    assert (act.count, act.own_reads) == (0, 1)
+    assert act.only_own_reads
+
+
+def test_a_held_open_claimed_later_stays_claimed(monkeypatch) -> None:
+    files = _own_read_setup(monkeypatch)
+    now = datetime.now().replace(microsecond=0)
+    t = now.timestamp()
+    model = FileActivity()
+    model.ingest(_items(_proc_open("sha256sum", PREFS)), now=now)
+    act = model.paths[PREFS]
+    assert len(act.own_pending) == 1
+    files.note_tool_read(PREFS, "emu", t - 1, t + 1)
+    assert act.count == 0  # seen once: claimed
+    assert (act.own_reads, act.own_pending) == (1, [])
+    monkeypatch.setattr(files, "_TOOL_READS", {})  # the window gone
+    assert (act.count, act.own_reads) == (0, 1)
+
+
+def test_the_monitor_stop_settles_held_opens_as_the_apps(monkeypatch) -> None:
+    """No window claims them by the stop: they count (the safe side)."""
+    _own_read_setup(monkeypatch)
+    now = datetime.now()
+    model = FileActivity()
+    model.ingest(_items(_proc_open("sha256sum", PREFS)), now=now)
+    act = model.paths[PREFS]
+    model.settle(now, force_all=True)
+    assert (act.own_pending, act.base_count, act.count) == ([], 1, 1)
+    assert act.first == now
+
+
+@pytest.mark.asyncio
+async def test_monitor_stop_hook_settles_held_opens(monkeypatch) -> None:
+    from sandroid.core.events import EventType
+
+    _own_read_setup(monkeypatch)
+    app = _Harness()
+    async with app.run_test(size=(140, 30)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.ingest(_items(_proc_open("sha256sum", PREFS)), now=datetime.now())
+        assert panel.activity.paths[PREFS].own_pending
+        panel._on_monitor_lifecycle(EventType.TASK_STOPPED)
+        assert not panel.activity.paths[PREFS].own_pending
+        assert panel.activity.paths[PREFS].count == 1
+        await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_a_row_with_only_own_reads_shows_with_n(monkeypatch) -> None:
+    files = _own_read_setup(monkeypatch)
+    now = datetime.now()
+    t = now.timestamp()
+    files.note_tool_read(AAID, "emu", t - 1, t + 1)
+    app = _Harness()
+    async with app.run_test(size=(140, 30)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.ingest(_items(*[_proc_open("cat", AAID)] * 2), now=now)
+        assert AAID not in _keys(panel)
+        assert panel._hidden == {"own-reads": 1}
+        assert panel.activity.hide_reason(panel.activity.paths[AAID]) == "own-reads"
+        panel.activity.show_all = True
+        assert AAID in _keys(panel)
+        row = _row(panel, AAID)
+        assert [str(c) for c in panel._cells(row)[2:]] == ["", "", ""]
+        events = _plain(_tab(panel._inspector_for(row), "Events"))
+        assert "OPEN" in events
+        assert "cat  ×2" in events
+        await pilot.pause()
+
+
+@pytest.mark.asyncio
+async def test_the_events_notice_counts_own_reads_too(monkeypatch) -> None:
+    """The kept events include Sandroid's reads: "last 30 of N" must count
+    them, or it goes missing while app events drop out.
+    """
+    from sandroid.tui.widgets.monitor_view import EVENTS_PER_PATH
+
+    files = _own_read_setup(monkeypatch)
+    now = datetime.now()
+    t = now.timestamp()
+    files.note_tool_read(PREFS, "emu", t - 1, t + 1)
+    app = _Harness()
+    async with app.run_test(size=(140, 30)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.ingest(_items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=now)
+        reads = [_proc_open("sha256sum", PREFS)] * EVENTS_PER_PATH
+        panel.ingest(_items(*reads), now=now)
+        act = panel.activity.paths[PREFS]
+        assert (act.count, act.event_total) == (1, EVENTS_PER_PATH + 1)
+        _keys(panel)
+        events = _plain(_tab(panel._inspector_for(_row(panel, PREFS)), "Events"))
+        assert f"last {EVENTS_PER_PATH} of {EVENTS_PER_PATH + 1} events" in events
+        await pilot.pause()
+
+
+def test_a_plain_journal_file_is_no_companion() -> None:
+    """``trip-journal`` with no ``trip`` row and no database name: its own
+    file, its own D and a delete change.
+    """
+    model = FileActivity()
+    trip = f"{ROOT}/files/trip-journal"
+    _write_at(model, _fse("FSE_DELETE", trip), 0)
+    act = model.paths[trip]
+    assert f"{ROOT}/files/trip" not in model.paths
+    assert "D" in [letter for letter, _c in act.op_letters()]
+    assert act.change_count == 1
+    assert act.changes[-1].deleted
+    # Written first, then deleted: still its own file.
+    notes = f"{ROOT}/files/notes-journal"
+    _write_at(model, _fse("FSE_CREATE_FILE", notes), 10)
+    _write_at(model, _fse("FSE_DELETE", notes), 10.5)
+    assert model.paths[notes].deleted
+    # A known row or a database name: a companion.
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", f"{ROOT}/files/History"), 20)
+    _write_at(model, _fse("FSE_DELETE", f"{ROOT}/files/History-journal"), 20.2)
+    assert model.paths[f"{ROOT}/files/History"].ops.get("delete-journal") == 1
+    _write_at(model, _fse("FSE_DELETE", f"{ROOT}/files/cache.sqlite-wal"), 30)
+    assert model.paths[f"{ROOT}/files/cache.sqlite"].ops == {"delete-wal": 1}

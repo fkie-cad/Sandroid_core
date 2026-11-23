@@ -629,7 +629,17 @@ def test_own_reads_leave_the_tool_rows_event_by_event(monkeypatch):
     df.note_tool_read(path, SERIAL, t - 1, t + 1)
     snap = file_snapshot(path, shown=True, act=act)
     assert snap["processes"] == ["com.x"]  # our noise dropped, app kept
+    # The count is the row's own: the Files lens model (PathActivity)
+    # already leaves our reads out, the snapshot takes nothing off again.
+    assert snap["count"] == 3
+    from sandroid.tui.widgets.monitor_view import FileEvent, PathActivity
+
+    real = PathActivity(key=path)
+    for ev in events:
+        real.add(FileEvent(ev.when, "OPEN", "noise", None, process=ev.process))
+    snap = file_snapshot(path, shown=True, act=real)
     assert snap["count"] == 1
+    assert snap["processes"] == ["com.x"]
     # A write by su: su stays, nothing of it is subtracted ({su:1, com.x:6}
     # with {modify:1, noise:6} keeps su and count 7).
     writes = [_ev(now, "su", "modify")] + [_ev(now, "com.x") for _ in range(6)]

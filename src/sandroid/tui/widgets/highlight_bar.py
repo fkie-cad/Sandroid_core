@@ -886,7 +886,8 @@ def file_snapshot(
         "shown": bool(shown),
         "path": path,
         "ops": ops,
-        "count": max(0, int(getattr(act, "count", 0) or 0) - sum(ours.values())),
+        # The Files lens model already leaves our reads out of ``count``.
+        "count": max(0, int(getattr(act, "count", 0) or 0)),
         "processes": _processes(act, ours) if act is not None else [],
         "first": first.timestamp() if first is not None else None,
         "last": last.timestamp() if last is not None else None,

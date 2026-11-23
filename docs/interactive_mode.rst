@@ -345,11 +345,20 @@ renamed (the old name shows ``old → new`` struck through), ``D`` deleted
 (deleting a directory also marks its known files), ``A`` attributes. A
 ``-wal`` / ``-journal`` / ``-shm`` deleted when SQLite closes the database
 is no ``D`` of the database: the Inspector's ops say ``-wal deleted 1×``.
+It counts as a companion only when the database is a known row or is
+named like one (``.db``, ``.sqlite`` ..., or in ``databases/``); a plain
+``trip-journal`` is a file of its own with its own ``D``. A row with only
+such deletes stays visible with an empty count (a ``-wal`` deleted without
+a checkpoint drops uncommitted data).
 Sandroid's own reads never count as activity: its pulls (adb's ``sync
 svc``) and the reads it notes as its own (an open by ``head``, ``cat``,
-``stat``, ``sha256sum`` ... while Sandroid was reading that file, e.g. the
-AI assistant's file reads) count in no events, ops, first/last time or
-change; they stay in the Inspector's Events tab.
+``stat``, ``sha256sum``, ``sh`` ... inside the time Sandroid was reading
+that file: the AI assistant's reads, the lens's pulls and hash checks)
+count in no events, ops, first/last time or change. An open is decided as
+soon as that read time is known (at once, or when the read ends) and stays
+decided; an open no read time claims within 2 minutes, or by the monitor's
+stop, counts as the app's (the safe side). They stay in the Inspector's
+Events tab, and a row with only Sandroid's reads is hidden until ``N``.
 
 What the count means: changes, not monitor events. A change is a burst of
 writes to the file that then goes quiet for 1.5 s (the same wait as the
@@ -361,8 +370,10 @@ in the segment on either side. A database counts together with its ``-wal`` and 
 with only those has an empty count. One save of a database is many events
 but one change, and so is an atomic save (a temp file written, then renamed
 onto the file: ``x.tmp``, ``x.new``, ``x~``, ``x.XXXXXX``, ``.x.XXXXXX``,
-Chromium's ``.org.chromium.Chromium.x.XXXXXX``; the temp file folds into
-the file's row once the rename onto it was seen). A companion deleted at
+Chromium's ``.org.chromium.Chromium.XXXXXX`` / Chrome's
+``.com.google.Chrome.XXXXXX``; the temp file folds into the file's row
+once the rename onto it was seen; a rename from another name, such as
+``backup.prefs.xml`` onto ``prefs.xml``, stays a row of its own). A companion deleted at
 the database's close is no change. A group row adds up its files' changes; Shift+``O`` sorts
 by changes first. The exact event counts are in the Inspector.
 
@@ -463,7 +474,7 @@ by changes first. The exact event counts are in the Inspector.
   Events tab show the notes and sections as separator lines.
 - **Hidden and grouped rows**: by default only OS paths (``/proc/``,
   ``/system/``, ``/data/dalvik-cache/``, ``/data/app/`` ...) and rows with
-  only OPEN/CLOSE are hidden -- never the app's own data, nor
+  only OPEN/CLOSE (or only Sandroid's own reads) are hidden -- never the app's own data, nor
   ``/data/local/tmp``. ``cache/`` and ``code_cache/`` collapse into one row
   per folder (Enter or Right opens it, Left folds it). ``N`` shows every path raw.
   ``R`` opens the rule editor (hide / group by prefix, segment, suffix or

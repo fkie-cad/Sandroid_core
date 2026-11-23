@@ -631,11 +631,13 @@ class PathActivity:
     ``count``, ``ops``, ``first``, ``last`` and :meth:`stats` leave out
     Sandroid's own reads (an open by ``OWN_READ_PROCESSES`` inside a read
     window noted with ``ai.device_files.note_tool_read``). Such an open is
-    held in ``own_pending`` and decided when it is shown, so a window noted
-    after the event (a read is noted when it ends) still claims it; after
-    :data:`OWN_READ_SETTLE_S` it is settled for good (:meth:`settle`). The
-    events stay in ``events`` (the Events tab) and in ``processes`` /
-    ``pids`` (the Summary's "by" leaves them out itself).
+    claimed at once when its window is known at ingest; else it is held in
+    ``own_pending`` and claimed as soon as a window covering it is noted (a
+    read is noted when it ends). A claim is final. An open no window claims
+    within :data:`OWN_READ_SETTLE_S` (or by the monitor's stop) counts as
+    the app's: the safe side. The events stay in ``events`` (the Events
+    tab) and in ``processes`` / ``pids`` (the Summary's "by" leaves them
+    out itself). Without held opens every read is a plain field read.
     """
 
     key: str  # full on-device path when known, else the monitor's display path
@@ -676,6 +678,11 @@ class PathActivity:
     #: segment), and how many were settled as Sandroid's own reads.
     own_pending: list[tuple[FileEvent, int]] = field(default_factory=list)
     own_reads: int = 0
+    #: Claimed own reads per mark segment.
+    own_segments: dict[int, int] = field(default_factory=dict)
+    #: Every event the monitor reported for the file, own reads included
+    #: (the Events tab's "last 30 of N").
+    event_total: int = 0
 
     @property
     def rel(self) -> str:
@@ -698,23 +705,40 @@ class PathActivity:
                 return event.category == "delete"
         return False
 
+    def _claim(self, event: FileEvent, segment: int) -> None:
+        self.own_reads += 1
+        self.own_segments[segment] = self.own_segments.get(segment, 0) + 1
+
     def _pending_app(self) -> list[tuple[FileEvent, int]]:
-        """The unsettled candidates that are no own read (so far)."""
+        """The held opens no read window claims (yet); the ones a window
+        now covers are claimed for good.
+        """
         if not self.own_pending:
             return self.own_pending
         windows = own_read_windows(self.key)
         if not windows:
             return self.own_pending
-        return [p for p in self.own_pending if not _within(p[0].when, windows)]
+        keep = []
+        for event, segment in self.own_pending:
+            if _within(event.when, windows):
+                self._claim(event, segment)
+            else:
+                keep.append((event, segment))
+        self.own_pending = keep
+        return keep
 
     @property
     def count(self) -> int:
         """Events on the file, Sandroid's own reads left out."""
+        if not self.own_pending:
+            return self.base_count
         return self.base_count + len(self._pending_app())
 
     @property
     def ops(self) -> dict[str, int]:
         """Events per ops key (category), Sandroid's own reads left out."""
+        if not self.own_pending:
+            return self.base_ops
         extra = self._pending_app()
         if not extra:
             return self.base_ops
@@ -724,13 +748,22 @@ class PathActivity:
 
     @property
     def first(self) -> datetime | None:
+        if not self.own_pending:
+            return self.base_first
         stats = self.stats(None)
         return stats.first if stats is not None else None
 
     @property
     def last(self) -> datetime | None:
+        if not self.own_pending:
+            return self.base_last
         stats = self.stats(None)
         return stats.last if stats is not None else None
+
+    @property
+    def only_own_reads(self) -> bool:
+        """Sandroid's own reads are all the file saw (nothing of the app)."""
+        return self.count == 0 and bool(self.own_reads or self.own_pending)
 
     def op_letters(self) -> list[tuple[str, str]]:
         """``[(letter, colour)]`` in display order (``C M R D A o``), in the
@@ -741,9 +774,9 @@ class PathActivity:
 
     def stats(self, segment: int | None) -> SegmentStats | None:
         """The stats of one segment (``None``: the whole session); None
-        when nothing but Sandroid's own reads happened there.
+        when nothing happened there, an empty one (``count`` 0) when only
+        Sandroid's own reads did.
         """
-        extra = self._pending_app()
         if segment is None:
             base: SegmentStats | None = SegmentStats(
                 self.base_count,
@@ -754,6 +787,12 @@ class PathActivity:
             )
         else:
             base = self.segments.get(segment)
+        if not self.own_pending:
+            if segment is not None and base is None and self.own_segments.get(segment):
+                return SegmentStats()
+            return base
+        extra = self._pending_app()
+        if segment is not None:
             extra = [p for p in extra if p[1] == segment]
         if extra:
             base = (
@@ -769,8 +808,10 @@ class PathActivity:
             )
             for event, _segment in sorted(extra, key=lambda p: p[0].when):
                 base.add(event)
-        if base is None or base.count == 0:
-            return None
+        if base is None and segment is not None:
+            held = any(p[1] == segment for p in self.own_pending)
+            if held or self.own_segments.get(segment):
+                return SegmentStats()
         return base
 
     def _note_change(self, event: FileEvent) -> FileChange | None:
@@ -835,9 +876,15 @@ class PathActivity:
         """Fold ``event`` in. True when it is held as a possible own read
         (counted only once it is known not to be one, see the class doc).
         """
+        self.event_total += 1
         held = own_read_candidate(event)
         if held:
-            self.own_pending.append((event, segment))
+            windows = own_read_windows(self.key)
+            if windows and _within(event.when, windows):
+                self._claim(event, segment)  # its window is known: decided
+                held = False
+            else:
+                self.own_pending.append((event, segment))
         else:
             self._count(event, segment, self._note_change(event))
         cat = event.category or "other"
@@ -859,16 +906,20 @@ class PathActivity:
         self.events.append(event)
         return held
 
-    def settle(self, now: datetime) -> bool:
+    def settle(self, now: datetime, force_all: bool = False) -> bool:
         """Decide the held own-read candidates older than
         :data:`OWN_READ_SETTLE_S` (and the oldest over
-        :data:`OWN_READ_PENDING_MAX`): inside a read window they are
-        Sandroid's (``own_reads``), else app activity (counted). Returns
-        whether any stay held.
+        :data:`OWN_READ_PENDING_MAX`; ``force_all``: every one): inside a
+        read window they are Sandroid's (``own_reads``), else app activity
+        (counted). Returns whether any stay held.
         """
         if not self.own_pending:
             return False
-        force = len(self.own_pending) - OWN_READ_PENDING_MAX
+        force = (
+            len(self.own_pending)
+            if force_all
+            else len(self.own_pending) - OWN_READ_PENDING_MAX
+        )
         keep: list[tuple[FileEvent, int]] = []
         windows: list[tuple[float, float]] | None = None
         for i, (event, segment) in enumerate(self.own_pending):
@@ -878,7 +929,7 @@ class PathActivity:
             if windows is None:
                 windows = own_read_windows(self.key)
             if windows and _within(event.when, windows):
-                self.own_reads += 1
+                self._claim(event, segment)
             else:
                 self._count(event, segment, None)
         self.own_pending = keep
@@ -899,6 +950,15 @@ def split_companion(path: str) -> tuple[str, str]:
         if path.endswith(suffix) and len(path) > len(suffix):
             return path[: -len(suffix)], suffix
     return path, ""
+
+
+#: File-name endings of SQLite databases (``looks_like_database``).
+_DB_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".db3", ".sqlitedb")
+
+
+def looks_like_database(path: str) -> bool:
+    """A path named like a SQLite database, or in a ``databases/`` folder."""
+    return path.lower().endswith(_DB_SUFFIXES) or "/databases/" in path
 
 
 def _join(directory: str | None, filename: str | None) -> str:
@@ -1027,14 +1087,16 @@ class FileActivity:
         self.thread_pids.clear()
         self._pending_keys.clear()
 
-    def settle(self, now: datetime | None = None) -> None:
-        """Settle the own-read candidates due (``PathActivity.settle``)."""
+    def settle(self, now: datetime | None = None, force_all: bool = False) -> None:
+        """Settle the own-read candidates due (``PathActivity.settle``);
+        ``force_all`` (the monitor stopped): every held one.
+        """
         if not self._pending_keys:
             return
         now = now or datetime.now()
         for key in list(self._pending_keys):
             row = self.paths.get(key)
-            if row is None or not row.settle(now):
+            if row is None or not row.settle(now, force_all):
                 self._pending_keys.discard(key)
 
     def _tally(self, category: str | None) -> None:
@@ -1075,7 +1137,7 @@ class FileActivity:
                 continue
             if category == "attrs" and "/" not in key:
                 continue  # an unresolved dentry basename: no orphan rows
-            key, via = split_companion(key)
+            key, via = self._split_companion(key, category)
             row = self.paths.get(key)
             if row is None:
                 row = self.paths[key] = PathActivity(key=key)
@@ -1116,6 +1178,26 @@ class FileActivity:
                 touched |= self._mark_descendants_deleted(row, event, segment)
         self._evict()
         return touched
+
+    def _split_companion(self, key: str, category: str | None) -> tuple[str, str]:
+        """``split_companion`` for an event, when ``key`` is a database's
+        companion: its database is a known row or looks like a database
+        (:func:`looks_like_database`). ``-wal`` / ``-shm`` writes always
+        fold (a WAL database writes only its ``-wal`` until a checkpoint);
+        a ``-journal`` and any companion's delete need that evidence, so a
+        plain ``trip-journal`` stays its own file with its own ``D``. A
+        name already a row of its own stays one.
+        """
+        base, via = split_companion(key)
+        if not via or key in self.paths:
+            return key, ""
+        if (
+            base in self.paths
+            or looks_like_database(base)
+            or (via in ("-wal", "-shm") and category != "delete")
+        ):
+            return base, via
+        return key, ""
 
     def _mark_moved(
         self, old: str, new: str, event: FileEvent, segment: int = 0
@@ -1257,10 +1339,6 @@ class FileActivity:
     def category_mode(self, category: str | None) -> str:
         if not category:
             return "always"
-        if category in COMPANION_DELETES:
-            # A -wal / -shm delete at the database's close: shown like the
-            # opens, so a row with only those is no activity by default.
-            category = "noise"
         return self.visibility.get(category, "always")
 
     def hide_reason(self, row: PathActivity, segment: int | None = None) -> str | None:
@@ -1275,9 +1353,11 @@ class FileActivity:
         if rule is not None:
             return rule.kind
         stats = row.stats(segment)
+        if stats is not None and stats.count == 0:
+            return "own-reads"  # only Sandroid's own reads: shown with N
         ops = stats.ops if stats is not None else row.ops
         if all(self.category_mode(c) == "verbose" for c in ops):
-            return "open-only"  # also a row with only Sandroid's own reads
+            return "open-only"
         return None
 
     def is_quiet(self, row: PathActivity) -> bool:
@@ -1318,6 +1398,7 @@ __all__ = [
     "app_relative",
     "auto_group_folders",
     "is_noise_path",
+    "looks_like_database",
     "machine_group_min",
     "machine_name",
     "own_read_candidate",
