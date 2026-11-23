@@ -110,6 +110,26 @@ class APKInstallController:
         """
         from sandroid.tui.modals import ConfirmModal
 
+        try:
+            from sandroid.services import get_spotlight_service
+
+            spotlight = get_spotlight_service()
+            current = spotlight.get_package_name()
+        except Exception:
+            spotlight, current = None, None
+        if spotlight is not None and current == package_name:
+            # Reinstalled the selected app (e.g. after a snapshot load without
+            # it): nothing to ask. Re-select it so the App lens re-reads its
+            # new uid and install time; the install ended its old process.
+            try:
+                spotlight.set_app(package_name, pid=None)
+                self._log_success(f"Reinstalled the spotlight app {package_name}")
+                if self._force_ui_refresh:
+                    self._force_ui_refresh()
+            except Exception:
+                pass
+            return
+
         def on_confirm(confirmed: bool) -> None:
             try:
                 if confirmed:

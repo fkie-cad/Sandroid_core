@@ -411,3 +411,33 @@ def test_screenshot_returns_none_when_nothing_is_captured(
     adb = _ShotAdb(console_writes=False)
     adb.send_adb_command = lambda command: ("", "error: no devices/emulators found")
     assert _emulator_service(adb, tmp_path, monkeypatch).take_screenshot("x") is None
+
+
+def test_reinstalling_the_spotlight_app_does_not_ask_to_select_it(monkeypatch):
+    """Installing an APK asked "Set <pkg> as spotlight app?" even when that
+    package already was the spotlight app (a reinstall after a snapshot load).
+    It is re-selected without a question, its old PID cleared.
+    """
+    from sandroid import services
+    from sandroid.services.spotlight_service import SpotlightService
+    from sandroid.tui.controllers.apk_install_controller import (
+        APKInstallController,
+    )
+
+    svc = SpotlightService()
+    svc.set_app("com.weather.Weather", pid=4242)
+    monkeypatch.setattr(services, "get_spotlight_service", lambda: svc)
+    pushed, said = [], []
+    ctl = APKInstallController(
+        log_success=said.append,
+        push_modal=lambda modal, cb: pushed.append(modal),
+    )
+
+    ctl._offer_spotlight_setup("com.weather.Weather")
+    assert pushed == []
+    assert svc.get_package_name() == "com.weather.Weather"
+    assert svc.get_pid() is None
+    assert said == ["Reinstalled the spotlight app com.weather.Weather"]
+
+    ctl._offer_spotlight_setup("org.other.app")  # another app: still asks
+    assert len(pushed) == 1
