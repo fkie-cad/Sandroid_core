@@ -508,6 +508,7 @@ def test_the_config_listener_writes_a_policy_line(monkeypatch):
     assert policy["data"]["changed"] == {"timeline.count_window_s": [5.0, 7.0]}
     assert policy["data"]["timeline"]["count_window_s"] == 7.0
     assert "mask_sensitive" not in policy["data"]["timeline"]
+    assert "fold_repeats" not in policy["data"]["timeline"]  # view only
     assert "helper_mode" in policy["data"]["tracking"]
     assert timeline.get_timeline()._policy.count_window_s == 7.0
 

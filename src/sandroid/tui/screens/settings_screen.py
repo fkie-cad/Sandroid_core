@@ -1027,6 +1027,19 @@ class SettingsScreen(ModalScreen[SandroidConfig | None]):
                         type=kind,
                         classes="setting-input",
                     )
+            yield Static("Timeline lens", classes="section-header")
+            with Horizontal(classes="setting-row"):
+                yield Label("Fold identical bursts:", classes="setting-label")
+                yield from self._switch_with_state(
+                    bool(getattr(timeline, "fold_repeats", True)),
+                    "setting-timeline--fold_repeats",
+                )
+            yield Static(
+                "[dim]Repeated identical file bursts show as one row (4 times "
+                "over 10 s); Enter opens it. View only: nothing recorded "
+                "changes.[/dim]",
+                classes="setting-help",
+            )
             yield Static("Masking", classes="section-header")
             with Horizontal(classes="setting-row"):
                 yield Label("Mask sensitive lines:", classes="setting-label")

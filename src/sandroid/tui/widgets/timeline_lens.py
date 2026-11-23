@@ -55,6 +55,8 @@ with the same kind and folder counts, or identical plain file rows -- fold
 into one row that says how often and over how long (``file · org.x · 3
 changes (1 create, 1 modify, 1 rename) in glean_data · 4 times over 11 s``);
 Enter opens it into its bursts (Enter on one opens that burst on its own).
+``timeline.fold_repeats`` (Settings, Timeline tab; default on) turns this
+repeat fold off; a save applies it to the open lens.
 ``z`` (or a click on a section's header row) folds the section
 around the cursor into one row (``Section 3 'Login' · 2:14 · 412 lines (12
 taps, 300 files, 80 requests)``). Filters apply before folding; the rows, the
@@ -234,6 +236,16 @@ def should_mask_ui() -> bool:
         return bool(mod.should_mask("ui"))
     except Exception:
         return False
+
+
+def fold_repeats_setting() -> bool:
+    """``timeline.fold_repeats`` (on when the config is unavailable)."""
+    try:
+        from sandroid.config import get_config
+
+        return bool(getattr(get_config().timeline, "fold_repeats", True))
+    except Exception:
+        return True
 
 
 def mask_line(line: dict) -> dict:
@@ -1261,6 +1273,8 @@ class TimelineLens(Vertical):
         #: Opened bursts and repeats (their head seq), folded sections.
         self._open_bursts: set[int] = set()
         self._open_repeats: set[int] = set()
+        #: ``timeline.fold_repeats``: identical bursts fold into one row.
+        self._fold_repeats_on = fold_repeats_setting()
         self._folded_sections: set[int] = set()
         self._hidden_types: set[str] = set()
         self._type_counts: dict[str, int] = {}
@@ -1334,6 +1348,34 @@ class TimelineLens(Vertical):
             self.app.theme_changed_signal.subscribe(self, self._repaint_for_theme)
         except Exception:
             pass
+        try:
+            from sandroid.config import add_update_listener
+
+            add_update_listener(self._on_config_update)
+        except Exception:
+            logger.debug("Timeline lens: no config listener", exc_info=True)
+
+    def on_unmount(self) -> None:
+        try:
+            from sandroid.config import remove_update_listener
+
+            remove_update_listener(self._on_config_update)
+        except Exception:
+            pass
+
+    def _on_config_update(self, keys: frozenset[str]) -> None:
+        """A config save (any thread): apply ``timeline.fold_repeats``."""
+        if "timeline.fold_repeats" in keys:
+            self._ui.post(self.set_fold_repeats, fold_repeats_setting())
+
+    def set_fold_repeats(self, on: bool) -> None:
+        """Fold identical consecutive bursts into one row, or show each."""
+        on = bool(on)
+        if on == self._fold_repeats_on:
+            return
+        self._fold_repeats_on = on
+        self._open_repeats.clear()
+        self._refilter()
 
     def _repaint_for_theme(self, _theme: Any = None) -> None:
         """A theme switch: rebuild the styles from the new lens palette."""
@@ -2148,6 +2190,8 @@ class TimelineLens(Vertical):
         repeat: its members' key. ``full=False`` leaves a burst's counts out
         (a cheap first test).
         """
+        if not self._fold_repeats_on:
+            return None
         rows = self._rows
         if v >= 0:
             row = rows[v]

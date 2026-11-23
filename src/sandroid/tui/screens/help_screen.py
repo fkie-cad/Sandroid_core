@@ -207,6 +207,7 @@ _LENS_EXTRA_ROWS: dict[str, list[tuple[str, str, tuple[str, ...]]]] = {
         # No raw key (as Network / Files): the lens handles Esc first, then
         # the global Esc applies; no "overrides global" note to cut the row.
         ("Esc", "Close / or the type bar; clear the filter; show hidden types", ()),
+        ("Settings", "Timeline tab: fold identical bursts on / off", ()),
     ],
     "Timeline lens › t type bar": [
         ("Esc", "Back to the list", ("escape",)),

@@ -1345,6 +1345,13 @@ class TimelineConfig(BaseModel):
             "Inspector, exports and reports"
         ),
     )
+    fold_repeats: bool = Field(
+        default=True,
+        description=(
+            "Timeline lens: fold identical consecutive file bursts into one "
+            "row ('4 times over 10 s'); view only, nothing recorded changes"
+        ),
+    )
 
     @field_validator("sources")
     @classmethod

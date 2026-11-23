@@ -1304,6 +1304,9 @@ async def test_settings_timeline_tab_stages_whole_values_and_two_part_keys(
         screen.query_one("#setting-timeline--count_window_s", Input).value = "7.5"
         screen.query_one("#setting-timeline--mask_sensitive", Switch).value = True
         screen.query_one("#setting-ai--mask_sensitive", Switch).value = True
+        fold = screen.query_one("#setting-timeline--fold_repeats", Switch)
+        assert fold.value is True  # default on
+        fold.value = False
         screen.query_one("#setting-tracking--settle_max_ms", Input).value = "3000"
         screen.query_one("#setting-tracking--shot_after_tap", Switch).value = True
         screen.query_one("#setting-tracking--helper_mode", Select).value = "invisible"
@@ -1317,6 +1320,7 @@ async def test_settings_timeline_tab_stages_whole_values_and_two_part_keys(
         assert pending["timeline.count_window_s"] == 7.5
         assert pending["timeline.mask_sensitive"] is True
         assert pending["ai.mask_sensitive"] is True
+        assert pending["timeline.fold_repeats"] is False
         assert pending["tracking.settle_max_ms"] == 3000
         assert pending["tracking.shot_after_tap"] is True
         assert pending["tracking.helper_mode"] == "invisible"
@@ -2105,6 +2109,35 @@ def _glean_burst(seq: int, t: float, pkg: str = "org.mozilla.firefox") -> list:
         )
         for k, kind in enumerate(("create", "modify", "rename"))
     ]
+
+
+async def test_fold_repeats_setting_turns_the_repeat_fold_off_and_on(
+    install_fakes, monkeypatch
+) -> None:
+    """``timeline.fold_repeats`` (Settings, default on): off, each identical
+    burst is its own row again; a config save applies it to the open lens.
+    """
+    import sandroid.config as config_mod
+    from sandroid.config.schema import SandroidConfig
+
+    monkeypatch.setattr(config_mod, "_config_instance", SandroidConfig())
+    assert config_mod.get_config().timeline.fold_repeats is True
+    t0 = NOW - 900
+    lines = []
+    for k in range(4):
+        lines += _glean_burst(1 + 3 * k, t0 + 3 * k)
+    install_fakes(lines)
+    app = _LensHarness()
+    async with app.run_test(size=(170, 30)) as pilot:
+        lens = await _loaded_lens(pilot, app)
+        assert len(lens.display_rows) == 1
+        assert "· 4 times over" in _row_text(lens, 0)
+        config_mod.update_config({"timeline.fold_repeats": False}, persist=False)
+        await until(pilot, lambda: len(lens.display_rows) == 4)
+        assert "times over" not in _row_text(lens, 0)
+        assert len(lens.visible_rows) == 12  # rows and filters are untouched
+        config_mod.update_config({"timeline.fold_repeats": True}, persist=False)
+        await until(pilot, lambda: len(lens.display_rows) == 1)
 
 
 async def test_identical_bursts_fold_into_one_row_that_opens_and_grows_live(

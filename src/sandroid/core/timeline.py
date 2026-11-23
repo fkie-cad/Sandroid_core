@@ -323,7 +323,9 @@ def file_kind(op: str) -> tuple[str, str, bool]:
 
 
 def _policy_sections() -> tuple[dict, dict]:
-    """``(timeline minus mask_sensitive, tracking)`` of the live config."""
+    """``(timeline minus its view-only keys, tracking)`` of the live config
+    (``mask_sensitive`` and ``fold_repeats`` change no recorded line).
+    """
     try:
         from sandroid.config import get_config
 
@@ -337,6 +339,7 @@ def _policy_sections() -> tuple[dict, dict]:
         tl = TimelineConfig().model_dump(mode="json")
         tr = TrackingConfig().model_dump(mode="json")
     tl.pop("mask_sensitive", None)
+    tl.pop("fold_repeats", None)
     return tl, tr
 
 
