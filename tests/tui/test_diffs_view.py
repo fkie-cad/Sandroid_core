@@ -555,6 +555,31 @@ async def test_new_run_after_play_lands_in_runs_lens_and_is_selected() -> None:
 
 
 @pytest.mark.asyncio
+async def test_run_saved_while_a_modal_is_open_still_reaches_the_runs_lens() -> None:
+    """A Rewind saves its row while Review is on top: the run must still be
+    reloaded (E2E: the Inspector kept the pre-Rewind record).
+    """
+    from textual.screen import ModalScreen
+
+    app = _sandroid_app()
+    async with app.run_test(size=(160, 45)) as pilot:
+        ms, view, _ids = await _boot_runs_lens(pilot, app, ["Run A"])
+        app.push_screen(ModalScreen())
+        await settle(pilot)
+        assert app.screen is not ms
+
+        new_id = "20260201_100000_ffffff"
+        _save(new_id, label="Run B", device_name=view._current_device_name())
+        app._notify_diffs_new_run(new_id)
+        await until(pilot, lambda: view._selected_run_id == new_id)
+        await until(
+            pilot,
+            lambda: view._detail_record is not None
+            and view._detail_record.run_id == new_id,
+        )
+
+
+@pytest.mark.asyncio
 async def test_table_refresh_keeps_a_pending_cursor_move() -> None:
     """Facts arriving between a cursor move and its RowHighlighted event must
     not snap the cursor back to the previous selection.

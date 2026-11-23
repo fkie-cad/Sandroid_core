@@ -2719,9 +2719,10 @@ class SandroidTUI(App):
         Always safe to call even if the Runs lens isn't showing right now —
         DiffsView keeps its own selection/unread state; the gated
         auto-select-vs-unread-marker logic lives entirely in
-        DiffsView.on_new_run, not here.
+        DiffsView.on_new_run, not here. A Rewind saves while Review (a modal)
+        is on top, so the MainScreen is looked up in the whole stack.
         """
-        ms = self._get_main_screen()
+        ms = self._main_screen_in_stack()
         if ms is None:
             return
         try:
