@@ -273,10 +273,18 @@ def build_needles(markers: Iterable[Marker]) -> NeedleSet:
     return NeedleSet(needles)
 
 
+#: Stands for one byte of a snippet that is not printable text (a control
+#: byte, a byte that is not UTF-8): the lenses draw it as a dim dot, like a
+#: hex dump's text column. Older records also hold it (``decode("replace")``).
+NONPRINT = "\ufffd"
+
+
 def snippet(data: bytes | str, hit: MarkerHit, width: int = 32) -> tuple[str, str, str]:
     """Return printable ``(before, match, after)`` text around a hit.
 
-    Non-printable bytes are shown as spaces so binary files stay readable.
+    Each byte that is not printable text becomes one :data:`NONPRINT`
+    (tabs and line breaks a space), so binary bodies (protobuf) keep their
+    shape and the match keeps its length.
     """
     if isinstance(data, str):
         data = data.encode("utf-8", "surrogatepass")
@@ -719,5 +727,14 @@ def _boost_groups(hits: list[MarkerHit], markers: Sequence[Marker]) -> list[Mark
 
 
 def _printable(chunk: bytes) -> str:
-    text = chunk.decode("utf-8", "replace")
-    return "".join(ch if ch.isprintable() else " " for ch in text)
+    # surrogateescape: one stand-in per undecodable byte ("replace" folds a
+    # broken sequence into one).
+    text = chunk.decode("utf-8", "surrogateescape")
+    return "".join(
+        " "
+        if ch in "\t\n\r"
+        else NONPRINT
+        if "\udc80" <= ch <= "\udcff" or not ch.isprintable()
+        else ch
+        for ch in text
+    )

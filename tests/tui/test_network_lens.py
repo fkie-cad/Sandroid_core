@@ -1895,6 +1895,36 @@ async def test_identity_tab_lists_each_hit_in_words(flow_dir, monkeypatch):
         assert [name for name, _ in plain.tabs] == ["Summary", "Request", "Response"]
 
 
+def test_snippet_bytes_that_are_not_text_are_dim_dots():
+    """A protobuf body drew replacement characters: each byte that is not
+    text is a dim dot (old records' U+FFFD too), the match highlight covers
+    exactly the matched characters.
+    """
+    from rich.style import Style
+
+    from sandroid.core.privacy_markers import NONPRINT
+
+    snippet = (f"6201{NONPRINT}{NONPRINT}Telekom\x07de", "Telekom 2ca6f36f",
+               f"({NONPRINT}0{NONPRINT}\ufffd")  # fmt: skip
+
+    def st(span):
+        style = span.style
+        return style if isinstance(style, Style) else Style.parse(str(style))
+
+    text = np_mod.snippet_text(snippet)
+    assert text.plain == "6201..Telekom.deTelekom 2ca6f36f(.0.."
+    assert "\ufffd" not in text.plain
+    marked = [s for s in text.spans if st(s).bgcolor]
+    assert len(marked) == 1
+    assert text.plain[marked[0].start : marked[0].end] == "Telekom 2ca6f36f"
+    dots = [text.plain[s.start : s.end] for s in text.spans if st(s).dim]
+    assert dots == ["..", ".", ".", ".."]
+    # A binary match keeps its length and its highlight.
+    text = np_mod.snippet_text(("a=", NONPRINT * 4, ""))
+    marked = [s for s in text.spans if st(s).bgcolor]
+    assert text.plain[marked[0].start : marked[0].end] == "...."
+
+
 async def test_hits_found_later_mark_rows_already_drawn(flow_dir, monkeypatch):
     import privacy_fakes
     from privacy_fakes import flow_hit

@@ -2058,11 +2058,16 @@ class IdentityLens(Vertical):
             extras.append("received")
         if extras:
             text.append(", " + ", ".join(extras), c.muted)
-        before, match, after = (tuple(hit.snippet) + ("", "", ""))[:3]
+        from .network_panel import append_snippet
+
         text.append("\n    ")
-        text.append(_oneline(before), c.dim)
-        text.append(_oneline(match), f"bold {c.accent_text} on {c.warn}")
-        text.append(_oneline(after), c.dim)
+        append_snippet(
+            text,
+            hit.snippet,
+            context=c.dim,
+            match=f"bold {c.accent_text} on {c.warn}",
+            unreadable=f"dim {c.dim}",
+        )
 
     def _value_sections(self, row: LensRow) -> list[tuple[str, Any]]:
         c = lens_palette()

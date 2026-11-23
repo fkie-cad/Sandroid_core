@@ -611,6 +611,26 @@ async def test_found_tab_names_the_sending_app(fakes) -> None:
         assert lens.selected_hit().source["app"] == PKG
 
 
+async def test_found_tab_draws_binary_snippets_readably(fakes) -> None:
+    from dataclasses import replace
+
+    hit = replace(
+        _hit("gaid", host="phonedeviceverification-pa.googleapis.com", t=1),
+        snippet=('6201\ufffd\ufffdTelekom"', "3b9f00aa", "( 0\ufffd\ufffd"),
+    )
+    fakes.privacy.records = [hit]
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        lens = await _open_lens(app, pilot)
+        lens.select_value("gaid")
+        content = lens.content_for(lens.selected_row())
+        text = content.tabs[0][1][0][1]
+        assert '6201..Telekom"3b9f00aa( 0..' in text.plain
+        assert "\ufffd" not in text.plain
+        marked = [s for s in text.spans if " on " in str(s.style)]
+        assert [text.plain[s.start : s.end] for s in marked] == ["3b9f00aa"]
+
+
 async def test_columns_widen_when_a_live_hit_arrives(fakes) -> None:
     # The table is first built with every Found cell "not seen": a later,
     # longer word must widen the column, not be cut to "sent and".

@@ -216,10 +216,28 @@ def test_no_false_positive_on_unrelated_traffic():
 
 
 def test_snippet_marks_the_match_and_hides_binary():
+    from sandroid.core.privacy_markers import NONPRINT
+
     needles = build_needles([Marker("ad_id", AD_ID, kind="uuid")])
     data = b"\x00\x01gaid=" + AD_ID.encode() + b"&x=1"
     before, match, after = snippet(data, needles.scan(data)[0], width=8)
-    assert (before, match, after) == ("  gaid=", AD_ID, "&x=1")  # no glyphs
+    # One stand-in per byte that is not text (the lenses draw a dim dot).
+    assert (before, match, after) == (NONPRINT * 2 + "gaid=", AD_ID, "&x=1")
+
+
+def test_snippet_keeps_the_shape_of_binary_bodies():
+    """A protobuf body showed replacement characters and spaces: every byte
+    that is not text is one stand-in (a broken UTF-8 sequence too), tabs
+    and line breaks a space, real text (also UTF-8) stays.
+    """
+    from sandroid.core.privacy_markers import NONPRINT
+
+    needles = build_needles([Marker("ad_id", AD_ID, kind="uuid")])
+    data = b"\x0a\x8c\xff\xe2\x82 T\xc3\xa9l\t" + AD_ID.encode() + b"\r\n\x08("
+    before, match, after = snippet(data, needles.scan(data)[0], width=16)
+    assert before == " " + NONPRINT * 4 + " T\u00e9l "
+    assert match == AD_ID
+    assert after == "  " + NONPRINT + "("
 
 
 def test_scan_is_fast_enough_for_flow_bodies():

@@ -1082,3 +1082,22 @@ async def test_auto_pulled_unstarred_files_show_their_versions(tmp_path, monkeyp
         assert "Diff  v2" in versions
         assert "Profile values in v2: 1 value" in versions
         assert "Watch (" not in _sections_text(tabs["Content"], 80)
+
+
+def test_privacy_needles_skip_binary_matches(monkeypatch):
+    """A match of bytes that are not text (a binary UUID) is drawn as dim
+    dots in the lenses; the file view does not search for it.
+    """
+    from types import SimpleNamespace
+
+    from sandroid.core.privacy_markers import NONPRINT
+
+    hits = [
+        SimpleNamespace(snippet=("a", "jane.canary@example.org", "b")),
+        SimpleNamespace(snippet=("a", NONPRINT * 16, "b")),
+        SimpleNamespace(snippet=("a", "ab", "b")),
+    ]
+    monkeypatch.setattr(fins, "privacy_hits", lambda path, version=None: hits)
+    assert fins._privacy_needles("/data/data/x/f.db", "v1") == [
+        "jane.canary@example.org"
+    ]

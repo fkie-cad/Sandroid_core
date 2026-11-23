@@ -991,8 +991,56 @@ def tags_plain(tags: Any) -> str:
     return ", ".join(str(t.tag or t.label) for t in _distinct_tags(tags))
 
 
-def _clean(text: str) -> str:
-    return "".join(ch if ch.isprintable() else " " for ch in str(text or ""))
+#: How a snippet byte that is not printable text is drawn (dimmed).
+UNREADABLE_BYTE = "."
+
+
+def _snippet_runs(part: str) -> list[tuple[str, bool]]:
+    """``[(text, unreadable)]`` runs of one snippet part.
+
+    :data:`~sandroid.core.privacy_markers.NONPRINT` (a byte that is not
+    text) and other non-printable characters become one
+    :data:`UNREADABLE_BYTE` each; tabs and line breaks a space.
+    """
+    from sandroid.core.privacy_markers import NONPRINT
+
+    runs: list[tuple[str, bool]] = []
+    for ch in str(part or ""):
+        if ch in "\t\n\r":
+            ch, bad = " ", False
+        elif ch == NONPRINT or not ch.isprintable():
+            ch, bad = UNREADABLE_BYTE, True
+        else:
+            bad = False
+        if runs and runs[-1][1] == bad:
+            runs[-1] = (runs[-1][0] + ch, bad)
+        else:
+            runs.append((ch, bad))
+    return runs
+
+
+def append_snippet(
+    out: Text,
+    snippet: Any,
+    *,
+    context: str | Style,
+    match: str | Style,
+    unreadable: str | Style,
+) -> Text:
+    """Append ``(before, match, after)`` to ``out``: the context in
+    ``context``, bytes that are not text as dim dots (``unreadable``) and
+    the match in ``match`` (its dots too, so the highlight covers exactly
+    the matched bytes). Shared by the Network and Identity lenses.
+    """
+    parts = (list(snippet or ()) + ["", "", ""])[:3]
+    for index, part in enumerate(parts):
+        is_match = index == 1
+        for run, bad in _snippet_runs(part):
+            if is_match:
+                out.append(run, style=match)
+            else:
+                out.append(run, style=unreadable if bad else context)
+    return out
 
 
 def snippet_text(snippet: Any) -> Text:
@@ -1000,12 +1048,13 @@ def snippet_text(snippet: Any) -> Text:
     from sandroid.tui.themes import lens_palette
 
     pal = lens_palette()
-    before, match, after = (list(snippet or ()) + ["", "", ""])[:3]
-    text = Text(overflow="fold")
-    text.append(_clean(before), style=pal.dim)
-    text.append(_clean(match), style=Style(color=pal.bg, bgcolor=pal.warn, bold=True))
-    text.append(_clean(after), style=pal.dim)
-    return text
+    return append_snippet(
+        Text(overflow="fold"),
+        snippet,
+        context=pal.dim,
+        match=Style(color=pal.bg, bgcolor=pal.warn, bold=True),
+        unreadable=Style(color=pal.dim, dim=True),
+    )
 
 
 def _hit_order(hit: Any) -> tuple:

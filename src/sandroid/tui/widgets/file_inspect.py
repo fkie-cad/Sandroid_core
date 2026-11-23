@@ -1759,11 +1759,15 @@ def privacy_tags(path: str) -> list:
 
 
 def _privacy_needles(path: str, version: str) -> list[str]:
-    """The text found for each hit of the version (3+ printable chars)."""
+    """The text found for each hit of the version (3+ printable chars; a
+    binary match, holding bytes that are not text, is not searched for).
+    """
+    from sandroid.core.privacy_markers import NONPRINT
+
     out = []
     for hit in privacy_hits(path, version):
         match = str((hit.snippet or ("", "", ""))[1] or "")
-        if len(match) >= 3 and match.isprintable():
+        if len(match) >= 3 and match.isprintable() and NONPRINT not in match:
             out.append(match)
     return list(dict.fromkeys(out))
 
