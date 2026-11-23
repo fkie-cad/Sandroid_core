@@ -590,7 +590,7 @@ folder Sandroid cannot write to, they are read as they are.
    restart = "ask"
 
    # Privacy scan: auto (default) scans flows and files as they come; manual
-   # scans nothing live -- C (Scan now) in the Identity lens scans the
+   # scans nothing live -- N (Scan now) in the Identity lens scans the
    # session's flows, kept versions and the app's data folders, and A turns
    # auto scan on or off (saved here). Your own quick looks (v, the AI's)
    # are scanned in both modes.

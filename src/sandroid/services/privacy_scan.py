@@ -1360,7 +1360,7 @@ class PrivacyScanService:
         )
 
     def rescan(self, serial: str | None = None, package: str | None = None) -> bool:
-        """Scan now (the Identity lens's ``C``, for manual mode): the retro
+        """Scan now (the Identity lens's ``N``, for manual mode): the retro
         pass over the session's flows and kept versions not yet scanned for
         the active markers, plus an app-data sweep of ``package`` (default:
         the Spotlight app) on ``serial`` (default: the adb target).

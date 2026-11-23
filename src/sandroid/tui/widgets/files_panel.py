@@ -2689,8 +2689,26 @@ class FilesPanel(Widget):
     # -- drawing ------------------------------------------------------------------
 
     def _tick(self) -> None:
-        if self._dirty and is_shown(self):
+        if not is_shown(self):
+            return
+        queued = self._privacy_queued()
+        changed = queued != getattr(self, "_queued_seen", 0)
+        self._queued_seen = queued
+        if self._dirty:
             self.refresh_rows(incremental=True)
+        elif changed:
+            # "identity: N queued" changes without a row change (a probe
+            # without hits marks nothing dirty).
+            self._update_caption()
+
+    @staticmethod
+    def _privacy_queued() -> int:
+        """Files waiting for a privacy probe (cheap; 0 without the service)."""
+        service = privacy_service()
+        try:
+            return int(service.pending_files()) if service is not None else 0
+        except Exception:
+            return 0
 
     def on_resize(self, _event) -> None:
         self._dirty = True

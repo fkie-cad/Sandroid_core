@@ -352,3 +352,31 @@ async def test_reveal_of_a_quick_look_hit_selects_no_version(monkeypatch, scan) 
         await until(pilot, lambda: AAID in _keys(panel))
         assert panel.reveal(AAID, version="quicklook:0123456789ab")
         assert file_inspect.state_for(AAID).selected is None
+
+
+async def test_queued_caption_follows_the_queue_without_row_changes(
+    monkeypatch, scan
+) -> None:
+    """A probe without hits marks no row dirty: the tick still redraws the
+    "identity: N queued" words once the queue count changes.
+    """
+    fake = privacy_fakes.install(monkeypatch, [], active=True)
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        calls: list[int] = []
+        real = panel._update_caption
+        monkeypatch.setattr(
+            panel, "_update_caption", lambda: (calls.append(1), real())[1]
+        )
+        await settle(pilot)
+        panel._dirty = False
+        fake.pending = 1
+        panel._tick()
+        assert calls, "the queue grew: the caption is redrawn"
+        calls.clear()
+        panel._tick()
+        assert not calls  # unchanged count: no redraw
+        fake.pending = 0
+        panel._tick()
+        assert calls  # the queue drained: redrawn again
