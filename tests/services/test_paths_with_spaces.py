@@ -144,3 +144,27 @@ def test_changed_files_report_full_names():
     assert f"{WEBVIEW}/Web Data" in changed
     assert f"{WEBVIEW}/Session Storage/LOCK" in changed
     assert f"{WEBVIEW}/Web" not in changed
+
+
+def test_pull_logging_stays_out_of_the_log_bar(tmp_path, caplog):
+    """A recording pulls every changed file: one INFO line per file filled
+    the log bar (236 in five minutes of com.weather.Weather), and every
+    SharedPreferences ``.bak`` that vanished before its pull was a WARNING.
+    """
+    import logging
+
+    class _GoneAdb(_RecordingAdb):
+        def send_adb_command(self, command: str) -> tuple[str, str]:
+            argv = shlex.split(command)
+            if argv[1].endswith(".bak"):
+                return "", f"adb: error: failed to stat remote object '{argv[1]}': "
+            return super().send_adb_command(command)
+
+    svc = FileExtractionService(adb=_GoneAdb())
+    prefs = "/data/data/com.weather.Weather/shared_prefs/TWC_PREFS_V5.xml"
+    with caplog.at_level(logging.DEBUG):
+        assert svc.pull_file(prefs, str(tmp_path / "a.xml")).success
+        assert not svc.pull_file(f"{prefs}.bak", str(tmp_path / "a.bak")).success
+
+    loud = [r for r in caplog.records if r.levelno >= logging.INFO]
+    assert loud == [], [r.getMessage() for r in loud]

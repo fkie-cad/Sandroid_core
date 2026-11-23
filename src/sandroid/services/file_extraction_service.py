@@ -224,7 +224,12 @@ class FileExtractionService:
         local_dir.mkdir(parents=True, exist_ok=True)
 
         adb = self._get_adb()
-        output, error = adb.send_adb_command(pull_command(remote_path, local_path))
+        from sandroid.core.adb_utils import quiet_adb_warnings
+
+        # _detect_pull_error below says what went wrong, at the right level:
+        # no second, raw "ADB command warning" for the same pull.
+        with quiet_adb_warnings():
+            output, error = adb.send_adb_command(pull_command(remote_path, local_path))
 
         # Check for common errors in combined output
         combined = str(output) + str(error)
@@ -248,7 +253,10 @@ class FileExtractionService:
                 error="File not created after pull",
             )
 
-        self._logger.info(f"Pulled {remote_path} to {local_path}")
+        # Per file only in the log file: a recording pulls every changed file
+        # (236 in five minutes of one app) and each line filled the log bar.
+        # The batch callers log their own summary.
+        self._logger.debug(f"Pulled {remote_path} to {local_path}")
 
         # Compute hash if requested
         hash_value = None
@@ -535,8 +543,12 @@ class FileExtractionService:
             # A missing SQLite companion is normal (WAL mode has no -journal,
             # a checkpointed db no -wal): pulled best-effort, never a warning.
             # Nor a file the caller expects may be missing (inside
-            # quiet_adb_warnings: a Rewind's Before of a new file).
-            companion = remote_path.endswith(("-wal", "-journal", "-shm"))
+            # quiet_adb_warnings: a Rewind's Before of a new file), nor a
+            # vanished temp file of an atomic write (SharedPreferences
+            # renames <name>.xml.bak away right after the commit).
+            companion = remote_path.endswith(
+                ("-wal", "-journal", "-shm", ".bak", ".tmp")
+            )
             expected = companion or adb_warnings_quiet()
             log = (
                 self._logger.debug
