@@ -349,8 +349,16 @@ class KindSpec:
 #: The emulator's radio reports the SIM operator name of the carrier its
 #: MCC/MNC resolves to (``gsm.sim.operator.alpha``), not the SIM's own.
 EMULATOR_SIM_OPERATOR = "the emulator takes the SIM operator name from its carrier"
-#: Appended when the network operator name carries the value.
-NETWORK_OPERATOR_CARRIES = "the network operator name carries it"
+#: The reason of a SIM operator name the device shows as its network
+#: operator name (``gsm.operator.alpha``, set by the SIM launch hook,
+#: :mod:`identity_sim`): verified there; only the SIM card's own name
+#: (``gsm.sim.operator.alpha``) stays hook only.
+NETWORK_OPERATOR_VERIFIED = (
+    "as the network operator name; the SIM card's own name is "
+    "hook only, the emulator takes it from its carrier"
+)
+#: How the launch hook sets it (the Value tab's mechanism).
+NETWORK_OPERATOR_MECHANISM = "set when the emulator starts (its network operator name)"
 #: How SIM values reach an emulator (:mod:`identity_sim`).
 SIM_MECHANISM = "set when the emulator starts (its SIM card profile)"
 PHONE_MECHANISM = (
@@ -4294,17 +4302,23 @@ class IdentityService:
                 info.provider = info.mechanism = "hook"
                 continue
             if spec.emulator_hook_only and state.emulator:
-                # Not natively settable here: hook-only, not a failure.
-                info.status, info.reason = "hook-only", spec.emulator_hook_only
-                info.provider = info.mechanism = "hook"
-                info.current = self._current(vs.kind, state, "", mem, vid)[0]
                 network = state.props.get("gsm.operator.alpha", "")
                 if (
                     vs.kind == "sim_operator"
                     and network
                     and network == identity_sim.operator_name(info.rendered)
                 ):
-                    info.reason += f", {NETWORK_OPERATOR_CARRIES}"
+                    # The launch hook made it the network operator name, which
+                    # apps read (and send): verified there, honestly so.
+                    info.status, info.reason = "verified", NETWORK_OPERATOR_VERIFIED
+                    info.provider = "native"
+                    info.mechanism = NETWORK_OPERATOR_MECHANISM
+                    info.current = network
+                    continue
+                # Not natively settable here: hook-only, not a failure.
+                info.status, info.reason = "hook-only", spec.emulator_hook_only
+                info.provider = info.mechanism = "hook"
+                info.current = self._current(vs.kind, state, "", mem, vid)[0]
                 continue
             if state.emulator and spec.emulator_mechanism:
                 # Before the root check: the SIM is set when the emulator

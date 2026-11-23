@@ -2440,12 +2440,29 @@ def test_real_phones_parse_no_sim_and_the_script_checks_for_an_emulator():
     assert not state.sim_read
 
 
-def test_network_operator_name_carrying_the_sim_operator_is_noted(service, device):
+def test_network_operator_name_carrying_the_sim_operator_is_verified(service, device):
+    """The SIM launch hook sets the network operator name to the profile's
+    value, which apps read and send: "hook only" contradicted the privacy
+    scan's hits. Verified there, the SIM card's own name noted as hook only.
+    """
     device.props["gsm.operator.alpha"] = "Telekom 3f9a1c07"
     plan = service.plan(SERIAL, "com.example.app")
     info = plan.infos["sim_operator"]
-    assert info.status == "hook-only"
-    assert info.reason.endswith(ident.NETWORK_OPERATOR_CARRIES)
+    assert info.status == "verified"
+    assert info.reason == ident.NETWORK_OPERATOR_VERIFIED
+    assert "network operator name" in info.reason
+    assert "SIM card's own name is hook only" in info.reason
+    assert info.current == "Telekom 3f9a1c07"
+    assert info.provider == "native"
+    assert info.mechanism == ident.NETWORK_OPERATOR_MECHANISM
+    # Other hook-only kinds keep their status and reason.
+    assert plan.infos["imei"].status == "hook-only"
+    assert plan.infos["imei"].reason == "the emulator's modem reports a fixed IMEI"
+    # Another network operator name: still hook only (the SIM card's name).
+    device.props["gsm.operator.alpha"] = "T-Mobile"
+    info = service.plan(SERIAL, "com.example.app").infos["sim_operator"]
+    assert (info.status, info.reason) == ("hook-only", ident.EMULATOR_SIM_OPERATOR)
+    assert info.current == "T-Mobile"
 
 
 def test_imei_says_why_it_is_hook_only(service, device):
