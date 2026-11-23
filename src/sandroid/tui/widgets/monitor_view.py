@@ -492,10 +492,103 @@ class FileChange:
     members: set[str] = field(default_factory=set)
     #: The change ended with the file deleted.
     deleted: bool = False
+    #: Events per category (``create``, ``modify``, ``rename``, ``delete``).
+    ops: dict[str, int] = field(default_factory=dict)
+    #: The name the file was renamed from (a rename onto it in this change).
+    renamed_from: str | None = None
+    #: Where the file went (it was renamed away in this change).
+    moved_to: str | None = None
+    #: The deleted directory that took the file with it (``deleted`` by a
+    #: directory delete, not the file's own).
+    folder: str | None = None
 
     @property
     def seconds(self) -> float:
         return (self.end - self.start).total_seconds()
+
+    @property
+    def content_writes(self) -> int:
+        """Creates and writes (the file's and its ``-wal``/``-journal``'s)."""
+        return self.ops.get("create", 0) + self.ops.get("modify", 0)
+
+    def note(self, event: FileEvent) -> None:
+        """Record what ``event`` did (its category, rename, folder delete)."""
+        cat = event.category or "other"
+        self.ops[cat] = self.ops.get(cat, 0) + 1
+        if event.source == "renamed":
+            self.moved_to = event.other
+        elif cat == "rename" and event.other and not event.via:
+            self.renamed_from = event.other
+            self.moved_to = None
+        if cat == "delete" and not event.via:
+            self.folder = event.other if event.source == "parent" else None
+        elif not event.via:
+            self.folder = None
+
+
+#: Ops keys of a companion's delete (``-wal``, ``-journal``, ``-shm``):
+#: SQLite deletes them when it closes the database, which stays. They are
+#: no ``D`` of the database and no change of it.
+COMPANION_DELETES = ("delete-wal", "delete-journal", "delete-shm")
+
+
+def stats_category(event: FileEvent) -> str:
+    """The ops key ``event`` counts under: its category, except a
+    companion's delete (``delete-wal`` ...: never the database's ``D``).
+    """
+    cat = event.category or "other"
+    if cat == "delete" and event.via:
+        return f"delete{event.via}"
+    return cat
+
+
+#: Sandroid's own reads (``ai.device_files``: the AI tool reads, the lens's
+#: own pulls and checks) are decided against their read windows for this
+#: long after the event; until then a window noted later still claims it.
+OWN_READ_SETTLE_S = 120.0
+#: Own-read candidates kept unsettled per file (the oldest settle early).
+OWN_READ_PENDING_MAX = 500
+
+_DEVICE_FILES: list = []
+
+
+def _device_files():
+    """``sandroid.ai.device_files`` (imported on first use; None if not)."""
+    if not _DEVICE_FILES:
+        try:
+            from sandroid.ai import device_files
+        except Exception:
+            device_files = None
+        _DEVICE_FILES.append(device_files)
+    return _DEVICE_FILES[0]
+
+
+def own_read_candidate(event: FileEvent) -> bool:
+    """An open/read (noise) by one of Sandroid's own read commands
+    (``OWN_READ_PROCESSES``): ours only inside one of its read windows.
+    """
+    if event.category != "noise" or not event.process:
+        return False
+    files = _device_files()
+    return files is not None and bool(files.is_own_read_process(event.process))
+
+
+def own_read_windows(key: str) -> list[tuple[float, float]]:
+    """The read windows (host epoch, with slack) Sandroid noted on ``key``
+    on the recorded device; ``[]`` fast when it read nothing there.
+    """
+    files = _device_files()
+    if files is None or not files.has_tool_reads(key):
+        return []
+    try:
+        return files.tool_read_windows(key, serial=files.recorded_serial_cached())
+    except Exception:
+        return []
+
+
+def _within(when: datetime, windows: list[tuple[float, float]]) -> bool:
+    t = when.timestamp()
+    return any(lo <= t <= hi for lo, hi in windows)
 
 
 @dataclass
@@ -523,7 +616,7 @@ class SegmentStats:
         if change is not None and change is not self.last_change:
             self.changes += 1
             self.last_change = change
-        cat = event.category or "other"
+        cat = stats_category(event)
         self.ops[cat] = self.ops.get(cat, 0) + 1
         if self.first is None or event.when < self.first:
             self.first = event.when
@@ -533,13 +626,26 @@ class SegmentStats:
 
 @dataclass
 class PathActivity:
-    """Everything the monitor reported for one file, collapsed."""
+    """Everything the monitor reported for one file, collapsed.
+
+    ``count``, ``ops``, ``first``, ``last`` and :meth:`stats` leave out
+    Sandroid's own reads (an open by ``OWN_READ_PROCESSES`` inside a read
+    window noted with ``ai.device_files.note_tool_read``). Such an open is
+    held in ``own_pending`` and decided when it is shown, so a window noted
+    after the event (a read is noted when it ends) still claims it; after
+    :data:`OWN_READ_SETTLE_S` it is settled for good (:meth:`settle`). The
+    events stay in ``events`` (the Events tab) and in ``processes`` /
+    ``pids`` (the Summary's "by" leaves them out itself).
+    """
 
     key: str  # full on-device path when known, else the monitor's display path
-    count: int = 0
-    ops: dict[str, int] = field(default_factory=dict)  # category -> count
-    first: datetime | None = None
-    last: datetime | None = None
+    #: The settled counts (everything but the unsettled own-read
+    #: candidates): read them through ``count`` / ``ops`` / ``first`` /
+    #: ``last``.
+    base_count: int = 0
+    base_ops: dict[str, int] = field(default_factory=dict)  # category -> count
+    base_first: datetime | None = None
+    base_last: datetime | None = None
     processes: dict[str, int] = field(default_factory=dict)
     #: Events per writing process (pid), and the app-process label each
     #: pid was seen with ("main", "tab_17"; "" when none).
@@ -558,6 +664,7 @@ class PathActivity:
     #: pulled or watched.
     pseudo: bool = False
     #: Per mark segment (0 = before the first mark): see ``FileActivity``.
+    #: Settled counts only; :meth:`stats` adds the unsettled app events.
     segments: dict[int, SegmentStats] = field(default_factory=dict)
     #: How many changes (bursts of writes) the file had, and the newest
     #: :data:`CHANGES_PER_PATH` of them.
@@ -565,6 +672,10 @@ class PathActivity:
     changes: deque[FileChange] = field(
         default_factory=lambda: deque(maxlen=CHANGES_PER_PATH)
     )
+    #: Opens by Sandroid's own read commands not settled yet (event,
+    #: segment), and how many were settled as Sandroid's own reads.
+    own_pending: list[tuple[FileEvent, int]] = field(default_factory=list)
+    own_reads: int = 0
 
     @property
     def rel(self) -> str:
@@ -587,19 +698,80 @@ class PathActivity:
                 return event.category == "delete"
         return False
 
+    def _pending_app(self) -> list[tuple[FileEvent, int]]:
+        """The unsettled candidates that are no own read (so far)."""
+        if not self.own_pending:
+            return self.own_pending
+        windows = own_read_windows(self.key)
+        if not windows:
+            return self.own_pending
+        return [p for p in self.own_pending if not _within(p[0].when, windows)]
+
+    @property
+    def count(self) -> int:
+        """Events on the file, Sandroid's own reads left out."""
+        return self.base_count + len(self._pending_app())
+
+    @property
+    def ops(self) -> dict[str, int]:
+        """Events per ops key (category), Sandroid's own reads left out."""
+        extra = self._pending_app()
+        if not extra:
+            return self.base_ops
+        ops = dict(self.base_ops)
+        ops["noise"] = ops.get("noise", 0) + len(extra)
+        return ops
+
+    @property
+    def first(self) -> datetime | None:
+        stats = self.stats(None)
+        return stats.first if stats is not None else None
+
+    @property
+    def last(self) -> datetime | None:
+        stats = self.stats(None)
+        return stats.last if stats is not None else None
+
     def op_letters(self) -> list[tuple[str, str]]:
         """``[(letter, colour)]`` in display order (``C M R D A o``), in the
         running theme's colours.
         """
-        return [(OPS[c][0], op_color(c) or OPS[c][1]) for c in OPS if self.ops.get(c)]
+        ops = self.ops
+        return [(OPS[c][0], op_color(c) or OPS[c][1]) for c in OPS if ops.get(c)]
 
     def stats(self, segment: int | None) -> SegmentStats | None:
-        """The stats of one segment (``None``: the whole session)."""
+        """The stats of one segment (``None``: the whole session); None
+        when nothing but Sandroid's own reads happened there.
+        """
+        extra = self._pending_app()
         if segment is None:
-            return SegmentStats(
-                self.count, self.ops, self.first, self.last, self.change_count
+            base: SegmentStats | None = SegmentStats(
+                self.base_count,
+                self.base_ops,
+                self.base_first,
+                self.base_last,
+                self.change_count,
             )
-        return self.segments.get(segment)
+        else:
+            base = self.segments.get(segment)
+            extra = [p for p in extra if p[1] == segment]
+        if extra:
+            base = (
+                SegmentStats(
+                    base.count,
+                    dict(base.ops),
+                    base.first,
+                    base.last,
+                    base.changes,
+                )
+                if base is not None
+                else SegmentStats()
+            )
+            for event, _segment in sorted(extra, key=lambda p: p[0].when):
+                base.add(event)
+        if base is None or base.count == 0:
+            return None
+        return base
 
     def _note_change(self, event: FileEvent) -> FileChange | None:
         """Fold a write into the current change, or start a new one (the
@@ -609,12 +781,15 @@ class PathActivity:
 
         The "moved away" event a rename leaves on its source (``source ==
         "renamed"``) is the rename's own: it joins an open change but never
-        starts one (the rename is counted on its destination).
+        starts one (the rename is counted on its destination). A
+        companion's delete (``-wal`` / ``-journal`` / ``-shm``, at the
+        database's close) is no change of the database.
         """
         if (
             event.category not in CHANGE_CATEGORIES
             or event.via in _INDEX_COMPANIONS
             or event.label == "CREATE DIR"
+            or (event.category == "delete" and event.via)
         ):
             return None
         gone = event.category == "delete" and not event.via
@@ -629,26 +804,43 @@ class PathActivity:
             last.writes += 1
             last.members.add(event.via)
             last.deleted = gone or (last.deleted and bool(event.via))
+            last.note(event)
             return last
         if event.source == "renamed":
             return None
         change = FileChange(event.when, event.when, 1, {event.via}, gone)
+        change.note(event)
         self.changes.append(change)
         self.change_count += 1
         return change
 
-    def add(self, event: FileEvent, segment: int = 0) -> None:
-        change = self._note_change(event)
+    def _count(self, event: FileEvent, segment: int, change: FileChange | None) -> None:
+        """Add ``event`` to the settled counts."""
         self.segments.setdefault(segment, SegmentStats()).add(event, change)
-        self.count += 1
-        cat = event.category or "other"
-        self.ops[cat] = self.ops.get(cat, 0) + 1
-        if self.first is None or event.when < self.first:
-            self.first = event.when
+        self.base_count += 1
+        cat = stats_category(event)
+        self.base_ops[cat] = self.base_ops.get(cat, 0) + 1
+        if self.base_first is None or event.when < self.base_first:
+            self.base_first = event.when
         # OPEN/CLOSE noise never re-dates a row that has real activity; an
         # event captured before the newest one never dates it back.
-        if cat != "noise" or self.last is None or set(self.ops) == {"noise"}:
-            self.last = event.when if self.last is None else max(self.last, event.when)
+        if cat != "noise" or self.base_last is None or set(self.base_ops) == {"noise"}:
+            self.base_last = (
+                event.when
+                if self.base_last is None
+                else max(self.base_last, event.when)
+            )
+
+    def add(self, event: FileEvent, segment: int = 0) -> bool:
+        """Fold ``event`` in. True when it is held as a possible own read
+        (counted only once it is known not to be one, see the class doc).
+        """
+        held = own_read_candidate(event)
+        if held:
+            self.own_pending.append((event, segment))
+        else:
+            self._count(event, segment, self._note_change(event))
+        cat = event.category or "other"
         if event.process:
             self.processes[event.process] = self.processes.get(event.process, 0) + 1
         if event.pid is not None:
@@ -665,6 +857,32 @@ class PathActivity:
         if event.label == "CREATE DIR":
             self.is_dir = True
         self.events.append(event)
+        return held
+
+    def settle(self, now: datetime) -> bool:
+        """Decide the held own-read candidates older than
+        :data:`OWN_READ_SETTLE_S` (and the oldest over
+        :data:`OWN_READ_PENDING_MAX`): inside a read window they are
+        Sandroid's (``own_reads``), else app activity (counted). Returns
+        whether any stay held.
+        """
+        if not self.own_pending:
+            return False
+        force = len(self.own_pending) - OWN_READ_PENDING_MAX
+        keep: list[tuple[FileEvent, int]] = []
+        windows: list[tuple[float, float]] | None = None
+        for i, (event, segment) in enumerate(self.own_pending):
+            if i >= force and (now - event.when).total_seconds() < OWN_READ_SETTLE_S:
+                keep.append((event, segment))
+                continue
+            if windows is None:
+                windows = own_read_windows(self.key)
+            if windows and _within(event.when, windows):
+                self.own_reads += 1
+            else:
+                self._count(event, segment, None)
+        self.own_pending = keep
+        return bool(keep)
 
 
 _COMPANIONS = ("-wal", "-journal", "-shm")
@@ -752,6 +970,8 @@ class FileActivity:
         #: both: a thread's first events may name only the thread (kprobe
         #: "(-------)" without a follow table, i.e. Path mode).
         self.thread_pids: dict[int, int] = {}
+        #: Rows holding own-read candidates (``PathActivity.settle``).
+        self._pending_keys: set[str] = set()
 
     @property
     def dropped(self) -> int:
@@ -805,6 +1025,17 @@ class FileActivity:
         self.total = 0
         self._dropped_keys.clear()
         self.thread_pids.clear()
+        self._pending_keys.clear()
+
+    def settle(self, now: datetime | None = None) -> None:
+        """Settle the own-read candidates due (``PathActivity.settle``)."""
+        if not self._pending_keys:
+            return
+        now = now or datetime.now()
+        for key in list(self._pending_keys):
+            row = self.paths.get(key)
+            if row is None or not row.settle(now):
+                self._pending_keys.discard(key)
 
     def _tally(self, category: str | None) -> None:
         """Bump the counters -- for EVERY item, visible or not."""
@@ -823,6 +1054,7 @@ class FileActivity:
         now = now or datetime.now()
         touched: set[str] = set()
         self.writes = []
+        self.settle(now)
         for item in batch:
             category = getattr(item, "category", None)
             self._tally(category)
@@ -864,7 +1096,8 @@ class FileActivity:
             if event.pid is not None and event.tid is not None:
                 if event.pid != event.tid:
                     self.thread_pids[event.tid] = event.pid
-            row.add(event, segment)
+            if row.add(event, segment):
+                self._pending_keys.add(key)
             touched.add(key)
             if getattr(item, "pseudo", False):
                 row.pseudo = True
@@ -879,7 +1112,7 @@ class FileActivity:
                 touched |= self._mark_moved(
                     split_companion(other)[0], key, event, segment
                 )
-            if category == "delete":
+            if category == "delete" and not via:
                 touched |= self._mark_descendants_deleted(row, event, segment)
         self._evict()
         return touched
@@ -954,8 +1187,8 @@ class FileActivity:
         """
         if self.rules.hidden_by(row.key) is not None:
             return 0
-        if row.ops and all(self.category_mode(c) == "verbose" for c in row.ops):
-            return 1
+        if all(self.category_mode(c) == "verbose" for c in row.ops):
+            return 1  # also a row with only Sandroid's own reads
         return 2
 
     @staticmethod
@@ -1024,6 +1257,10 @@ class FileActivity:
     def category_mode(self, category: str | None) -> str:
         if not category:
             return "always"
+        if category in COMPANION_DELETES:
+            # A -wal / -shm delete at the database's close: shown like the
+            # opens, so a row with only those is no activity by default.
+            category = "noise"
         return self.visibility.get(category, "always")
 
     def hide_reason(self, row: PathActivity, segment: int | None = None) -> str | None:
@@ -1039,8 +1276,8 @@ class FileActivity:
             return rule.kind
         stats = row.stats(segment)
         ops = stats.ops if stats is not None else row.ops
-        if ops and all(self.category_mode(c) == "verbose" for c in ops):
-            return "open-only"
+        if all(self.category_mode(c) == "verbose" for c in ops):
+            return "open-only"  # also a row with only Sandroid's own reads
         return None
 
     def is_quiet(self, row: PathActivity) -> bool:
@@ -1063,12 +1300,15 @@ class FileActivity:
 
 
 __all__ = [
+    "COMPANION_DELETES",
     "DEFAULT_NOISE_RULES",
     "OPS",
     "OS_PREFIXES",
+    "OWN_READ_SETTLE_S",
     "RULE_ACTIONS",
     "RULE_KINDS",
     "FileActivity",
+    "FileChange",
     "FileEvent",
     "NoiseRule",
     "NoiseRules",
@@ -1080,6 +1320,9 @@ __all__ = [
     "is_noise_path",
     "machine_group_min",
     "machine_name",
+    "own_read_candidate",
+    "own_read_windows",
     "smart_truncate",
     "split_companion",
+    "stats_category",
 ]

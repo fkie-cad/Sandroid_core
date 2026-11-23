@@ -320,7 +320,8 @@ Files (3)
 
 One table of what the app writes, one row per file (★, path, ops
 ``C``/``M``/``R``/``D``/``A``, count, last time), oldest first: a file that
-changes moves to the bottom (watched ★ rows stay pinned on top). While
+changes moves to the bottom, a watched ★ file too (it keeps its ★ and a
+tint; only the ★ rows without activity stay on top). While
 *live* the cursor sticks to that newest row; ↑, PgUp, Home, a wheel up or a
 click on a row above it stop following (the monitor keeps recording), and
 ``End`` resumes -- also with a file open in the Inspector, which then
@@ -341,8 +342,14 @@ What the ops mean: ``C`` a file or directory that did not exist before
 a ``>>`` append -- is an ``OPEN W``, shown with the noise; ``mkdir -p`` on
 an existing directory is nothing), ``M`` written or truncated, ``R``
 renamed (the old name shows ``old → new`` struck through), ``D`` deleted
-(deleting a directory also marks its known files), ``A`` attributes.
-Sandroid's own pulls (adb's ``sync svc``) never count as activity.
+(deleting a directory also marks its known files), ``A`` attributes. A
+``-wal`` / ``-journal`` / ``-shm`` deleted when SQLite closes the database
+is no ``D`` of the database: the Inspector's ops say ``-wal deleted 1×``.
+Sandroid's own reads never count as activity: its pulls (adb's ``sync
+svc``) and the reads it notes as its own (an open by ``head``, ``cat``,
+``stat``, ``sha256sum`` ... while Sandroid was reading that file, e.g. the
+AI assistant's file reads) count in no events, ops, first/last time or
+change; they stay in the Inspector's Events tab.
 
 What the count means: changes, not monitor events. A change is a burst of
 writes to the file that then goes quiet for 1.5 s (the same wait as the
@@ -353,13 +360,18 @@ in the segment on either side. A database counts together with its ``-wal`` and 
 ``-shm`` writes, opens, reads and attribute updates never count, so a row
 with only those has an empty count. One save of a database is many events
 but one change, and so is an atomic save (a temp file written, then renamed
-onto the file). A group row adds up its files' changes; Shift+``O`` sorts
+onto the file: ``x.tmp``, ``x.new``, ``x~``, ``x.XXXXXX``, ``.x.XXXXXX``,
+Chromium's ``.org.chromium.Chromium.x.XXXXXX``; the temp file folds into
+the file's row once the rename onto it was seen). A companion deleted at
+the database's close is no change. A group row adds up its files' changes; Shift+``O`` sorts
 by changes first. The exact event counts are in the Inspector.
 
 - ``w`` watches/unwatches the row (Spotlight Files); watched files are
-  pinned on top with ★, also before any activity; ``n`` watches any
-  absolute path or ``*`` pattern (relative paths and shell metacharacters
-  are refused; the prefill is extended, not replaced); ``l`` jumps here. A
+  listed with ★, also before any activity (on top while idle); ``n``
+  watches any absolute path or ``*`` pattern (relative paths and shell
+  metacharacters are refused; the prefill -- the app's directory, or in
+  Path mode without an app the monitored path -- is extended, not
+  replaced); ``l`` jumps here. A
   pattern stars files only, not directories or deleted paths. Watches (★
   paths and patterns) are kept per app in
   ``~/.config/sandroid/watchlists/<package>.json`` (or
@@ -442,7 +454,8 @@ by changes first. The exact event counts are in the Inspector.
   none); a Section's start (``#``) and end (``-``) are boundaries too
   (segments ``Section 7 'x'`` and ``after Section 7 (no section)``). The
   table then shows only the activity since that note or section (★ rows
-  with activity in it stay on top; the idle ★ rows fold into one row,
+  with activity in it sort among the others; the idle ★ rows stay on top
+  and fold into one row,
   ``▸ ★ 21 watched · idle since Note 3 'x'``, that Enter or Right opens and Left
   folds); ``A`` toggles everything / since the last note or section (4 or
   more never-touched ★ rows fold there too) and ``<``/``>`` step through
@@ -460,10 +473,12 @@ by changes first. The exact event counts are in the Inspector.
   processes, last pull), Versions, Content, Changes and Events. The keys in
   its footer work while the Inspector has focus too. The Summary's
   ``changes`` row gives the number of changes with the events behind them
-  (the AI assistant's own tool reads left out) and, for a watched file, what the
+  (Sandroid's own reads left out) and, for a watched file, what the
   auto-pulls found: ``6 (64 events) · 3 changed the content · 2 left it
-  unchanged · 1 first copy``. A group row's Summary gives its files'
-  changes added up.
+  unchanged · 1 first copy``. While a note's or section's part is viewed,
+  the count cell shows that part's changes and the Summary both: ``2 in
+  this part (9 events) · 6 in the session (64 events)``. A group row's
+  Summary gives its files' changes added up.
 
   *Versions* lists every kept pull, newest first (time, size, manual/auto,
   what changed, e.g. ``moz_places +3 ~1 · moz_meta ~3``). Below the list is
@@ -499,9 +514,13 @@ by changes first. The exact event counts are in the Inspector.
   through the marks.
 
   *Changes* lists the file's changes, newest first, one line each: the
-  time, how many writes in how many seconds (``3 writes in 1.2 s``), which
-  companions wrote with the file (``with -journal -wal``) and ``deleted``
-  when the change ended with the file deleted. For a watched file a line
+  time, what the change did in plain words -- how many writes in how many
+  seconds (``3 writes in 1.2 s``), ``deleted`` (``1 write, then deleted``;
+  ``deleted with its folder`` when a folder delete took it), ``renamed
+  from a.tmp`` / ``renamed to b.json``, ``4 writes in 0.3 s, saved via
+  temp file x.tmp`` for an atomic save (the temp file's writes included)
+  -- and which companions wrote with the file (``with -journal -wal``).
+  For a watched file a line
   shows the version or check the change led to, when there is one:
   ``kept as v6`` with what changed, ``kept as v7: bytes only, same
   content`` (the bytes changed but the content did not, e.g. a SQLite WAL

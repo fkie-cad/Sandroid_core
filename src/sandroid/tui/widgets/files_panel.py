@@ -155,7 +155,11 @@ from textual.widget import Widget
 from textual.widgets import Button, DataTable, Input, Static
 
 from sandroid.core import watchlist_store
-from sandroid.core.adb_utils import canonical_device_path, watch_path_problem
+from sandroid.core.adb_utils import (
+    canonical_device_path,
+    is_valid_package_name,
+    watch_path_problem,
+)
 from sandroid.core.file_diff import is_legacy_markup_line
 from sandroid.tui.row_annotations import (
     LENS_FILES,
@@ -188,9 +192,12 @@ from .lens_shell import (
     toast_paths,
 )
 from .monitor_view import (
+    CHANGE_MAX_S,
     CHANGE_QUIET_S,
+    COMPANION_DELETES,
     OPS,
     FileActivity,
+    FileChange,
     NoiseRule,
     NoiseRules,
     PathActivity,
@@ -524,15 +531,28 @@ class _Row:
 _MIN_DIR_ROOM = 8
 
 
+#: Temp names of Chromium's ImportantFileWriter (``base::CreateTemporaryFile
+#: InDir``): ``.org.chromium.Chromium.XXXXXX`` (Chrome: ``.com.google.Chrome.``),
+#: also with the target's name before the random part.
+_CHROMIUM_TEMP_RE = re.compile(
+    r"^\.(?:org\.chromium\.Chromium|com\.google\.Chrome)\.(?:.+\.)?[A-Za-z0-9_]{6}$"
+)
+
+
 def atomic_rename_target(act: PathActivity | None) -> str | None:
     """Where the temp file of an atomic write went, else None.
 
-    An atomic write creates ``x.0.tmp`` (``.new``, ``-tmp``, ``-new.bin``
-    ...), writes it and renames it onto ``x.0``. The lens showed two rows
-    for it (about a third of Firefox's rows). The temp file folds into its
-    final file's row when it was renamed away (and nothing re-created it)
-    within its folder onto a name it starts with that is not longer than
-    its own. ``prefs.xml`` -> ``prefs.xml.bak`` (a backup) stays a row.
+    An atomic write creates ``x.0.tmp`` (``.new``, ``-tmp``, ``-new.bin``,
+    ``x.0~``, ``x.0.XXXXXX``, ``.x.0.XXXXXX`` ...), writes it and renames it
+    onto ``x.0``. The lens showed two rows for it (about a third of
+    Firefox's rows). The temp file folds into its final file's row when it
+    was renamed away (and nothing re-created it) within its folder onto a
+    name it starts with that is not longer than its own, or onto a name it
+    holds between a prefix and a suffix (Chromium's
+    ``.org.chromium.Chromium.local_prefs.json.XXXXXX`` onto
+    ``local_prefs.json``; also its plain ``.org.chromium.Chromium.XXXXXX``).
+    ``prefs.xml`` -> ``prefs.xml.bak`` (a backup) stays a row. Only a rename
+    the monitor saw folds anything.
     """
     moved = act.moved_to if act is not None else None
     if not moved:
@@ -541,10 +561,22 @@ def atomic_rename_target(act: PathActivity | None) -> str | None:
     dst_dir, _, dst = moved.rpartition("/")
     if src_dir != dst_dir or not src or not dst or src == dst:
         return None
-    stem = dst.lstrip(".").split(".", 1)[0]
-    if not stem or len(src) < len(dst) or not src.lstrip(".").startswith(stem):
+    if len(src) < len(dst):
         return None
-    return moved
+    stem = dst.lstrip(".").split(".", 1)[0]
+    core = src.lstrip(".")
+    if stem and core.startswith(stem):
+        return moved
+    if _CHROMIUM_TEMP_RE.match(src):
+        return moved
+    # ".<prefix>.<dst>.<suffix>" / "<prefix>.<dst>~": the target's whole
+    # name inside the temp's, after a dot.
+    at = core.find("." + dst)
+    if at > 0:
+        rest = core[at + 1 + len(dst) :]
+        if not rest or rest[0] in ".~-_":
+            return moved
+    return None
 
 
 def _fold_stats(dest: SegmentStats, temps: list[SegmentStats]) -> SegmentStats:
@@ -567,6 +599,97 @@ def _fold_stats(dest: SegmentStats, temps: list[SegmentStats]) -> SegmentStats:
         if stats.last and (out.last is None or stats.last > out.last):
             out.last = stats.last
     return out
+
+
+def _temp_changes(
+    changes: list[FileChange], temps: list[_Row]
+) -> dict[int, list[tuple[str, FileChange]]]:
+    """``{id(change): [(temp name, temp change)]}``: the changes of the
+    temp files folded into a row (an atomic save), each with the row's
+    change its rename onto the file falls in (the first one ending at or
+    after the temp's writes, within :data:`CHANGE_MAX_S`).
+    """
+    out: dict[int, list[tuple[str, FileChange]]] = {}
+    slack = timedelta(seconds=1)
+    for temp in temps:
+        act = temp.activity
+        if act is None:
+            continue
+        name = temp.key.rpartition("/")[2]
+        for tc in act.changes:
+            for change in changes:
+                if change.end + slack >= tc.end and (
+                    (change.start - tc.end).total_seconds() <= CHANGE_MAX_S
+                ):
+                    out.setdefault(id(change), []).append((name, tc))
+                    break
+    return out
+
+
+def change_words(
+    change: FileChange, temps: list[tuple[str, FileChange]] | None = None
+) -> Text:
+    """What one change did, in plain words: ``3 writes in 0.4 s``,
+    ``deleted``, ``deleted with its folder``, ``renamed from a.tmp``,
+    ``1 write, then deleted``, ``4 writes in 0.3 s, saved via temp file
+    x.tmp`` (``temps``: the folded temp files' changes, their writes
+    included).
+    """
+    temps = temps or []
+    writes = change.content_writes + sum(t.content_writes for _n, t in temps)
+    start = min([change.start, *(t.start for _n, t in temps)])
+    seconds = (change.end - start).total_seconds()
+    parts: list[tuple[str, str, str]] = []  # (joiner, words, colour token)
+    if writes:
+        span = f" in {seconds:.1f} s" if seconds >= 0.1 else ""
+        parts.append(("", f"{writes} write{'s' if writes != 1 else ''}{span}", "text"))
+    if temps:
+        names = sorted({n for n, _t in temps})
+        words = (
+            f"saved via temp file {names[0]}"
+            if len(names) == 1
+            else f"saved via {len(names)} temp files"
+        )
+        parts.append((", ", words, "text"))
+    elif change.renamed_from:
+        name = change.renamed_from.rpartition("/")[2]
+        parts.append((", ", f"renamed from {name}", "text"))
+    if change.moved_to:
+        name = change.moved_to.rpartition("/")[2]
+        parts.append((", then ", f"renamed to {name}", "text"))
+    if change.deleted:
+        words = "deleted with its folder" if change.folder else "deleted"
+        parts.append((", then ", words, "bad"))
+    if not parts:
+        n = change.writes
+        parts.append(("", f"{n} write{'s' if n != 1 else ''}", "text"))
+    text = Text()
+    for i, (joiner, words, color) in enumerate(parts):
+        if i:
+            text.append(joiner, style=_c("text"))
+        text.append(words, style=op_color("delete") if color == "bad" else _c(color))
+    return text
+
+
+def _ops_text(ops: dict[str, int]) -> Text:
+    """The ops letters with their counts and a companion's deletes in
+    words (``-wal deleted 2x``: SQLite closing the database, no ``D``).
+    """
+    text = Text()
+    for cat, (letter, _color) in OPS.items():
+        n = ops.get(cat, 0)
+        if n > 0:
+            if text:
+                text.append("  ")
+            text.append(letter, style=op_color(cat))
+            text.append(f" {n}×")
+    for key in COMPANION_DELETES:
+        n = ops.get(key, 0)
+        if n > 0:
+            if text:
+                text.append("  ")
+            text.append(f"{key[len('delete') :]} deleted {n}×", style=_c("dim"))
+    return text
 
 
 @dataclass
@@ -758,6 +881,14 @@ class _FilesTable(AnnotationTintMixin, DataTable):
         if panel is not None and panel.expand_current(False):
             return
         super().action_cursor_left()
+
+
+def task_app(task: Any) -> str | None:
+    """The ``app_name`` a monitor task was registered with (an app, a
+    target path or "whole device": check before use).
+    """
+    name = getattr(task, "app_name", None)
+    return name if isinstance(name, str) else None
 
 
 @functools.lru_cache(maxsize=4096)
@@ -1105,14 +1236,44 @@ class FilesPanel(Widget):
             return False, None
 
     def _app_root(self) -> str | None:
-        """``/data/data/<pkg>/`` of the monitored app, if known."""
+        """``/data/data/<pkg>/`` of the monitored app, if known.
+
+        Only a package name counts: a Path-mode task is registered under
+        its target path (``/data/data/``) and a Whole device task as "whole
+        device", neither is an app. A Path-mode target inside one app's
+        directory names that app.
+        """
         _running, task = self._monitor_task()
         config = getattr(getattr(task, "instance", None), "config", None)
-        app_name = getattr(config, "app_name", None)
-        if not app_name and not getattr(config, "whole_device", False):
-            # A Whole device task is registered as "whole device", no app.
-            app_name = getattr(task, "app_name", None)
-        return f"/data/data/{app_name}/" if app_name else None
+        for name in (
+            getattr(config, "app_name", None),
+            None if getattr(config, "whole_device", False) else task_app(task),
+        ):
+            if is_valid_package_name(name):
+                return f"/data/data/{name}/"
+        target = self._monitor_target_path()
+        package = app_package(canonical_device_path(target)) if target else None
+        return f"/data/data/{package}/" if package else None
+
+    def _monitor_target_path(self) -> str | None:
+        """The monitor task's (first) target path in Path mode, else None."""
+        _running, task = self._monitor_task()
+        config = getattr(getattr(task, "instance", None), "config", None)
+        if config is None or getattr(config, "whole_device", False):
+            return None
+        if getattr(config, "mode", "path") != "path":
+            return None
+        paths = list(getattr(config, "target_paths", None) or [])
+        target = paths[0] if paths else getattr(config, "target_path", None)
+        if not isinstance(target, str) or not target.startswith("/"):
+            return None
+        return target if target.endswith("/") else target + "/"
+
+    def _prefill(self) -> str:
+        """What ``n`` and Shift+V start with: the app's directory, else the
+        monitored path (Path mode without an app), else nothing.
+        """
+        return self._own_root() or self._monitor_target_path() or ""
 
     @staticmethod
     def _selected_package() -> str | None:
@@ -2202,15 +2363,12 @@ class FilesPanel(Widget):
             stats = row.activity.stats(None)
         if self._hidden_only(stats):
             stats = None  # no empty ops column with a count of hidden events
-        # read_device_files's own reads are no app activity: not counted.
-        ours = self._own_reads(row) if stats is not None else 0
+        # Sandroid's own reads are no app activity: the model leaves them
+        # out of the stats (``PathActivity``).
         ops = Text()
         if stats is not None:
-            own_noise_only = ours and stats.ops.get("noise", 0) <= ours
             for letter, color in stats.op_letters():
-                if letter == OPS["noise"][0] and (
-                    own_noise_only or not self.activity.show_all
-                ):
+                if letter == OPS["noise"][0] and not self.activity.show_all:
                     continue
                 ops.append(letter, style=color)
         elif row.pattern:
@@ -2225,21 +2383,6 @@ class FilesPanel(Widget):
         )
         last = Text(_fmt_time(stats.last) if stats else "", style=_c("dim"))
         return self._mark_cell(row), self._path_cell(row), ops, count, last
-
-    def _own_reads(self, row: _Row) -> int:
-        """Events of ``row`` (a group: of its files) in the viewed segment
-        that are ``read_device_files``'s own reads (not app activity).
-        """
-        n = 0
-        for r in row.members if row.group is not None else [row]:
-            if r.activity is None:
-                continue
-            events = own_read_events(r.activity, canonical_key(r.key))
-            if self._segment is not None:
-                seg = self._segment
-                events = [e for e in events if self.activity.segment_of(e.when) == seg]
-            n += len(events)
-        return n
 
     def refresh_rows(self) -> None:
         """Rebuild the table from the current model (keeps the cursor row)."""
@@ -2883,19 +3026,11 @@ class FilesPanel(Widget):
             "many sibling files touched (auto)" if row.auto else "by a group rule (R)",
         )
         stats = row.stats or SegmentStats()
-        ours = self._own_reads(row)
-        ops = Text()
-        for cat in OPS:
-            count = stats.ops.get(cat, 0) - (ours if cat == "noise" else 0)
-            if count > 0:
-                if ops:
-                    ops.append("  ")
-                ops.append(OPS[cat][0], style=op_color(cat))
-                ops.append(f" {count}×")
+        ops = _ops_text(stats.ops)
         if ops:
             grid.add_row("ops", ops)
         changes = Text(f"{stats.changes:,}")
-        changes.append(f" ({max(0, stats.count - ours):,} events)", style=_c("dim"))
+        changes.append(f" ({stats.count:,} events)", style=_c("dim"))
         grid.add_row("changes", changes)
         grid.add_row("first", _fmt_time(stats.first))
         grid.add_row("last", _fmt_time(stats.last))
@@ -3302,19 +3437,12 @@ class FilesPanel(Widget):
         act = row.activity
         grid.add_row("watch", self._watch_text(row))
         if act is not None:
-            # read_device_files's own reads (open/close noise) are no app
-            # activity: left out of the counts and of "by".
+            # Sandroid's own reads (open/close noise) are no app activity:
+            # the model leaves them out of the counts, "by" leaves them out
+            # here (``processes`` / ``pids`` keep every event).
             ours = own_read_events(act, canonical_key(row.key))
-            ops = Text()
-            for cat, (letter, color) in OPS.items():
-                n = act.ops.get(cat, 0) - (len(ours) if cat == "noise" else 0)
-                if n > 0:
-                    if ops:
-                        ops.append("  ")
-                    ops.append(letter, style=color)
-                    ops.append(f" {n}×")
-            grid.add_row("ops", ops)
-            grid.add_row("changes", self._changes_summary(row, len(ours)))
+            grid.add_row("ops", _ops_text(act.ops))
+            grid.add_row("changes", self._changes_summary(row))
             grid.add_row("first", _fmt_time(act.first))
             grid.add_row("last", _fmt_time(act.last))
             pids = dict(act.pids)
@@ -3634,22 +3762,28 @@ class FilesPanel(Widget):
         stats = act.stats(None)
         return _fold_stats(stats, temps) if temps else stats
 
-    def _changes_summary(self, row: _Row, ours: int = 0) -> Text:
+    def _changes_summary(self, row: _Row) -> Text:
         """``6 (64 events) · 4 changed the content · 2 left it unchanged``
-        (``· 1 first copy`` for the file's first pull). ``ours``: events
-        that are ``read_device_files``'s own reads, left out.
+        (``· 1 first copy`` for the file's first pull). Sandroid's own reads
+        are no events here (the model leaves them out).
+
+        In a mark segment the row's count cell shows that segment's
+        changes: ``2 in this part (9 events) · 6 in the session (64
+        events)``.
         """
         stats = self._session_stats(row)
         n = stats.changes if stats is not None else 0
-        text = Text(f"{n:,}")
+        text = Text()
+        if self._segment is not None:
+            part = row.stats
+            text.append(f"{part.changes if part else 0:,} in this part")
+            if part is not None:
+                text.append(f" ({part.count:,} events)", style=_c("dim"))
+            text.append(f" · {n:,} in the session")
+        else:
+            text.append(f"{n:,}")
         if stats is not None:
-            ours += sum(
-                len(own_read_events(t.activity, canonical_key(t.key)))
-                for t in row.folded
-                if t.activity is not None
-            )
-            events = max(0, stats.count - ours)
-            text.append(f" ({events:,} events)", style=_c("dim"))
+            text.append(f" ({stats.count:,} events)", style=_c("dim"))
         outcomes = self._change_outcomes(row)
         buckets = (
             ("version", "changed the content", "text"),
@@ -3679,18 +3813,18 @@ class FilesPanel(Widget):
             out.append(
                 f"last {kept} of {act.change_count:,} changes\n", style=_c("dim")
             )
+        temps = _temp_changes(list(act.changes), row.folded)
         for i, (change, kind, text) in enumerate(self._change_outcomes(row)):
             if i:
                 out.append("\n")
-            out.append(_fmt_time(change.start), style=_c("dim"))
-            writes = f"{change.writes} write{'s' if change.writes != 1 else ''}"
-            span = f" in {change.seconds:.1f} s" if change.seconds >= 0.1 else ""
-            out.append(f"  {writes}{span}", style=_c("text"))
+            via = temps.get(id(change), [])
+            start = min([change.start, *(t.start for _n, t in via)])
+            out.append(_fmt_time(start), style=_c("dim"))
+            out.append("  ")
+            out.append_text(change_words(change, via))
             members = [m for m in sorted(change.members) if m]
             if members:
                 out.append(f"  with {' '.join(members)}", style=_c("dim"))
-            if change.deleted:
-                out.append("  deleted", style=op_color("delete"))
             if kind == "version":
                 out.append(f"  {text}", style=_c("ok"))
             elif kind in ("same", "first"):
@@ -3879,15 +4013,20 @@ class FilesPanel(Widget):
         else:
             shown = {key for key, ok, _seq, _last in self._hl_live_items() if ok}
             paths = dict.fromkeys([*self.activity.paths, *(wl.rows if wl else ())])
-            out = [
-                file_snapshot(
+            out = []
+            for path in paths:
+                act = self.activity.paths.get(path)
+                snap = file_snapshot(
                     path,
                     shown=canonical_key(path) in shown,
-                    act=self.activity.paths.get(path),
+                    act=act,
                     watched=wl is not None and wl.watched_by(path) is not None,
                 )
-                for path in paths
-            ]
+                if act is not None:
+                    # The model already leaves Sandroid's own reads out of
+                    # the count; file_snapshot takes them off once more.
+                    snap["count"] = act.count
+                out.append(snap)
         unique: dict[str, dict] = {}
         for row in out:
             unique.setdefault(row["key"], row)
@@ -4462,12 +4601,12 @@ class FilesPanel(Widget):
             field.placeholder = (
                 "/data/data/<pkg>/databases/app.db   Enter look · Esc cancel"
             )
-            field.value = self._own_root() or ""
+            field.value = self._prefill()
         else:
             field.placeholder = (
                 "/data/data/<pkg>/databases/*   Enter watch · Esc cancel"
             )
-            field.value = self._own_root() or ""
+            field.value = self._prefill()
         self._add_prefill = field.value if mode in ("add", "look") else ""
         self._input_message("")
         field.set_class(True, "-shown")

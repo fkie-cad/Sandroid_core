@@ -2859,7 +2859,9 @@ def test_a_journal_delete_does_not_mark_its_database_deleted() -> None:
         now=T0,
     )
     row = activity.paths[DB]
-    assert row.ops.get("delete") == 1  # still shown, as a -journal event
+    # Shown as the -journal's delete, never as the database's D.
+    assert row.ops.get("delete-journal") == 1
+    assert "delete" not in row.ops
     assert row.events[-1].via == "-journal"
     assert not row.deleted
     activity.ingest(_items(_fse("FSE_DELETE", DB)), now=T0 + timedelta(seconds=1))
@@ -2885,7 +2887,8 @@ async def test_a_live_database_with_a_deleted_journal_is_not_now_deleted() -> No
         assert writes == [DB]  # the write still auto-pulls
         panel.refresh_rows()
         summary = _plain(panel._live_summary(_row(panel, DB)))
-        assert "deleted" not in summary
+        assert not any(ln.startswith("now") for ln in summary.splitlines())
+        assert "-journal deleted 1×" in summary  # the companion's, in words
         assert "strike" not in str(panel._path_cell(_row(panel, DB)).spans)
 
 
@@ -3861,7 +3864,7 @@ async def test_summary_and_changes_tab_list_each_change_with_its_pull() -> None:
             ln.rstrip() for ln in _plain(_tab(content, "Changes")).splitlines() if ln
         ]
         assert len(changes) == 4
-        assert changes[0] == "10:40:30  2 writes in 0.5 s  deleted"
+        assert changes[0] == "10:40:30  1 write in 0.5 s, then deleted"
         assert changes[1].startswith("10:40:20  2 writes in 0.5 s  kept as v2: ")
         assert changes[2] == "10:40:10  1 write  no content change"
         assert changes[3] == "10:40:00  2 writes in 1.0 s  first copy as v1"
@@ -4256,3 +4259,383 @@ async def test_reveal_opens_the_group_and_lifts_filters_to_land_on_the_file(
         assert panel.current_row().key == target
         assert panel._filter == ""
         assert notes == ["To show this file: text filter cleared (/)."]
+
+
+# --------------------------------------------------------------------------
+# E2E follow-ups: prefill, own reads, temp files, change words, companions
+# --------------------------------------------------------------------------
+
+
+def _register_path_monitor(target: str) -> None:
+    """A Path-mode monitor without an app: registered under its path."""
+    get_task_service().register(
+        name="monitor",
+        display_name="Monitor",
+        instance=type(
+            "W", (), {"config": MonitorConfig(mode="path", target_path=target)}
+        )(),
+        stop_callback=lambda: None,
+        app_name=target,
+    )
+
+
+@pytest.mark.asyncio
+async def test_path_mode_without_an_app_prefills_the_path_once(monkeypatch) -> None:
+    """``n`` / Shift+V in Path mode on ``/data/data/`` with no app selected
+    showed ``/data/data//data/data//``: the task's name is its path, no app.
+    """
+    monkeypatch.setattr(FilesPanel, "_selected_package", staticmethod(lambda: None))
+    app = _Harness()
+    async with app.run_test() as pilot:
+        panel = app.query_one(FilesPanel)
+        _register_path_monitor("/data/data/")
+        await pilot.pause()
+        assert panel._app_root() is None
+        assert panel._absolute("files/x") is None  # no app to resolve against
+        assert panel._absolute("/data/data/x") == "/data/data/x"
+        field = panel.query_one("#files-input", Input)
+        for mode in ("add", "look"):
+            panel.open_input(mode)
+            await pilot.pause()
+            assert field.value == "/data/data/"
+            panel.close_input(cancel=True)
+        # A Path-mode target inside one app's directory names that app.
+        get_task_service().unregister("monitor")
+        _register_path_monitor(f"/data/user/0/{PKG}/files")
+        await pilot.pause()
+        assert panel._app_root() == f"{ROOT}/"
+        assert panel._absolute("files/x") == f"{ROOT}/files/x"
+        panel.open_input("add")
+        await pilot.pause()
+        assert field.value == f"{ROOT}/"
+        panel.close_input(cancel=True)
+        await pilot.pause()
+
+
+def test_files_lens_monitor_start_pulls_every_baseline_in_path_mode() -> None:
+    """The session-start pulls took "data" for the package in Path mode."""
+    from types import SimpleNamespace
+
+    task = SimpleNamespace(
+        app_name="/data/data/",
+        instance=SimpleNamespace(config=MonitorConfig(target_path="/data/data/")),
+    )
+    lens = SimpleNamespace(
+        _monitor_task=lambda: (True, task),
+        _monitor_target_path=lambda: FilesPanel._monitor_target_path(lens),
+    )
+    assert FilesPanel._app_root(lens) is None
+
+
+def _own_read_setup(monkeypatch, *extra: str):
+    from sandroid.ai import device_files as df
+
+    monkeypatch.setattr(df, "_TOOL_READS", {})
+    monkeypatch.setattr(df, "recorded_serial_cached", lambda ttl=1.0: "emu")
+    if extra:
+        monkeypatch.setattr(
+            df, "OWN_READ_PROCESSES", df.OWN_READ_PROCESSES | frozenset(extra)
+        )
+    return df
+
+
+def _proc_open(process: str, path: str) -> str:
+    return f'FSE_OPEN\t456\t"{process}"\t{path}'
+
+
+@pytest.mark.parametrize("process", ["sha256sum", "sh"])
+def test_sandroids_own_reads_count_nowhere(monkeypatch, process) -> None:
+    """A pull or check of a watched file (``sha256sum`` / ``sh`` inside a
+    ``note_tool_read`` window): no events, ops, first/last or segment
+    counts; the app's own events on the file still count.
+    """
+    files = _own_read_setup(monkeypatch, "sh")
+    now = datetime.now().replace(microsecond=0)
+    model = FileActivity()
+    model.set_marks([now + timedelta(seconds=5)])
+    # The watch-time pull first, then the app's write after the mark.
+    model.ingest(_items(_proc_open(process, PREFS)), now=now)
+    model.ingest(
+        _items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=now + timedelta(seconds=10)
+    )
+    act = model.paths[PREFS]
+    t = now.timestamp()
+    assert act.count == 2  # no window yet: the open may be the app's
+    files.note_tool_read(PREFS, "emu", t - 0.5, t + 0.5)  # noted when it ends
+    assert act.count == 1
+    assert act.ops == {"modify": 1}
+    assert act.first == now + timedelta(seconds=10)
+    assert act.last == now + timedelta(seconds=10)
+    assert act.stats(0) is None  # the segment had only our read
+    assert act.stats(1).count == 1
+    assert act.stats(None).count == 1
+    assert act.change_count == 1
+    assert [e.process for e in act.events] == [process, "fitness"]  # Events tab
+    # Settled for good after a while: still left out, counted as ours.
+    model.ingest([], now=now + timedelta(seconds=200))
+    assert (act.own_reads, act.own_pending, act.count) == (1, [], 1)
+    assert act.first == now + timedelta(seconds=10)
+    assert act.segments.get(0) is None
+
+
+def test_an_own_read_process_outside_its_window_is_the_apps(monkeypatch) -> None:
+    """Never hide the app's events: a ``sha256sum`` open no read window
+    covers (or another device's window) is app activity.
+    """
+    files = _own_read_setup(monkeypatch)
+    now = datetime.now().replace(microsecond=0)
+    model = FileActivity()
+    model.ingest(_items(_proc_open("sha256sum", PREFS)), now=now)
+    t = now.timestamp()
+    files.note_tool_read(PREFS, "emu", t + 60, t + 61)  # a later read
+    files.note_tool_read(PREFS, "other-device", t - 1, t + 1)
+    act = model.paths[PREFS]
+    assert (act.count, act.first) == (1, now)
+    model.ingest([], now=now + timedelta(seconds=200))
+    assert (act.own_reads, act.base_count, act.count) == (0, 1, 1)
+
+
+@pytest.mark.asyncio
+async def test_a_watched_file_only_pulled_by_sandroid_stays_idle(monkeypatch) -> None:
+    """A failed pull at watch time set the ★ row's first-seen time and made
+    it look active; Sandroid's reads alone leave it idle and unlisted.
+    """
+    files = _own_read_setup(monkeypatch)
+    get_forensic_service().add_spotlight_file(PREFS)
+    now = datetime.now()
+    app = _Harness()
+    async with app.run_test(size=(140, 30)) as pilot:
+        panel = app.query_one(FilesPanel)
+        await pilot.pause()
+        t = now.timestamp()
+        files.note_tool_read(PREFS, "emu", t - 1, t + 1)
+        panel.activity.show_all = True
+        panel.ingest(_items(*[_proc_open("sha256sum", PREFS)] * 3), now=now)
+        _keys(panel)
+        row = _row(panel, PREFS)
+        assert row.stats is None  # idle: nothing of the app's
+        assert panel.activity.paths[PREFS].first is None
+        assert str(panel._cells(row)[2]) == ""
+        # The AI tools' row snapshot: no events, not taken off twice.
+        panel.ingest(_items(_fse("FSE_CONTENT_MODIFIED", PREFS)), now=now)
+        (snap,) = [r for r in panel._highlight_rows_snapshot() if r["key"] == PREFS]
+        assert snap["count"] == 1
+        assert snap["first"] == now.timestamp()
+        await pilot.pause()
+
+
+@pytest.mark.parametrize(
+    ("temp", "target"),
+    [
+        (".org.chromium.Chromium.local_prefs.json.Ab3xYz", "local_prefs.json"),
+        (".org.chromium.Chromium.Ab3xYz", "Preferences"),
+        ("local_prefs.json.Ab3xYz", "local_prefs.json"),
+        (".local_prefs.json.Ab3xYz", "local_prefs.json"),
+        ("local_prefs.json~", "local_prefs.json"),
+        ("local_prefs.json.tmp", "local_prefs.json"),
+        ("local_prefs.json.new", "local_prefs.json"),
+        (".x.local_prefs.json-tmp", "local_prefs.json"),
+    ],
+)
+def test_common_temp_names_fold_onto_their_target(temp, target) -> None:
+    from sandroid.tui.widgets.files_panel import atomic_rename_target
+
+    model = FileActivity()
+    src, dst = f"{ROOT}/app_chrome/{temp}", f"{ROOT}/app_chrome/{target}"
+    model.ingest(_items(_fse("FSE_CREATE_FILE", src)), now=T0)
+    assert atomic_rename_target(model.paths[src]) is None  # no rename seen yet
+    model.ingest(_items(_fse("FSE_RENAME", src, dst)), now=T0)
+    assert atomic_rename_target(model.paths[src]) == dst
+
+
+def test_unrelated_renames_do_not_fold() -> None:
+    from sandroid.tui.widgets.files_panel import atomic_rename_target
+
+    model = FileActivity()
+    for src, dst in (
+        ("prefs.xml", "prefs.xml.bak"),  # a backup: longer than its source
+        ("a.json", "b.json"),
+        ("xlocal_prefs.json.tmp", "local_prefs.json"),  # no dot before it
+        ("other/local_prefs.json.tmp", "local_prefs.json"),  # another folder
+    ):
+        a, b = f"{ROOT}/files/{src}", f"{ROOT}/files/{dst}"
+        model.ingest(_items(_fse("FSE_CREATE_FILE", a)), now=T0)
+        model.ingest(_items(_fse("FSE_RENAME", a, b)), now=T0)
+        assert atomic_rename_target(model.paths[a]) is None, src
+
+
+@pytest.mark.asyncio
+async def test_three_chromium_saves_are_three_changes_via_temp_files(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(FilesPanel, "_selected_package", staticmethod(lambda: PKG))
+    folder = f"{ROOT}/app_chrome/Default"
+    final = f"{folder}/local_prefs.json"
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        temps = []
+        for n, suffix in enumerate(("Ab3xYz", "Q9w8E7", "zz11yy")):
+            temp = f"{folder}/.org.chromium.Chromium.local_prefs.json.{suffix}"
+            temps.append(temp)
+            at = T0 + timedelta(seconds=10 * n)
+            panel.ingest(
+                _items(
+                    _fse("FSE_CREATE_FILE", temp),
+                    _fse("FSE_CONTENT_MODIFIED", temp),
+                    _fse("FSE_CONTENT_MODIFIED", temp),
+                ),
+                now=at,
+            )
+            panel.ingest(
+                _items(_fse("FSE_RENAME", temp, final)),
+                now=at + timedelta(seconds=0.3),
+            )
+        keys = _keys(panel)
+        assert not set(temps) & set(keys)
+        row = _row(panel, final)
+        assert str(panel._cells(row)[3]) == "3×"
+        content = panel._inspector_for(row)
+        summary = _plain(_tab(content, "Summary"))
+        line = next(ln for ln in summary.splitlines() if ln.startswith("changes"))
+        assert line.split(None, 1)[1].strip() == "3 (12 events)"
+        changes = [
+            ln.rstrip() for ln in _plain(_tab(content, "Changes")).splitlines() if ln
+        ]
+        assert changes == [
+            "10:40:20  3 writes in 0.3 s, saved via temp file "
+            ".org.chromium.Chromium.local_prefs.json.zz11yy",
+            "10:40:10  3 writes in 0.3 s, saved via temp file "
+            ".org.chromium.Chromium.local_prefs.json.Q9w8E7",
+            "10:40:00  3 writes in 0.3 s, saved via temp file "
+            ".org.chromium.Chromium.local_prefs.json.Ab3xYz",
+        ]
+        await pilot.pause()
+
+
+def _words(model: FileActivity, path: str, i: int = -1) -> str:
+    from sandroid.tui.widgets.files_panel import change_words
+
+    return change_words(model.paths[path].changes[i]).plain
+
+
+def test_change_words_say_deleted_and_renamed_in_plain_words() -> None:
+    model = FileActivity()
+    _write_at(model, _fse("FSE_DELETE", AAID), 0)
+    assert _words(model, AAID) == "deleted"
+    old = f"{ROOT}/files/a.txt"
+    new = f"{ROOT}/files/b.txt"
+    _write_at(model, _fse("FSE_CREATE_FILE", old), 0)
+    _write_at(model, _fse("FSE_RENAME", old, new), 5)
+    assert _words(model, new) == "renamed from a.txt"
+    assert _words(model, old) == "1 write"  # the rename away came later
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", PREFS), 0)
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", PREFS), 0.2)
+    _write_at(model, _fse("FSE_DELETE", PREFS), 0.5)
+    assert _words(model, PREFS) == "2 writes in 0.5 s, then deleted"
+    moved = f"{ROOT}/files/c.txt"
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", moved), 0)
+    _write_at(model, _fse("FSE_RENAME", moved, f"{ROOT}/files/d.txt"), 1)
+    assert _words(model, moved) == "1 write in 1.0 s, then renamed to d.txt"
+
+
+def test_a_file_deleted_with_its_folder_says_so() -> None:
+    """Deleting a folder gives each known file its own delete change
+    (each file was deleted): its line says it went with its folder.
+    """
+    model = FileActivity()
+    bulk = f"{ROOT}/files/bulk"
+    model.ingest(
+        _items(*[_fse("FSE_CREATE_FILE", f"{bulk}/f_{i}") for i in range(2)]),
+        now=T0,
+    )
+    model.ingest(_items(_fse("FSE_DELETE", bulk)), now=T0 + timedelta(seconds=10))
+    for i in range(2):
+        act = model.paths[f"{bulk}/f_{i}"]
+        assert act.change_count == 2
+        assert act.changes[-1].deleted
+        assert _words(model, f"{bulk}/f_{i}") == "deleted with its folder"
+        assert _words(model, f"{bulk}/f_{i}", 0) == "1 write"
+    # The file's own delete is no folder's.
+    _write_at(model, _fse("FSE_CREATE_FILE", f"{bulk}/f_0"), 20)
+    _write_at(model, _fse("FSE_DELETE", f"{bulk}/f_0"), 21)
+    assert _words(model, f"{bulk}/f_0") == "1 write in 1.0 s, then deleted"
+
+
+@pytest.mark.asyncio
+async def test_the_changes_tab_says_deleted_with_its_folder(monkeypatch) -> None:
+    monkeypatch.setattr(FilesPanel, "_selected_package", staticmethod(lambda: PKG))
+    bulk = f"{ROOT}/files/bulk"
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.ingest(_items(_fse("FSE_CREATE_FILE", f"{bulk}/f_0")), now=T0)
+        panel.ingest(_items(_fse("FSE_DELETE", bulk)), now=T0 + timedelta(seconds=10))
+        _keys(panel)
+        text = _plain(_tab(panel._inspector_for(_row(panel, f"{bulk}/f_0")), "Changes"))
+        lines = [ln.rstrip() for ln in text.splitlines() if ln]
+        assert lines == ["10:40:10  deleted with its folder", "10:40:00  1 write"]
+        await pilot.pause()
+
+
+def test_companion_deletes_at_close_are_no_change_and_no_d() -> None:
+    """SQLite deletes ``-wal`` / ``-shm`` when it closes the database: no
+    change of it, never "deleted", no ``D``; a checkpoint into the main
+    file still counts.
+    """
+    model = FileActivity()
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", DB + "-wal"), 0)
+    _write_at(model, _fse("FSE_DELETE", DB + "-wal"), 10)
+    _write_at(model, _fse("FSE_DELETE", DB + "-shm"), 10.1)
+    act = model.paths[DB]
+    assert act.change_count == 1
+    assert not act.changes[-1].deleted
+    assert not act.deleted
+    assert "D" not in [letter for letter, _c in act.op_letters()]
+    assert act.ops == {"modify": 1, "delete-wal": 1, "delete-shm": 1}
+    assert act.stats(None).changes == 1
+    # Also inside an open change: it never marks it deleted.
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", DB + "-wal"), 20)
+    _write_at(model, _fse("FSE_DELETE", DB + "-wal"), 20.5)
+    assert act.change_count == 2
+    assert not act.changes[-1].deleted
+    assert act.changes[-1].writes == 1
+    # The WAL checkpoint: a write of the main file is a change.
+    _write_at(model, _fse("FSE_CONTENT_MODIFIED", DB), 30)
+    assert act.change_count == 3
+    # A row with only companion deletes is no activity by default.
+    other = f"{ROOT}/databases/other.db"
+    _write_at(model, _fse("FSE_DELETE", other + "-shm"), 40)
+    model.visibility = {"noise": "verbose"}
+    assert model.hide_reason(model.paths[other]) == "open-only"
+
+
+@pytest.mark.asyncio
+async def test_a_segment_summary_gives_this_part_and_the_session() -> None:
+    """The count cell shows the viewed segment's changes; the Summary gave
+    the session's only, so the two numbers disagreed.
+    """
+    app = _Harness()
+    async with app.run_test(size=(160, 40)) as pilot:
+        panel = app.query_one(FilesPanel)
+        panel.drop_mark("tap", T0 + timedelta(seconds=7))
+        for second in (0, 5, 10, 20):
+            panel.ingest(
+                _items(_fse("FSE_CONTENT_MODIFIED", PREFS)),
+                now=T0 + timedelta(seconds=second),
+            )
+        assert panel.segment == 1
+        _keys(panel)
+        row = _row(panel, PREFS)
+        assert str(panel._cells(row)[3]) == "2×"
+        summary = _plain(_tab(panel._inspector_for(row), "Summary"))
+        line = next(ln for ln in summary.splitlines() if ln.startswith("changes"))
+        assert line.split(None, 1)[1].strip() == (
+            "2 in this part (2 events) · 4 in the session (4 events)"
+        )
+        panel._segment = None
+        panel.refresh_rows()
+        summary = _plain(_tab(panel._inspector_for(_row(panel, PREFS)), "Summary"))
+        line = next(ln for ln in summary.splitlines() if ln.startswith("changes"))
+        assert line.split(None, 1)[1].strip() == "4 (4 events)"
+        await pilot.pause()
