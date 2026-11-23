@@ -2020,8 +2020,13 @@ _MATCHED_BY_HASH = "apk_hash"
 _MATCHED_BY_PACKAGE = "package"
 
 
-def _last_static_line(ctx: ReportContext) -> dict[str, Any] | None:
-    """The last ``static/insight`` line up to the end of the scope."""
+def _static_line_for(
+    ctx: ReportContext, packages: list[str]
+) -> dict[str, Any] | None:
+    """The last ``static/insight`` line up to the end of the scope for one of
+    ``packages`` (the scope's apps); any package only when the scope names
+    none.
+    """
     end = ctx.span[1] if ctx.span else None
     last = None
     for line in ctx.lines:
@@ -2029,19 +2034,18 @@ def _last_static_line(ctx: ReportContext) -> dict[str, Any] | None:
             continue
         if end is not None and line.get("_ts") is not None and line["_ts"] > end:
             break
+        package = _data(line).get("package") or line.get("pkg")
+        if packages and package not in packages:
+            continue
         last = line
     return last
 
 
 def _scope_packages(ctx: ReportContext, hits: list[Any]) -> list[str]:
-    """Packages of the scope's privacy hits, then of its recordings."""
+    """The scope's apps: the recordings' app first, then the packages of the
+    scope's privacy hits, most hits first.
+    """
     out: list[str] = []
-    for hit in hits:
-        src = getattr(hit, "source", None) or {}
-        sender = src.get("package") if src.get("type") == "file" else src.get("app")
-        for pkg in str(sender or "").split(","):
-            if pkg and pkg not in out:
-                out.append(pkg)
     for rec in ctx.recordings:
         for row in rec.get("rows") or []:
             if (
@@ -2052,6 +2056,14 @@ def _scope_packages(ctx: ReportContext, hits: list[Any]) -> list[str]:
                 and str(row[1]) not in out
             ):
                 out.append(str(row[1]))
+    counts: Counter[str] = Counter()
+    for hit in hits:
+        src = getattr(hit, "source", None) or {}
+        sender = src.get("package") if src.get("type") == "file" else src.get("app")
+        for pkg in str(sender or "").split(","):
+            if pkg:
+                counts[pkg] += 1
+    out += [pkg for pkg, _n in counts.most_common() if pkg not in out]
     return out
 
 
@@ -2066,7 +2078,8 @@ def _static_privacy_source(
     from sandroid.services.app_info_service import ApkCache, load_insight_results
 
     cache = ApkCache()
-    line = _last_static_line(ctx)
+    packages = _scope_packages(ctx, hits)
+    line = _static_line_for(ctx, packages)
     package = None
     if line is not None:
         d = _data(line)
@@ -2081,19 +2094,20 @@ def _static_privacy_source(
             if insight is not None:
                 static = SimpleNamespace(insight=insight, meta=meta)
                 return static, package or (meta or {}).get("package"), _MATCHED_BY_HASH
-    packages = [package] if package else _scope_packages(ctx, hits)
-    for pkg in packages:
+    candidates = [package] if package else packages
+    for pkg in candidates:
         for _key, meta in cache.find(pkg):
             insight = load_insight_results(meta)
             if insight is not None:
                 static = SimpleNamespace(insight=insight, meta=meta)
                 return static, pkg, _MATCHED_BY_PACKAGE
-    return None, packages[0] if packages else None, None
+    return None, candidates[0] if candidates else None, None
 
 
-def _privacy_covered(ctx: ReportContext, fp: str | None) -> bool:
-    """The privacy scan covered at least one item (for ``fp``) in this
-    folder: only then can a type be "not seen" rather than "not checked".
+def _privacy_covered(ctx: ReportContext, fp: str | None, scope: Any = None) -> bool:
+    """The privacy scan covered at least one item (for ``fp``, and in a run
+    report inside the run's windows or for its run id): only then can a type
+    be "not seen" rather than "not checked".
     """
     if ctx.timeline_dir is None:
         return False
@@ -2115,12 +2129,51 @@ def _privacy_covered(ctx: ReportContext, fp: str | None) -> bool:
                     continue
                 if fp and item.get("fp") not in (None, "", fp):
                     continue
+                if scope is not None and not _covers_line(scope, item):
+                    continue
                 return True
     except OSError:
         return False
     except Exception:
         logger.debug("Report: privacy coverage unreadable", exc_info=True)
     return False
+
+
+def _covers_line(scope: Any, item: Mapping[str, Any]) -> bool:
+    """A coverage line belongs to a run: its run id, or its scan time in one
+    of the run's windows.
+    """
+    run_id = getattr(scope, "run_id", None)
+    if run_id and item.get("run_id") == run_id:
+        return True
+    at = _num(item.get("at"))
+    windows = getattr(scope, "windows", ()) or ()
+    return at is not None and any(a <= at <= b for a, b in windows)
+
+
+def _applied_value_kinds(
+    ctx: ReportContext, last: dict[str, Any] | None
+) -> dict[str, str]:
+    """``{profile value id: kind}`` from the frozen apply record of ``last``
+    (custom value ids keep their kind); ``{}`` when it cannot be read.
+    """
+    rel = _ref(last).get("path") if last is not None else None
+    if not rel or ctx.timeline_dir is None:
+        return {}
+    try:
+        import tomllib
+
+        with open(ctx.timeline_dir / str(rel), "rb") as handle:
+            values = tomllib.load(handle).get("values")
+    except Exception:
+        return {}
+    if not isinstance(values, dict):
+        return {}
+    return {
+        str(vid): str(v.get("kind"))
+        for vid, v in values.items()
+        if isinstance(v, dict) and v.get("kind")
+    }
 
 
 def build_privacy_static(ctx: ReportContext) -> dict:
@@ -2142,17 +2195,11 @@ def build_privacy_static(ctx: ReportContext) -> dict:
     hits = [h for h in hits if scope is None or scope.covers(h)]
     static, package, matched_by = _static_privacy_source(ctx, hits)
     if static is None:
-        return {
-            "blocks": [
-                _text(
-                    "No static analysis of the app was found for this report "
-                    "(a in the App lens runs it)."
-                )
-            ]
-        }
+        text = "No static analysis of the app was found for this report."
+        return {"blocks": [_text(text)]}
     state, words = sp.privacy_state(static)
     if state != "analysed":
-        return {"blocks": [_text(f"Static privacy: {words}.")]}
+        return {"blocks": [_text(f"Static privacy: {sp.report_words(words)}.")]}
     summary = static.insight["privacy_analysis"]
     last = _last_applied(ctx)
     applied = _applied_values(ctx, last)
@@ -2161,9 +2208,12 @@ def build_privacy_static(ctx: ReportContext) -> dict:
     )
     if fp:
         hits = [h for h in hits if getattr(h, "fp", "") in ("", fp)]
-    observable = sp.observable_types([m.id for m in applied[1]] if applied else [])
-    covered = _privacy_covered(ctx, fp or None)
-    seen = sp.join(summary, hits, package, observable, True, {})
+    kinds = _applied_value_kinds(ctx, last)
+    observable = sp.observable_types(
+        [m.id for m in applied[1]] if applied else [], kinds
+    )
+    covered = _privacy_covered(ctx, fp or None, scope)
+    seen = sp.join(summary, hits, package, observable, True, kinds)
     for dt, s in list(seen.items()):
         if s.state in ("sent", "stored"):
             continue
@@ -2175,12 +2225,19 @@ def build_privacy_static(ctx: ReportContext) -> dict:
     leaving = sum(1 for s in seen.values() if s.state == "sent")
     who = package or "the app"
     if total:
+        parts = [
+            f"{counts.get('likely_collected') or 0} that bundled SDKs document",
+            f"{counts.get('may_be_collected') or 0} that the code can access",
+            f"{counts.get('possible') or 0} possible ones",
+        ]
+        off = counts.get("switched_off_in_manifest") or 0
+        if off:
+            parts.append(f"{off} switched off in the manifest")
         text = (
             f"Dexray Insight's static privacy analysis of {who} lists "
-            f"{_plural(total, 'data type')}: {counts.get('likely_collected') or 0} "
-            f"that bundled SDKs document, {counts.get('may_be_collected') or 0} "
-            f"that the code can access and {counts.get('possible') or 0} possible "
-            "ones."
+            f"{_plural(total, 'data type')}: "
+            + ", ".join(parts[:-1])
+            + f" and {parts[-1]}."
         )
     else:
         text = (
@@ -2198,7 +2255,7 @@ def build_privacy_static(ctx: ReportContext) -> dict:
     if matched_by == _MATCHED_BY_PACKAGE:
         text += " The static result is matched by package name, not by APK hash."
     if words:
-        text += f" The analysis is {words}."
+        text += f" The analysis is {sp.report_words(words)}."
     blocks: list[dict] = [_text(text)]
     blocks.append(_heading("Draft data safety label", 2))
     blocks.append(

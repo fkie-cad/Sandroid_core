@@ -1136,7 +1136,7 @@ class TestPrivacyStatic:
             results["privacy_analysis"] = section
         return ais.record_insight_result(["5" * 64], results)
 
-    def _seed(self, session, *, coverage=True, line=True, key=None):
+    def _seed(self, session, *, coverage=True, line=True, key=None, at=None):
         import tomli_w
 
         from sandroid.core.privacy_markers import Marker
@@ -1180,7 +1180,8 @@ class TestPrivacyStatic:
         )
         if coverage:
             (folder / "privacy" / "coverage.jsonl").write_text(
-                json.dumps({"key": "flow:f20", "fp": "fp1", "skip": None}) + "\n"
+                json.dumps({"key": "flow:f20", "fp": "fp1", "skip": None, "at": at})
+                + "\n"
             )
 
     def _table(self, section) -> dict:
@@ -1219,7 +1220,9 @@ class TestPrivacyStatic:
         assert self._row(table, "Device or other IDs") == [
             "Device or other IDs",
             "SDK documents it",
-            "Adjust, Braze, unattributed · 4 call sites · AD_ID",
+            "Adjust, Braze, unattributed · 4 call sites · AD_ID · documented by "
+            "Google Analytics for Firebase, Firebase Crashlytics, Google Mobile "
+            "Ads (AdMob)",
             "high",
             "sent to Adjust",
         ]
@@ -1282,6 +1285,79 @@ class TestPrivacyStatic:
         finally:
             sp.reset_privacy_layer_cache()
 
+    def test_the_static_line_of_the_scope_app_wins(self, session, cache):
+        """Analysing another app later must not replace the scope app's
+        label: its hits name the app.
+        """
+        key = self._record(cache)
+        other = cache.record_insight_result(
+            ["6" * 64],
+            {
+                "apk_overview": {"general_info": {"package_name": "org.other"}},
+                "privacy_analysis": {
+                    "schema_version": 1, "status": "failure", "errors": ["x"]
+                },
+            },
+        )  # fmt: skip
+        self._seed(session, key=key)
+        session.tl.add(
+            30, "static", "insight", "static analysis of org.other",
+            pkg="org.other", data={"apk_key": other, "package": "org.other"},
+        )  # fmt: skip
+        session.tl.write()
+        section = _section(_build(session), "privacy_static")
+        assert section["blocks"][0]["text"].startswith(
+            "Dexray Insight's static privacy analysis of com.x lists"
+        )
+        assert "matched by package name" not in section["blocks"][0]["text"]
+
+    def test_scope_packages_prefer_the_recording_app(self):
+        ctx = SimpleNamespace(
+            recordings=[{"rows": [["Recording", "r1"], ["App", "com.rec"]]}]
+        )
+        hits = [
+            _hit("gaid", 1, app="com.a"),
+            _hit("gaid", 2, app="com.b"),
+            _hit("gaid", 3, app="com.b"),
+            _hit("gaid", 4, app="com.rec"),
+        ]
+        assert report_engine._scope_packages(ctx, hits) == [
+            "com.rec", "com.b", "com.a"
+        ]  # fmt: skip
+
+    def test_run_scope_coverage_outside_the_window_is_not_checked(
+        self, session, cache
+    ):
+        from sandroid.services.privacy_scan import RunScope
+
+        key = self._record(cache)
+        self._seed(session, key=key, at=100.0)
+        ctx = SimpleNamespace(timeline_dir=session.tl.folder)
+        inside = RunScope("run-1", ((50.0, 150.0),))
+        outside = RunScope("run-1", ((200.0, 300.0),))
+        assert report_engine._privacy_covered(ctx, "fp1", None)
+        assert report_engine._privacy_covered(ctx, "fp1", inside)
+        assert not report_engine._privacy_covered(ctx, "fp1", outside)
+        by_id = session.tl.folder / "privacy" / "coverage.jsonl"
+        by_id.write_text(json.dumps({"key": "k", "skip": None, "run_id": "run-1"}))
+        assert report_engine._privacy_covered(ctx, "fp1", outside)
+
+    def test_custom_value_ids_keep_their_kind(self, session):
+        import tomli_w
+
+        folder = session.tl.folder
+        (folder / "identity").mkdir(exist_ok=True)
+        record = {"fingerprint": "fp1", "values": {"work_ad": {"kind": "gaid"}}}
+        (folder / "identity" / "002.toml").write_text(tomli_w.dumps(record))
+        ctx = SimpleNamespace(timeline_dir=folder)
+        last = {"ref": {"path": "identity/002.toml"}}
+        kinds = report_engine._applied_value_kinds(ctx, last)
+        assert kinds == {"work_ad": "gaid"}
+        from sandroid.services import static_privacy as sp
+
+        assert sp.observable_types(["work_ad"], kinds) == {"identifiers.other"}
+        assert report_engine._applied_value_kinds(ctx, None) == {}
+
     def test_a_failed_section_says_so(self, session, cache):
         failed = {"schema_version": 1, "status": "failure", "errors": ["oom"]}
         key = self._record(cache, section=failed)
@@ -1291,8 +1367,7 @@ class TestPrivacyStatic:
             {
                 "type": "text",
                 "level": "info",
-                "text": "Static privacy: privacy analysis failed: oom; press a "
-                "to retry.",
+                "text": "Static privacy: privacy analysis failed: oom.",
             }
         ]
 
