@@ -556,47 +556,125 @@ async def test_recording_shows_in_the_pill() -> None:
 # --------------------------------------------------------------------------
 
 
-async def test_b_then_digit_toggles_bypass(monkeypatch) -> None:
+def _bypass_dialog_env(monkeypatch, on=("ssl",)):
+    """The App lens with ``on`` turned on; records Save and Objection."""
     from sandroid.tui.app import SandroidTUI
-    from sandroid.tui.widgets.spotlight_panel import BypassChordModal, SpotlightPanel
+    from sandroid.tui.widgets.spotlight_panel import SpotlightPanel
 
-    toggles: list[str] = []
+    applied: list[dict[str, bool]] = []
     objection: list[int] = []
+    monkeypatch.setattr(SpotlightPanel, "_on_categories", lambda self: list(on))
     monkeypatch.setattr(
-        SpotlightPanel, "action_toggle_bypass", lambda self, c: toggles.append(c)
+        SpotlightPanel, "apply_bypass_changes", lambda self, c: applied.append(c)
     )
     monkeypatch.setattr(
         SandroidTUI, "action_objection", lambda self: objection.append(1)
     )
+    return applied, objection
+
+
+def _bypass_rows(screen) -> dict[str, str]:
+    from textual.widgets import Static
+
+    return {
+        row.id.removeprefix("bypass-row-"): str(row.render())
+        for row in screen.query(".bypass-row").results(Static)
+    }
+
+
+async def test_b_dialog_toggles_several_and_stays_open(monkeypatch) -> None:
+    """Digits, Space and Up/Down change the rows; the dialog stays open."""
+    from sandroid.tui.widgets.spotlight_panel import BypassChordModal
+
+    applied, _objection = _bypass_dialog_env(monkeypatch)
     app = _app()
     async with app.run_test(size=SIZE) as pilot:
         await boot(app, pilot)
         assert app.focused.id == "spotlight-panel"
         await pilot.press("b")
         await settle(pilot)
-        assert isinstance(app.screen, BypassChordModal)
-        await pilot.press("2")
+        modal = app.screen
+        assert isinstance(modal, BypassChordModal)
+        await pilot.press("2", "3", "1")
+        await settle(pilot)
+        assert app.screen is modal  # still open after three toggles
+        rows = _bypass_rows(modal)
+        assert "● on" in rows["root"]
+        assert "● on" in rows["frida"]
+        assert "○ off" in rows["ssl"]
+        await pilot.press("3")  # back off: no change any more
+        # A digit highlights its row: Down from 3 Frida, Space turns 4 Debug on.
+        await pilot.press("down", "space")
+        await settle(pilot)
+        assert app.screen is modal
+        assert modal.changes == {"ssl": False, "root": True, "debug": True}
+        assert "● on" in _bypass_rows(modal)["debug"]
+        assert applied == []  # nothing applied before Save
+        footer = str(modal.query_one("KeyHintFooter").render())
+        assert "Enter save" in footer
+        assert footer.endswith("Esc cancel")
+
+
+async def test_b_dialog_save_applies_the_changes_at_once(monkeypatch) -> None:
+    """Enter (or the Save button) applies exactly the changed categories."""
+    from sandroid.tui.widgets.spotlight_panel import BypassChordModal
+
+    applied, _objection = _bypass_dialog_env(monkeypatch, on=("ssl", "debug"))
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        await boot(app, pilot)
+        await pilot.press("b", "2", "1", "6", "6", "enter")
         await settle(pilot)
         assert type(app.screen).__name__ == "MainScreen"
-        assert toggles == ["root"]
-        assert app.screen.active_lens == "app"  # the digit did not switch lens
-        await pilot.press("b", "o")
+        assert app.screen.active_lens == "app"  # the digits did not switch lens
+        assert applied == [{"ssl": False, "root": True}]
+        await pilot.press("b", "5")
+        await settle(pilot)
+        assert isinstance(app.screen, BypassChordModal)
+        await pilot.click("#bypass-save")
+        await settle(pilot)
+        assert type(app.screen).__name__ == "MainScreen"
+        assert applied[-1] == {"integrity": True}
+        await pilot.press("b", "enter")  # Save without a change: nothing to do
+        await settle(pilot)
+        assert type(app.screen).__name__ == "MainScreen"
+        assert len(applied) == 2
+
+
+async def test_b_dialog_escape_applies_nothing(monkeypatch) -> None:
+    applied, objection = _bypass_dialog_env(monkeypatch)
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        await boot(app, pilot)
+        await pilot.press("b", "1", "2", "4", "escape")
+        await settle(pilot)
+        assert type(app.screen).__name__ == "MainScreen"
+        await pilot.press("b", "3")
+        await settle(pilot)
+        await pilot.click("#bypass-cancel")
+        await settle(pilot)
+        assert type(app.screen).__name__ == "MainScreen"
+        assert applied == []
+        assert objection == []
+
+
+async def test_b_dialog_objection_still_works(monkeypatch) -> None:
+    """``o`` (and ``b`` again) opens Objection; unsaved toggles are dropped."""
+    applied, objection = _bypass_dialog_env(monkeypatch)
+    app = _app()
+    async with app.run_test(size=SIZE) as pilot:
+        await boot(app, pilot)
+        await pilot.press("b", "2", "o")
         await settle(pilot)
         assert objection == [1]
-        await pilot.press("b")
+        assert applied == []
+        await pilot.press("b", "b")
         await settle(pilot)
-        await pilot.press("escape")
-        await settle(pilot)
-        assert toggles == ["root"]
-        assert type(app.screen).__name__ == "MainScreen"
-        await pilot.press("b", "6")
-        await settle(pilot)
-        assert toggles == ["root", "emulator"]
-        assert app.screen.active_lens == "app"
+        assert objection == [1, 1]
+        assert applied == []
         await pilot.press("t")  # retired TrigDroid key: opens nothing
         await settle(pilot)
         assert type(app.screen).__name__ == "MainScreen"
-        assert toggles == ["root", "emulator"]
 
 
 async def test_zero_and_s_open_the_snapshot_picker() -> None:
@@ -1143,7 +1221,7 @@ async def test_help_fits_small_terminals_and_lists_every_global_key(size) -> Non
             "Sessions",
         ]
         bypass = rows.index(next(r for r in rows if "b bypass" in r))
-        section = rows[bypass + 1 : bypass + 8]
+        section = rows[bypass + 1 : bypass + 12]
         assert sum("Objection" in r for r in section) == 1
         await pilot.press("escape")
 

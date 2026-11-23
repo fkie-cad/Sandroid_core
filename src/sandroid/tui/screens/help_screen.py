@@ -172,6 +172,9 @@ _LENS_EXTRA_ROWS: dict[str, list[tuple[str, str, tuple[str, ...]]]] = {
         ("Tab / Shift+Tab", "Next / previous section", ("tab", "shift+tab")),
         ("{ / } *", "Hooks list (Shift+H): pick an app / select it", ()),
     ],
+    "App lens › b bypass": [
+        ("Esc", "Close without saving the changes", ("escape",)),
+    ],
     "Network lens": [
         ("Enter", "Inspect the selected flow", ("enter",)),
         ("Esc", "Clear the / filter, then leave the AI filter (H)", ()),

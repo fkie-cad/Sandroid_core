@@ -131,6 +131,61 @@ async def test_b_emulator_on_a_running_app_offers_a_restart(monkeypatch):
         assert ran == []
 
 
+class _RecordingBypass:
+    """BypassService double that records each toggle (stopped app: arm only)."""
+
+    def __init__(self, on=()):
+        self.on: set[str] = set(on)
+        self.toggled: list[str] = []
+
+    def on_categories(self):
+        return sorted(self.on)
+
+    def toggle(self, category):
+        self.toggled.append(category)
+        self.on ^= {category}
+        now_on = category in self.on
+        return now_on, f"{category} {'armed' if now_on else 'off'}"
+
+    def is_active(self, category):
+        return False
+
+    def applies_at_spawn(self, category):
+        return False
+
+    def display_name(self, category):
+        return category
+
+
+async def test_save_applies_exactly_the_changed_bypasses_in_one_job(monkeypatch):
+    """The Bypass dialog's Save: each changed category toggled once, in the
+    dialog's row order, one notification; unchanged ones are not touched.
+    """
+    _panel_env(monkeypatch, pid=None)
+    bypass = _RecordingBypass(on=("ssl", "debug"))
+    monkeypatch.setattr(SpotlightPanel, "_bypass", staticmethod(lambda: bypass))
+    notes: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        SpotlightPanel, "_notify", lambda self, m, s="information": notes.append((m, s))
+    )
+    app = _Harness()
+    async with app.run_test(size=(120, 30)) as pilot:
+        await settle(pilot)
+        panel = app.query_one(SpotlightPanel)
+        # "debug": True is already so (e.g. changed since the dialog opened).
+        panel.apply_bypass_changes(
+            {"emulator": True, "ssl": False, "debug": True, "root": True}
+        )
+        await until(pilot, lambda: notes)
+        assert bypass.toggled == ["ssl", "root", "emulator"]
+        assert bypass.on == {"root", "debug", "emulator"}
+        assert notes == [("ssl off · root armed · emulator armed", "information")]
+        panel.apply_bypass_changes({})  # Save without a change: nothing runs
+        await settle(pilot)
+        assert bypass.toggled == ["ssl", "root", "emulator"]
+        assert len(notes) == 1
+
+
 def test_header_shows_the_run_state_and_no_mode(monkeypatch):
     svc, _ran = _panel_env(monkeypatch)
     panel = SpotlightPanel()

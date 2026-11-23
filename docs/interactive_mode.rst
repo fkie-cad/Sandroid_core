@@ -179,11 +179,15 @@ lens focused:
   Shift+``R`` restart with the armed hooks, Shift+``K`` kill the app and stop
   its tools (the bypasses that were on stay armed, so ``Space`` starts with
   them), Shift+``X`` clear the selection
-- ``b`` then ``1``-``6`` toggles/arms the Frida bypass categories **SSL**,
+- ``b`` opens the **Bypass** dialog for the Frida bypass categories **SSL**,
   **Root**, **Frida**, **Debug**, **Integrity**
   (PairIP/licensing/attestation) and **Emulator** (Build profile, qemu
   properties, emulator files, telephony; arm it before Start, since apps
-  check this at startup); ``b`` then ``o`` (or ``b`` again) opens
+  check this at startup). ``1``-``6`` (or ``Space`` on the highlighted row,
+  ``Up``/``Down`` to move, or a click) turn categories on or off inside the
+  dialog; ``Enter`` (or **Save**) applies all changes at once: live in a
+  running app, armed for the next Start of a stopped one. ``Esc`` changes
+  nothing. ``b`` then ``o`` (or ``b`` again) opens
   the Objection shell (elsewhere ``b`` opens it directly). Objection loads no
   bypass hooks of its own: the ``b`` categories (BypassService) are the only
   source of bypasses. ``Ctrl+P`` toggles SSL unpinning globally. Dexray

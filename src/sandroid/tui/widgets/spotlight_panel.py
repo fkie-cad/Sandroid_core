@@ -54,10 +54,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# (chord digit, category, label) for the immediate bypass toggles: ``b`` then
-# the digit (BypassChordModal). Built from the one digit table the Objection
-# modal uses too (``BYPASS_KEYS``). All bypass tiers are experimental: the
-# hint after the toggles says so once (not "(exp.)" after each of the six).
+# (digit, category, label) for the bypass toggles: ``b`` opens the Bypass
+# dialog (BypassChordModal), where the digit turns a category on or off.
+# Built from the one digit table the Objection modal uses too
+# (``BYPASS_KEYS``).
 _BYPASS_TOGGLES = list(BYPASS_KEYS)
 
 # Clickable action-cell id -> panel action method. Routed from
@@ -417,9 +417,10 @@ class SpotlightPanel(Widget):
     """Bottom-left panel: spotlight app status + live state + actions.
 
     Bindings (when focused):
-        b then 1-6: toggle/arm SSL / Root / Frida / Debug / Integrity /
-                 Emulator bypass
-                 (``b`` then ``o`` launches Objection, the global ``b``)
+        b:       the Bypass dialog: 1-6 turn SSL / Root / Frida / Debug /
+                 Integrity / Emulator on or off, Enter saves them all at
+                 once, Esc changes nothing (``o`` launches Objection, the
+                 global ``b``)
         Space:   primary (Start if stopped · Resume if paused; never restarts)
         Enter:   inspect the selected section row (MainScreen → Inspector)
         /:       filter the rows of all sections (Esc clears)
@@ -442,9 +443,9 @@ class SpotlightPanel(Widget):
     ``z`` and ``u`` are no global keys (``u`` is the Files lens's pull, in
     that lens only), and the focused section tables (DataTable) bind none of
     Space / ``/`` / ``z`` / ``u`` / ``b``.
-    Digits are the global lens keys, so the bypass toggles are a ``b`` chord
-    (shadowing the global ``b`` = Objection only while this lens has focus;
-    the chord offers Objection as ``o``).
+    Digits are the global lens keys, so the bypass toggles are in a ``b``
+    dialog (shadowing the global ``b`` = Objection only while this lens has
+    focus; the dialog offers Objection as ``o``).
     The action row is also clickable.
     """
 
@@ -964,8 +965,7 @@ class SpotlightPanel(Widget):
             lines.append(
                 row(
                     "b bypass:",
-                    f"{state} [{c.dim}](b then 1-{len(_BYPASS_TOGGLES)}, "
-                    "experimental)[/]",
+                    f"{state} [{c.dim}](b then 1-{len(_BYPASS_TOGGLES)})[/]",
                     " ",
                 )
             )
@@ -991,18 +991,12 @@ class SpotlightPanel(Widget):
                 used, extra = 0, length
             rows[-1].append(markup)
             used += extra
-        # The hint follows the toggles in the longest form that fits (said
-        # once for all six, not "(exp.)" after each). Never a row of its own:
-        # a taller body can bring a scrollbar, which makes the lens narrow.
-        n = len(_BYPASS_TOGGLES)
-        for hint in (
-            f"b then 1-{n} · experimental · armed ones apply on Start",
-            f"b then 1-{n} · experimental",
-            "experimental",
-        ):
-            if used + len(gap) + len(hint) <= room:
-                rows[-1].append(f"[{c.dim}]{hint}[/]")
-                break
+        # The key hint follows the toggles when it fits. Never a row of its
+        # own: a taller body can bring a scrollbar, which makes the lens
+        # narrow.
+        hint = f"b then 1-{len(_BYPASS_TOGGLES)}"
+        if used + len(gap) + len(hint) <= room:
+            rows[-1].append(f"[{c.dim}]{hint}[/]")
         lines.append(row("bypass", gap.join(rows[0])))
         lines += [" " * (width + 3) + gap.join(r) for r in rows[1:]]
         if identity:
@@ -1552,13 +1546,15 @@ class SpotlightPanel(Widget):
     # -- bypass toggles ---------------------------------------------------
 
     def action_bypass_chord(self) -> None:
-        """``b``: open the bypass chord; a digit toggles, ``o`` = Objection."""
+        """``b``: open the Bypass dialog; Save applies the changed categories
+        at once, ``o`` = Objection.
+        """
         try:
             on = set(self._on_categories())
         except Exception:
             on = set()
 
-        def on_pick(choice: str | None) -> None:
+        def on_pick(choice: dict[str, bool] | str | None) -> None:
             if not choice:
                 return
             if choice == "objection":
@@ -1566,44 +1562,77 @@ class SpotlightPanel(Widget):
                 if action is not None:
                     action()
                 return
-            self.action_toggle_bypass(choice)
+            if isinstance(choice, dict):
+                self.apply_bypass_changes(choice)
 
         self.app.push_screen(BypassChordModal(on), on_pick)
 
     def action_toggle_bypass(self, category: str) -> None:
-        """Toggle/arm a bypass category via the process-wide BypassService.
+        """Toggle one bypass category (see :meth:`apply_bypass_changes`)."""
+        try:
+            on = category in self._bypass().on_categories()
+        except Exception:
+            on = False
+        self.apply_bypass_changes({category: not on})
+
+    def apply_bypass_changes(self, changes: dict[str, bool]) -> None:
+        """Turn bypass categories on / off via the process-wide BypassService.
+
+        ``changes`` maps a category to its wanted state (the Bypass dialog's
+        Save). Each one whose state differs is toggled, in the dialog's row
+        order, in ONE background job: on a running app each change flips
+        live (as one toggle did before), on a stopped one it is armed /
+        disarmed for the next Start. One notification lists the results.
 
         Runs off the UI thread: toggling a category on against a running app
         loads/flips the combined Frida script, which can block on script
         readiness — synchronously here would freeze the whole TUI.
 
         ``toggle`` returns ``(now_on, msg)`` where the first element is *state*,
-        not success, so the closure returns ``(True, msg)`` — otherwise
-        ``_run_action_bg``'s severity-from-bool would redden a successful
-        turn-OFF (``now_on=False``).
+        not success: a turn-ON that comes back off failed, a turn-OFF is
+        never an error.
         """
-        if not self._require_package():
+        if not changes or not self._require_package():
             return
+        order = [cat for _key, cat, _label in _BYPASS_TOGGLES]
+        wanted = sorted(
+            changes.items(),
+            key=lambda kv: order.index(kv[0]) if kv[0] in order else len(order),
+        )
 
         def _work() -> tuple[bool, str]:
-            now_on, msg = self._bypass().toggle(category)
-            if now_on and self._bypass().is_active(category):
-                try:
-                    early = self._bypass().applies_at_spawn(category)
-                except Exception:
-                    early = False
-                if early:
-                    self._post(self._offer_restart_for, category)
-            return True, msg
+            bypass = self._bypass()
+            ok, msgs, early = True, [], None
+            for category, on in wanted:
+                if (category in bypass.on_categories()) == on:
+                    continue  # already so (changed since the dialog opened)
+                now_on, msg = bypass.toggle(category)
+                msgs.append(msg)
+                if on and not now_on:
+                    ok = False
+                elif now_on and early is None and bypass.is_active(category):
+                    try:
+                        if bypass.applies_at_spawn(category):
+                            early = category
+                    except Exception:
+                        pass
+            if early is not None:
+                self._post(self._offer_restart_for, early)
+            return ok, " · ".join(msgs) or "Bypasses unchanged"
 
-        label = f"toggle {category}"
-        # Only an ON toggle against a live (non-paused) process attaches Frida.
-        # OFF, arm-only (app stopped, applied on Start), and paused-spawn
-        # toggles keep the fast path; Start is already frida-gated by
-        # _run_frida_action. turning_on mirrors toggle()'s armed-or-active check
-        # (on_categories); needs_frida mirrors BypassService._spotlight_running.
-        turning_on = category not in self._bypass().on_categories()
-        needs_frida = turning_on and (
+        # Only an ON change against a live (non-paused) process attaches
+        # Frida. OFF, arm-only (app stopped, applied on Start), and
+        # paused-spawn changes keep the fast path; Start is already
+        # frida-gated by _run_frida_action. turning_on mirrors toggle()'s
+        # armed-or-active check (on_categories); needs_frida mirrors
+        # BypassService._spotlight_running.
+        try:
+            on_now = set(self._bypass().on_categories())
+        except Exception:
+            on_now = set()
+        turning_on = [cat for cat, on in wanted if on and cat not in on_now]
+        label = "bypass " + ", ".join(cat for cat, _on in wanted)
+        needs_frida = bool(turning_on) and (
             self._safe_pid() is not None and not self._is_paused()
         )
         if needs_frida and not self._frida_server_running():
@@ -1611,7 +1640,7 @@ class SpotlightPanel(Widget):
             # modal instead of letting the attach fail with the cryptic
             # frida-core "need Gadget to attach on jailed Android" error.
             self._prompt_install_frida(
-                self._bypass().display_name(category),
+                ", ".join(self._bypass().display_name(c) for c in turning_on),
                 lambda: self._run_action_bg(_work, label),
             )
         else:
@@ -2423,57 +2452,165 @@ class SpotlightPanel(Widget):
 
 
 class BypassChordModal(_FridaModalBase):
-    """``b`` then a digit: toggle a bypass category (``o`` = Objection).
+    """``b``: turn bypass categories on or off, then save them all at once.
 
-    Same style as the ``S`` slot picker: a plain digit picks, Esc cancels.
-    Dismisses with the category name, ``"objection"`` or ``None``.
+    A digit, Space on the highlighted row (Up / Down move) or a click on a
+    row turns a category on or off inside the dialog; Enter or the Save
+    button applies every change at once, Esc (or Cancel) changes nothing.
+    ``o`` (or ``b`` again) opens Objection. Dismisses with ``{category:
+    on}`` for the categories whose state changed (empty when none did),
+    ``"objection"`` or ``None``.
     """
 
     BINDINGS = [
         *[
-            Binding(key, f"pick('{category}')", label, show=False, priority=True)
+            Binding(
+                key,
+                f"toggle('{category}')",
+                f"{label} on / off",
+                show=False,
+                priority=True,
+            )
             for key, category, label in _BYPASS_TOGGLES
         ],
-        Binding("o", "pick('objection')", "Objection", show=False, priority=True),
-        Binding("b", "pick('objection')", "Objection", show=False, priority=True),
+        Binding("o", "objection", "Objection", show=False, priority=True),
+        Binding("b", "objection", "Objection", show=False, priority=True),
+        Binding("space", "toggle_cursor", "Highlighted row on / off", show=False),
+        Binding("up", "cursor_up", "Move", show=False),
+        Binding("down", "cursor_down", "Move", show=False),
+        Binding("enter", "save", "Save the changes", show=False, priority=True),
     ]
+
+    # Nothing focused at first: Enter saves, Tab reaches the buttons.
+    AUTO_FOCUS = ".modal-container"
 
     DEFAULT_CSS = """
     BypassChordModal .modal-container {
-        width: 64;
+        width: 68;
         max-width: 90%;
         height: auto;
     }
-    BypassChordModal #bypass-chord-list {
+    BypassChordModal .bypass-row {
+        height: 1;
+        width: 100%;
+        padding: 0 1;
+    }
+    BypassChordModal .bypass-row.-cursor {
+        background: $primary 30%;
+        text-style: bold;
+    }
+    BypassChordModal #bypass-objection {
         height: auto;
         width: 100%;
+        padding: 0 1;
+        margin-top: 1;
     }
     """
 
     def __init__(self, on_categories: set[str] | None = None, **kwargs) -> None:
         super().__init__(**kwargs)
         self._on = set(on_categories or ())
+        #: The state shown in the dialog (saved only with Save).
+        self._wanted = set(self._on)
+        self._cursor = 0
 
     def compose(self) -> ComposeResult:
         from textual.containers import Vertical
-        from textual.widgets import Label
+        from textual.widgets import Button, Label
 
         from sandroid.tui.modals.base import KeyHintFooter
 
-        c = lens_palette()
-        rows = []
-        for key, category, label in _BYPASS_TOGGLES:
-            is_on = category in self._on
-            mark = f"[{c.ok}]● on [/]" if is_on else f"[{c.dim}]○ off[/]"
-            rows.append(f"  [b]{key}[/]  {mark}  {label}")
-        rows.append("")
-        rows.append("  [b]o[/]  Objection shell [dim](b b works too)[/dim]")
         with Vertical(classes="modal-container"):
             yield Label("Bypass", classes="modal-title")
-            yield Static("\n".join(rows), id="bypass-chord-list")
+            for index, (_key, category, _label) in enumerate(_BYPASS_TOGGLES):
+                yield Static(
+                    self._row_text(index),
+                    id=f"bypass-row-{category}",
+                    classes="bypass-row -cursor" if index == 0 else "bypass-row",
+                )
+            yield Static(
+                "[b]o[/]  Objection shell [dim](b b works too)[/dim]",
+                id="bypass-objection",
+            )
+            with Horizontal(classes="button-row"):
+                yield Button("Save", id="bypass-save", classes="-primary")
+                yield Button("Cancel", id="bypass-cancel")
             yield KeyHintFooter(
-                hints={"default": "[dim]1-6 toggle · o Objection · Esc cancel[/dim]"}
+                hints={
+                    "default": f"[dim]1-{len(_BYPASS_TOGGLES)} or Space on/off · "
+                    "Up/Down move · Enter save · Esc cancel[/dim]"
+                }
             )
 
-    def action_pick(self, choice: str) -> None:
-        self.dismiss(choice)
+    def _row_text(self, index: int) -> str:
+        key, category, label = _BYPASS_TOGGLES[index]
+        c = lens_palette()
+        mark = f"[{c.ok}]● on [/]" if category in self._wanted else f"[{c.dim}]○ off[/]"
+        return f"[b]{key}[/]  {mark}  {label}"
+
+    def _refresh_rows(self) -> None:
+        for index, (_key, category, _label) in enumerate(_BYPASS_TOGGLES):
+            try:
+                row = self.query_one(f"#bypass-row-{category}", Static)
+            except Exception:
+                continue
+            row.update(self._row_text(index))
+            row.set_class(index == self._cursor, "-cursor")
+
+    @property
+    def changes(self) -> dict[str, bool]:
+        """``{category: on}`` for every category whose state changed."""
+        return {
+            category: category in self._wanted
+            for _key, category, _label in _BYPASS_TOGGLES
+            if (category in self._wanted) != (category in self._on)
+        }
+
+    def action_toggle(self, category: str) -> None:
+        """Turn ``category`` on or off in the dialog (and highlight it)."""
+        self._wanted ^= {category}
+        order = [cat for _key, cat, _label in _BYPASS_TOGGLES]
+        if category in order:
+            self._cursor = order.index(category)
+        self._refresh_rows()
+
+    def action_toggle_cursor(self) -> None:
+        self.action_toggle(_BYPASS_TOGGLES[self._cursor][1])
+
+    def action_cursor_up(self) -> None:
+        self._cursor = (self._cursor - 1) % len(_BYPASS_TOGGLES)
+        self._refresh_rows()
+
+    def action_cursor_down(self) -> None:
+        self._cursor = (self._cursor + 1) % len(_BYPASS_TOGGLES)
+        self._refresh_rows()
+
+    def action_save(self) -> None:
+        self._dismiss_with_refresh(self.changes)
+
+    def action_objection(self) -> None:
+        self.dismiss("objection")
+
+    def on_click(self, event) -> None:
+        """A click on a category row turns it on or off."""
+        widget_id = getattr(event.widget, "id", None) or ""
+        if widget_id.startswith("bypass-row-"):
+            self.action_toggle(widget_id.removeprefix("bypass-row-"))
+
+    def on_button_pressed(self, event) -> None:
+        if event.button.id == "bypass-save":
+            self.action_save()
+        elif event.button.id == "bypass-cancel":
+            self.action_cancel()
+
+    def on_descendant_focus(self, event) -> None:
+        super().on_descendant_focus(event)
+        # The theme paints Save as highlighted whatever has focus.
+        from sandroid.tui.modals.confirm_modal import mark_focused_button
+
+        mark_focused_button(self)
+
+    def on_descendant_blur(self, _event) -> None:
+        from sandroid.tui.modals.confirm_modal import mark_focused_button
+
+        self.call_after_refresh(mark_focused_button, self)

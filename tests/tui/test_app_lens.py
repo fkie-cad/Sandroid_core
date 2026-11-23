@@ -1513,7 +1513,8 @@ async def test_caption_offers_space_only_when_it_does_something(fake, monkeypatc
 @pytest.mark.parametrize("size", [(100, 30), (200, 50)])
 async def test_header_does_not_repeat_the_hooks_and_bypass_rows(fake, size):
     """The header line says state, PID and app; hooks and bypass have their
-    own rows below it. "experimental" is said once, not "(exp.)" six times.
+    own rows below it. No "(exp.)" after each toggle and no "experimental ·
+    armed ones apply on Start" after the row.
     """
     app = _app()
     async with app.run_test(size=size) as pilot:
@@ -1526,7 +1527,8 @@ async def test_header_does_not_repeat_the_hooks_and_bypass_rows(fake, size):
         assert "hooks:" not in head
         assert "bypass:" not in head
         assert "(exp.)" not in text
-        assert text.count("experimental") == 1
+        assert "experimental" not in text
+        assert "armed ones" not in text
         bypass = next(line for line in text.splitlines() if "1 SSL" in line)
         assert "6 Emulator" in bypass  # one line at 100 columns too
 

@@ -696,14 +696,14 @@ def test_app_bindings_have_no_duplicate_keys() -> None:
 
 
 def test_bypass_chord_digits_never_clash() -> None:
-    """``b`` then ``6`` is Emulator; no chord key is bound twice."""
+    """``b`` then ``6`` is Emulator; no dialog key is bound twice."""
     from sandroid.tui.widgets.spotlight_panel import BypassChordModal, SpotlightPanel
 
     chord = [b.key for b in BypassChordModal.BINDINGS]
     assert len(chord) == len(set(chord)), chord
     actions = {b.key: b.action for b in BypassChordModal.BINDINGS}
     assert [k for k in chord if k.isdigit()] == ["1", "2", "3", "4", "5", "6"]
-    assert actions["6"] == "pick('emulator')"
+    assert actions["6"] == "toggle('emulator')"
     # The chord is reached via the panel's own ``b``; ``t`` stays unbound there.
     panel = [b.key for b in SpotlightPanel.BINDINGS]
     assert "b" in panel
