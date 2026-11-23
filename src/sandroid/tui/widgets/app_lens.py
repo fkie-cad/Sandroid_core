@@ -1615,7 +1615,11 @@ def build_trackers(f: AppFacts) -> SectionData:
 # -- PRIVACY (static) ------------------------------------------------------
 
 #: Columns of the PRIVACY section (full / narrow lens).
-PRIVACY_COLUMNS = ("data type", "static", "via", "conf.", "seen")
+#: "seen" (the runtime side) comes before "via", so a narrowed lens (the
+#: Inspector open) cuts "via", never the join.
+PRIVACY_COLUMNS = ("data type", "static", "seen", "conf.", "via")
+#: Width of the via cell (the Inspector has the full text).
+VIA_WIDTH = 34
 PRIVACY_COMPACT = ("data type", "static", "seen")
 #: Call sites listed per data type in the Inspector.
 PRIVACY_SITES_SHOWN = 20
@@ -1634,6 +1638,15 @@ def _status_tone(status: Any) -> str:
     if status == "may_be_collected":
         return _tone("text")
     return _tone("dim")
+
+
+def _conf_word(value: Any) -> str:
+    """``high`` / ``medium`` / ``low``; an unknown value (a newer Insight)
+    reads "other".
+    """
+    from sandroid.services.static_privacy import OTHER
+
+    return str(value) if value in ("high", "medium", "low") else OTHER
 
 
 def _conf_tone(conf: Any) -> str:
@@ -1705,7 +1718,10 @@ def _seen_block(seen: Any, names: dict[str, str]) -> Text:
         if seen.marker_ids:
             lines.append("Markers: " + ", ".join(seen.marker_ids))
     elif seen is not None and seen.state == "profile_off":
-        lines.append("The privacy scan runs with an identity profile (6, M).")
+        lines.append(
+            "The privacy scan runs while an identity profile is active "
+            "(Identity lens 6; M switches the mode)."
+        )
     elif seen is not None and seen.state == "no_profile_value":
         lines.append("The identity profile seeds no value of this type.")
     elif seen is not None and seen.state == "not_seen":
@@ -1736,7 +1752,7 @@ def _privacy_row(
     status = row.get("status")
     words = word_of(STATUS_WORDS, status)
     via, documented = via_text(summary, row)
-    conf = str(row.get("confidence") or "?")
+    conf = _conf_word(row.get("confidence"))
     seen_text, seen_tone = seen_words(seen)
     names = sdk_names(summary)
     sites = sites_by_id(summary)
@@ -1823,9 +1839,9 @@ def _privacy_row(
         cells=(
             label_cell,
             static_cell,
-            _t(_cut(via, 46), _tone("dim") if documented else ""),
-            _t(conf, _conf_tone(conf)),
             seen_cell,
+            _t(conf, _conf_tone(conf)),
+            _t(_cut(via, VIA_WIDTH), _tone("dim") if documented else ""),
         ),
         compact=(label_cell, static_cell, seen_cell),
         title=label,
@@ -1851,7 +1867,7 @@ def _synthetic_privacy_row(dt: str, seen: Any) -> Row:
     seen_cell = _t(_cut(seen_text, 32), _tone(seen_tone))
     return Row(
         key=f"ds:{dt}",
-        cells=(label_cell, static_cell, _t("—", _tone("dim")), _t(""), seen_cell),
+        cells=(label_cell, static_cell, seen_cell, _t(""), _t("—", _tone("dim"))),
         compact=(label_cell, static_cell, seen_cell),
         title=label,
         subtitle=f"{category_label} · seen at runtime, not found statically",
@@ -1926,9 +1942,9 @@ def _consent_rows(summary: dict[str, Any]) -> list[Row]:
                 _t(
                     _cut(words, 36), _tone("warn") if verdict == "none_detected" else ""
                 ),
-                _t(_cut(via or "—", 46), _tone("dim")),
                 _t(""),
                 _t(""),
+                _t(_cut(via or "—", VIA_WIDTH), _tone("dim")),
             ),
             compact=(_t("consent"), _t(_cut(words, 36)), _t("")),
             title="Consent",
@@ -1945,7 +1961,7 @@ def _consent_rows(summary: dict[str, Any]) -> list[Row]:
         if not isinstance(cmp, dict):
             continue
         name = str(cmp.get("name") or cmp.get("id") or "?")
-        conf = str(cmp.get("confidence") or "?")
+        conf = _conf_word(cmp.get("confidence"))
         rows.append(
             Row(
                 key=f"consent:{cmp.get('id') or name}",
@@ -1984,8 +2000,8 @@ def _finding_rows(summary: dict[str, Any]) -> list[Row]:
             continue
         fid = str(f.get("id") or "?")
         title = str(f.get("title") or fid)
-        severity = str(f.get("severity") or "?")
-        conf = str(f.get("confidence") or "?")
+        severity = _conf_word(f.get("severity"))
+        conf = _conf_word(f.get("confidence"))
         sdks = [names.get(s, s) for s in f.get("sdk_ids") or []]
         types = [labels.get(t, t) for t in f.get("data_types") or []]
         n = f.get("call_site_count") or 0
@@ -2002,9 +2018,9 @@ def _finding_rows(summary: dict[str, Any]) -> list[Row]:
                 cells=(
                     _t(_cut(title, 28)),
                     _t(severity, sev_style),
-                    _t(_cut(", ".join(sdks) or "—", 46), _tone("dim")),
-                    _t(conf, _conf_tone(conf)),
                     _t(""),
+                    _t(conf, _conf_tone(conf)),
+                    _t(_cut(", ".join(sdks) or "—", VIA_WIDTH), _tone("dim")),
                 ),
                 compact=(_t(_cut(title, 28)), _t(severity, sev_style), _t("")),
                 title=title,
@@ -2044,10 +2060,11 @@ def build_privacy(f: AppFacts) -> SectionData:
     if state != "analysed":
         short = {
             "not_analysed": "privacy not analysed",
+            "unreadable": "privacy section could not be read",
             "failed": "privacy analysis failed",
             "unsupported": "privacy section in an unsupported format",
         }.get(state, state)
-        style = _tone("warn") if state == "failed" else None
+        style = _tone("warn") if state in ("failed", "unreadable") else None
         return _privacy_placeholder(words, short, style)
     summary = f.static.insight["privacy_analysis"]
     seen = join(
@@ -2087,8 +2104,12 @@ def build_privacy(f: AppFacts) -> SectionData:
             )
         )
     entries.sort(key=lambda e: (e[0], e[1]))
-    rows = [r for _c_, _n, r, hidden in entries if not hidden]
-    hidden_rows = [r for _c_, _n, r, hidden in entries if hidden]
+    # An observed leak is never folded away with the permission-only types.
+    observed = {f"ds:{dt}" for dt, s in seen.items() if s.state in ("sent", "stored")}
+    rows = [r for _c_, _n, r, hidden in entries if not hidden or r.key in observed]
+    hidden_rows = [
+        r for _c_, _n, r, hidden in entries if hidden and r.key not in observed
+    ]
     counts = summary.get("counts") if isinstance(summary.get("counts"), dict) else {}
     total = counts.get("rows")
     if not isinstance(total, int):
@@ -3511,9 +3532,9 @@ class AppLensSections(Vertical):
     # -- PRIVACY (static): runtime side ------------------------------------
 
     def _attach_privacy_listeners(self) -> None:
-        """Hits and identity status changes refresh the PRIVACY section (a
-        profile or mode change alters "profile off" / "no profile value"
-        without any hit).
+        """Hits, identity apply/verify (status) and profile or mode switches
+        (markers) refresh the PRIVACY section: a switch alters "profile off"
+        / "no profile value" without any hit.
         """
         privacy = ident = None
         try:
@@ -3529,6 +3550,7 @@ class AppLensSections(Vertical):
 
             ident = get_identity_service()
             ident.add_status_listener(self._on_identity_status)
+            ident.add_markers_listener(self._on_identity_markers)
         except Exception:
             ident = None
             logger.debug("App lens: no identity listener", exc_info=True)
@@ -3543,16 +3565,23 @@ class AppLensSections(Vertical):
             except Exception:
                 pass
         if ident is not None:
-            try:
-                ident.remove_status_listener(self._on_identity_status)
-            except Exception:
-                pass
+            for remove, cb in (
+                ("remove_status_listener", self._on_identity_status),
+                ("remove_markers_listener", self._on_identity_markers),
+            ):
+                try:
+                    getattr(ident, remove)(cb)
+                except Exception:
+                    pass
 
     def _on_privacy_hit(self, _record: Any) -> None:
         self._post_privacy()  # worker thread
 
     def _on_identity_status(self, _statuses: Any) -> None:
         self._post_privacy()  # worker thread
+
+    def _on_identity_markers(self, _fp: Any, _markers: Any) -> None:
+        self._post_privacy()  # any thread: a profile or mode switch
 
     def _post_privacy(self) -> None:
         """One UI-thread refresh for a burst of hits (any thread)."""
@@ -3736,8 +3765,12 @@ def _data_dir_of(details: Any) -> str | None:
 
 def _privacy_updates(package: str | None) -> dict[str, Any]:
     """The PRIVACY section's runtime facts (worker thread; never raises)."""
-    from sandroid.services.static_privacy import runtime_snapshot
+    from sandroid.services.static_privacy import (
+        insight_has_privacy_layer,
+        runtime_snapshot,
+    )
 
+    insight_has_privacy_layer()  # warm its cache here, not on the UI thread
     snap = runtime_snapshot(package)
     return {
         "privacy_hits": snap.hits,

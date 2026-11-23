@@ -2030,7 +2030,7 @@ def test_privacy_rows_groups_hidden_rows_and_summary() -> None:
         "12 data types · 5 SDK-documented · 3 code can access · 1 seen leaving · "
         "consent: TCF keys read only (Insight, cached) · 1 unattributed call site"
     )
-    assert data.columns == ("data type", "static", "via", "conf.", "seen")
+    assert data.columns == ("data type", "static", "seen", "conf.", "via")
     assert data.compact_columns == ("data type", "static", "seen")
     groups = []
     for row in data.rows:
@@ -2054,13 +2054,16 @@ def test_privacy_rows_groups_hidden_rows_and_summary() -> None:
         "ds:storage.files_docs",
     ]
     ids = next(r for r in data.rows if r.key == "ds:identifiers.other")
-    assert ids.text.startswith("Device or other IDs SDK documents it Adjust, Braze")
-    assert ids.cells[4].plain == "sent to Adjust"
+    assert ids.text.startswith(
+        "Device or other IDs SDK documents it sent to Adjust high Adjust, Braze"
+    )
+    assert ids.cells[2].plain == "sent to Adjust"
+    assert len(ids.cells[4].plain) <= app_lens.VIA_WIDTH
     precise = next(r for r in data.rows if r.key == "ds:location.precise_location")
-    assert precise.cells[4].plain == "not seen"
+    assert precise.cells[2].plain == "not seen"
     crash = next(r for r in data.rows if r.key == "ds:app_performance.crash_logs")
-    assert crash.cells[4].plain == "no profile value"
-    assert crash.cells[2].plain.startswith("Firebase Crashlytics (SDK documents")
+    assert crash.cells[2].plain == "no profile value"
+    assert crash.cells[4].plain.startswith("Firebase Crashlytics (SDK")
     keys = [r.key for r in data.rows]
     assert "consent:tcf_reader_only" in keys
     assert keys[-5:] == [
@@ -2112,8 +2115,8 @@ def test_privacy_zero_rows_and_synthetic_rows() -> None:
         "ds:contacts.contacts",
     ]
     assert synthetic[0].text.startswith("Phone number not found")
-    assert synthetic[0].cells[4].plain == "sent to Meta"
-    assert synthetic[1].cells[4].plain == "stored on device"
+    assert synthetic[0].cells[2].plain == "sent to Meta"
+    assert synthetic[1].cells[2].plain == "stored on device"
     assert [r.group for r in synthetic] == ["Personal info", "Contacts"]
 
 
@@ -2126,8 +2129,9 @@ def test_privacy_section_wording_and_no_glyphs() -> None:
     runtime_texts = []
     for row in [*data.rows, *data.hidden_rows]:
         cells = [c.plain if hasattr(c, "plain") else str(c) for c in row.cells]
-        static_texts += cells[:4]  # the 5th cell is the runtime seen column
-        runtime_texts.append(cells[4] if len(cells) > 4 else "")
+        # The 3rd cell is the runtime seen column.
+        static_texts += [c for i, c in enumerate(cells) if i != 2]
+        runtime_texts.append(cells[2] if len(cells) > 2 else "")
         static_texts += [row.title, row.subtitle or ""]
         static_texts += _inspector_texts(row)
         runtime_texts += _inspector_texts(row, runtime=True)
@@ -2138,11 +2142,13 @@ def test_privacy_section_wording_and_no_glyphs() -> None:
     assert "sent to Adjust" in "\n".join(runtime_texts)
 
 
-def _privacy_snapshot(fake, observable):
+def _privacy_snapshot(fake, observable, scan=None):
+    scan = scan if scan is not None else {"active": True}
+
     def snapshot(package):
         hits = [h for h in fake.hits() if sp.from_package(h, package) is True]
         return sp.RuntimeSnapshot(
-            hits=hits, observable=frozenset(observable), scan_active=True
+            hits=hits, observable=frozenset(observable), scan_active=scan["active"]
         )
 
     return snapshot
@@ -2157,7 +2163,10 @@ async def test_privacy_section_pilot(fake, monkeypatch):
         monkeypatch, [flow_hit("f1", marker_id="gaid", recipient="Adjust", app=PKG)]
     )
     observable = sp.observable_types(["gaid", "gps.latitude"])
-    monkeypatch.setattr(sp, "runtime_snapshot", _privacy_snapshot(privacy, observable))
+    scan = {"active": True}
+    monkeypatch.setattr(
+        sp, "runtime_snapshot", _privacy_snapshot(privacy, observable, scan)
+    )
     app = _app()
     async with app.run_test(size=(160, 45)) as pilot:
         ms = await boot(app, pilot)
@@ -2205,18 +2214,47 @@ async def test_privacy_section_pilot(fake, monkeypatch):
         precise = next(
             r for r in section.rows_shown if r.key == "ds:location.precise_location"
         )
-        assert precise.cells[4].plain == "not seen"
+        assert precise.cells[2].plain == "not seen"
+        # The seen column stays on screen with the Inspector open.
+        assert "sent to Adjust" in _screen_text(app)
         privacy.add(flow_hit("f2", marker_id="gps.latitude", app=PKG))
         await until(
             pilot,
             lambda: next(
-                r.cells[4].plain
+                r.cells[2].plain
                 for r in section.rows_shown
                 if r.key == "ds:location.precise_location"
             )
             == "sent to Meta",
         )
         assert "2 seen leaving" in _band(section)
+        # A profile or mode switch (markers listener, no hit, no apply)
+        # refreshes the seen column: profile off.
+        from sandroid.services.identity import get_identity_service
+
+        ident = get_identity_service()
+        assert any(
+            getattr(cb, "__self__", None) is sections
+            for cb in ident._markers_listeners
+        )
+        scan["active"] = False
+        worker = threading.Thread(target=ident._notify_markers)
+        worker.start()
+        worker.join()
+        await until(
+            pilot,
+            lambda: next(
+                r.cells[2].plain
+                for r in section.rows_shown
+                if r.key == "ds:app_performance.crash_logs"
+            )
+            == "profile off",
+        )
+    assert not [
+        cb
+        for cb in get_identity_service()._markers_listeners
+        if getattr(cb, "__self__", None) is sections
+    ]
 
     def lens_listeners():
         return [
@@ -2244,16 +2282,13 @@ async def test_privacy_section_says_not_analysed_with_insight_2_1_1(fake):
         sp.reset_privacy_layer_cache()
 
 
-@pytest.mark.skipif(
-    not os.environ.get("SANDROID_PRIVACY_PILOT_JSON"),
-    reason="SANDROID_PRIVACY_PILOT_JSON (a real Insight main result) not set",
-)
 async def test_privacy_section_pilot_real_insight(fake, monkeypatch, tmp_path):
-    """A real Insight result: record it, read it back like the lens, show it."""
+    """Real Dexray Insight output (exampleapp, trimmed, committed): record it,
+    read it back like the lens, show it, inspect a row.
+    """
     from sandroid.services import app_info_service as ais
 
-    results = json.loads(Path(os.environ["SANDROID_PRIVACY_PILOT_JSON"]).read_text())
-    results = results.get("main", results)
+    results = json.loads((_FIXTURES / "privacy_exampleapp_real.json").read_text())
     monkeypatch.setattr(ais, "default_apk_cache_root", lambda: tmp_path / "cache")
     key = ais.record_insight_result(["a" * 64], results, package=PKG)
     assert key
@@ -2265,8 +2300,10 @@ async def test_privacy_section_pilot_real_insight(fake, monkeypatch, tmp_path):
         lambda package, serial=None: [("base.apk", "a" * 64)],
     )
     static = ais.get_static_overview(PKG, cache=cache, allow_pull=False)
-    assert static.insight
-    assert isinstance(static.insight.get("privacy_analysis"), dict)
+    summary = static.insight["privacy_analysis"]
+    assert summary["counts"]["rows"] == 4
+    assert summary["truncated"] is False
+    assert sp.privacy_state(static) == ("analysed", "")
     FakeService.insight = static.insight
     install(monkeypatch, [])
     app = _app()
@@ -2276,16 +2313,62 @@ async def test_privacy_section_pilot_real_insight(fake, monkeypatch, tmp_path):
         await until(pilot, lambda: _loaded(sections))
         section = sections.section("privacy")
         band = _band(section)
-        assert band.startswith("PRIVACY (static)   ")
-        assert "data type" in band or "no data types found" in band
-        rows = [r for r in section.rows_shown if r.key.startswith("ds:")]
-        assert rows or "no data types found" in band
-        assert not set(GLYPHS) & set("\n".join(_texts(section)) + band)
-        if rows:
-            section.focus()
-            await settle(pilot)
-            section.move_cursor(row=section.rows_shown.index(rows[0]))
-            await pilot.press("enter")
-            await settle(pilot)
-            evidence = dict(ms.inspector_content.tabs[0][1])
-            assert "Call sites (static)" in evidence
+        assert band.startswith(
+            "PRIVACY (static)   4 data types · 0 seen leaving · consent: no ads, "
+            "attribution or analytics SDK (Insight, cached)"
+        )
+        texts = _texts(section)
+        assert texts[0].startswith("APP ACTIVITY")
+        assert any("+3 permission-only data types" in t for t in texts)
+        assert not set(GLYPHS) & set("\n".join(texts) + band)
+        row = next(
+            r for r in section.rows_shown if r.key == "ds:actions_in_app.installed_apps"
+        )
+        assert row.text.startswith("Installed apps possible")
+        problems = [p for t in _inspector_texts(row) for p in _claims(t)]
+        assert not problems, problems
+        section.focus()
+        await settle(pilot)
+        section.move_cursor(row=section.rows_shown.index(row))
+        await pilot.press("enter")
+        await settle(pilot)
+        evidence = dict(ms.inspector_content.tabs[0][1])
+        sites = evidence["Call sites (static)"].plain.splitlines()
+        assert len(sites) == 5
+        assert sites[0].startswith("androidx · androidx.appcompat.widget.")
+
+
+def test_observed_rows_are_never_folded_away() -> None:
+    """A permission-only row with a stored or sent hit stays visible."""
+    stored = file_hit("/sdcard/Download/x.pdf", label="world.file_name.ab12cd34")
+    stored = dataclasses.replace(stored, source={**stored.source, "package": PKG})
+    data = build_privacy(
+        _facts(_privacy_summary(), privacy_hits=[stored], privacy_active=True)
+    )
+    keys = [r.key for r in data.rows]
+    assert "ds:storage.files_docs" in keys
+    assert "ds:storage.files_docs" not in [r.key for r in data.hidden_rows]
+    assert len(data.hidden_rows) == 3
+    row = next(r for r in data.rows if r.key == "ds:storage.files_docs")
+    assert row.cells[2].plain == "stored on device"
+    assert row.group == "Files and docs"
+
+
+def test_unreadable_section_and_unknown_enums() -> None:
+    stub = {
+        "summary_version": 1,
+        "schema_version": 1,
+        "status": "unreadable",
+        "errors": ["Sandroid could not read the privacy section"],
+    }
+    data = build_privacy(_facts(stub))
+    assert data.summary == "privacy section could not be read"
+    assert data.rows[0].text == sp.UNREADABLE_WORDS
+    summary = _privacy_summary()
+    summary["rows"][0] = {**summary["rows"][0], "confidence": "very_high"}
+    summary["findings"][0] = {**summary["findings"][0], "severity": "critical+"}
+    data = build_privacy(_facts(summary))
+    approx = next(r for r in data.rows if r.key == "ds:location.approx_location")
+    assert approx.cells[3].plain == "other"
+    finding = next(r for r in data.rows if r.key == "finding:no_consent_mechanism")
+    assert finding.cells[1].plain == "other"
