@@ -582,6 +582,12 @@ def _isolated_watchlist_dir(tmp_path, monkeypatch):
     )
     # Pulled versions go to <session results>/files; keep them per test too.
     monkeypatch.setenv("SDROID_FILES_DIR", str(tmp_path / "session" / "files"))
+    yield
+    # The pull signal's listeners (a Files lens left mounted by a failed
+    # test) must not hear the next test's pulls.
+    from sandroid.core import watchlist_store
+
+    watchlist_store.reset_pull_listeners()
 
 
 #: The real session-timeline module, captured once in ``pytest_configure``

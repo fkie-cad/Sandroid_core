@@ -480,3 +480,205 @@ def test_version_type_prefers_the_record_then_identifies_the_copy(
     recorded = {"label": "XML document", "kind": "xml", "source": "libmagic 5.46"}
     new = watchlist_store.promote(path, record={"type": recorded})
     assert watchlist_store.version_type(new, path).source == "libmagic 5.46"
+
+
+# -- the pull core (core/watch_pull.py) and the pull signal -------------------
+
+
+class _Device:
+    """A fake device for :class:`watch_pull.PullAccess`."""
+
+    def __init__(self, files: dict[str, str]) -> None:
+        self.files = files
+        self.pulls: list[str] = []
+
+    def access(self, **kw):
+        from sandroid.core import watch_pull
+
+        return watch_pull.PullAccess(
+            pull_file=self.pull_file,
+            facts=self.facts,
+            is_dir=lambda path: False,
+            clock=lambda: {"off_wall": 0.0},
+            serial=lambda: "emu-7",
+            **kw,
+        )
+
+    def facts(self, paths):
+        import hashlib
+
+        return {
+            p: {
+                "mtime": 1763473501,
+                "size": len(self.files[p]),
+                "sha256": hashlib.sha256(self.files[p].encode()).hexdigest(),
+            }
+            for p in paths
+            if p in self.files
+        }
+
+    def pull_file(self, remote, local):
+        from pathlib import Path
+
+        self.pulls.append(remote)
+        ok = remote in self.files
+        if ok:
+            Path(local).parent.mkdir(parents=True, exist_ok=True)
+            Path(local).write_text(self.files[remote], encoding="utf-8")
+        error = None if ok else "adb: error: failed to stat remote object: No such file"
+        return type("R", (), {"success": ok, "error": error})()
+
+
+CORE_PATH = "/data/data/com.app/shared_prefs/p.xml"
+
+
+class TestPullCore:
+    def test_a_version_records_trigger_serial_type_and_mark(self):
+        from sandroid.core import timeline, watch_pull
+
+        device = _Device({CORE_PATH: "<map />\n"})
+        mark = {"number": 2, "name": "login"}
+        heard: list = []
+        watchlist_store.subscribe_pulls(lambda p, o: heard.append((p, o)))
+        with timeline.capture() as lines:
+            outcome = watch_pull.pull_version(
+                CORE_PATH,
+                access=device.access(),
+                trigger="ai",
+                actor="ai",
+                active_mark=lambda when: mark,
+            )
+        assert (outcome.kind, outcome.baseline, outcome.changed) == (
+            "version",
+            True,
+            None,
+        )
+        assert outcome.role_result == (outcome.version, None)
+        record = watchlist_store.version_record(outcome.version_dir)
+        assert (record["trigger"], record["serial"]) == ("ai", "emu-7")
+        assert record["mark"] == mark
+        assert record["device_clock"] == {"off_wall": 0.0}
+        assert record["type"]["kind"]
+        assert outcome.file_type is not None
+        ((path, signalled),) = heard  # the signal fired once
+        assert (path, signalled) == (CORE_PATH, outcome)
+        (line,) = lines
+        assert (line["actor"], line["dev"], line["data"]["trigger"]) == (
+            "ai",
+            "emu-7",
+            "ai",
+        )
+
+    def test_an_unchanged_device_hash_is_one_check_line_and_no_pull(self):
+        from sandroid.core import watch_pull
+
+        device = _Device({CORE_PATH: "<map />\n"})
+        first = watch_pull.pull_version(CORE_PATH, access=device.access())
+        again = watch_pull.pull_version(
+            CORE_PATH, access=device.access(), trigger="auto"
+        )
+        assert again.kind == "check"
+        assert again.version == first.version
+        assert device.pulls == [CORE_PATH]  # the check pulled nothing
+        assert len(watchlist_store.version_dirs(CORE_PATH)) == 1
+        (check,) = watchlist_store.version_checks(CORE_PATH)
+        assert (check["trigger"], check["same_as"]) == ("auto", "v001")
+        assert again.check == check
+
+    def test_missing_for_a_rewind_is_absent_else_an_error(self):
+        from sandroid.core import watch_pull
+
+        device = _Device({})
+        rewind = {"role": "before", "rec_id": "r", "run": 1}
+        absent = watch_pull.pull_version(
+            CORE_PATH, access=device.access(), trigger="rewind-before", rewind=rewind
+        )
+        assert absent.role_result == ("absent", None)
+        failed = watch_pull.pull_version(CORE_PATH, access=device.access())
+        assert failed.kind == "error"
+        assert "No such file" in failed.error
+        assert not (watchlist_store.row_dir(CORE_PATH) / ".current").exists()
+
+    def test_should_stop_keeps_nothing(self):
+        from sandroid.core import watch_pull
+
+        device = _Device({CORE_PATH: "x"})
+        outcome = watch_pull.pull_version(
+            CORE_PATH, access=device.access(should_stop=lambda: "cancelled")
+        )
+        assert outcome.kind == "error"
+        assert "cancelled" in outcome.error
+        assert device.pulls == []
+        assert watchlist_store.version_dirs(CORE_PATH) == []
+
+    def test_a_quick_look_replaces_its_copy_and_records_the_serial(self):
+        from sandroid.core import watch_pull
+
+        device = _Device({CORE_PATH: "one"})
+        first = watch_pull.pull_quicklook(CORE_PATH, access=device.access())
+        assert first.kind == "quicklook"
+        device.files[CORE_PATH] = "two"
+        second = watch_pull.pull_quicklook(
+            CORE_PATH, access=device.access(), actor="ai"
+        )
+        assert second.version_dir == first.version_dir
+        assert watchlist_store.quicklook_file(CORE_PATH).read_text() == "two"
+        record = watchlist_store.quicklook_record(CORE_PATH)
+        assert (record["trigger"], record["serial"]) == ("quicklook", "emu-7")
+        assert watchlist_store.version_dirs(CORE_PATH) == []
+
+    def test_a_failing_core_step_is_an_error_outcome_never_raised(self):
+        from sandroid.core import watch_pull
+
+        def boom(paths):
+            raise RuntimeError("adb went away")
+
+        access = watch_pull.PullAccess(facts=boom, serial=lambda: None)
+        outcome = watch_pull.pull_version(CORE_PATH, access=access)
+        assert (outcome.kind, outcome.error) == ("error", "adb went away")
+
+
+class TestPullSignal:
+    def test_subscribe_notify_unsubscribe(self):
+        heard: list = []
+
+        def listener(path, outcome):
+            heard.append((path, outcome))
+
+        def broken(path, outcome):
+            raise RuntimeError("never stops the others")
+
+        watchlist_store.subscribe_pulls(broken)
+        watchlist_store.subscribe_pulls(listener)
+        watchlist_store.subscribe_pulls(listener)  # once only
+        assert watchlist_store.has_pull_listener(listener)
+        watchlist_store.notify_pull("/x", "outcome")
+        assert heard == [("/x", "outcome")]
+        watchlist_store.unsubscribe_pulls(listener)
+        watchlist_store.unsubscribe_pulls(listener)  # unknown: ignored
+        watchlist_store.notify_pull("/y", "outcome")
+        assert heard == [("/x", "outcome")]
+
+    def test_device_stat_parses_size_and_type(self):
+        from sandroid.core import watch_pull
+
+        class FakeAdb:
+            @staticmethod
+            def send_adb_command(cmd):
+                return (
+                    "12|regular file|/data/a\n4096|directory|/data/d\nSDROID_STAT_DONE\n",
+                    "",
+                )
+
+        got = watch_pull.device_stat(["/data/a", "/data/d", "/data/gone"], FakeAdb)
+        assert got == {
+            "/data/a": {"size": 12, "type": "regular file"},
+            "/data/d": {"size": 4096, "type": "directory"},
+        }
+
+        class DeadAdb:
+            @staticmethod
+            def send_adb_command(cmd):
+                return "", "error: no devices"
+
+        assert watch_pull.device_stat(["/data/a"], DeadAdb) is None

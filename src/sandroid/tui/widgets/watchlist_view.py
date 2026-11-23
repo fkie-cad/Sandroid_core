@@ -11,6 +11,11 @@ and the lens re-renders its table (watched files carry ★ and are pinned on
 top) and the Inspector. It is a widget only so it can own timers and thread
 workers.
 
+**Pulls** run in the UI-free core ``core/watch_pull.py`` (shared with Rewind
+and the AI tools). Every pull, whoever made it, reports on the pull signal
+(``watchlist_store.subscribe_pulls``); this view listens while mounted and
+updates the row on the UI thread through its ``UiDispatcher``.
+
 **Storage** (``core/watchlist_store.py``): the ★ membership persists per
 package in the user config directory; every pull is a new version folder in
 the *session results folder* (``files/<package>/<app path>/vNNN_HH-MM-SS/``)
@@ -87,6 +92,7 @@ from sandroid.core.watch_pull import (
 )
 from sandroid.services import get_file_extraction_service, get_forensic_service
 from sandroid.services.file_extraction_service import is_sqlite_file
+from sandroid.tui.utils.ui_thread import UiDispatcher
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -202,6 +208,8 @@ class WatchlistView(Widget):
         self.marks: list = []
         #: Paths with a quick-look pull (``v``) in flight.
         self._looking: set[str] = set()
+        #: Hands worker results to the UI loop (bound on mount).
+        self._ui = UiDispatcher()
 
     def compose(self):
         return ()
@@ -218,8 +226,12 @@ class WatchlistView(Widget):
         except Exception:
             logger.debug("Watchlist: failed to load patterns", exc_info=True)
         self._reload_rows()
+        # Every pull (this lens, Rewind, the AI tools) reports here.
+        self._ui = UiDispatcher.capture()
+        watchlist_store.subscribe_pulls(self._on_pull_signal)
 
     def on_unmount(self) -> None:
+        watchlist_store.unsubscribe_pulls(self._on_pull_signal)
         for timer, _when in self._auto_timers.values():
             self._stop_timer(timer)
         self._auto_timers.clear()
@@ -774,8 +786,39 @@ class WatchlistView(Widget):
             rewind=rewind,
             active_mark=self._active_mark,
         )
-        self._post(self._apply_outcome, outcome)
+        if not watchlist_store.has_pull_listener(self._on_pull_signal):
+            # Not mounted: no signal reaches this view; apply it here.
+            self._on_pull_signal(path, outcome)
         return outcome.role_result
+
+    def _on_pull_signal(self, path: str, outcome: watch_pull.PullOutcome) -> None:
+        """The pull signal (any thread, must not block): whoever pulled --
+        this lens, Rewind or the AI tools -- the row is updated on the UI.
+        """
+        self._post(self._apply_signal, outcome)
+
+    def _apply_signal(self, outcome: watch_pull.PullOutcome) -> None:
+        """Main thread: one pull's outcome, from the pull signal."""
+        path = outcome.path
+        if outcome.quicklook:
+            # The type column reads the new copy (the ``v`` caller's own
+            # ``done`` callback runs on its own path).
+            self._look_types.pop(path, None)
+            if outcome.ok:
+                self._changed([path])
+            return
+        if path not in self._rows:
+            try:
+                known = path in get_forensic_service().get_spotlight_files()
+            except Exception:
+                known = False
+            if known:  # watched elsewhere (the AI tools) since the last reload
+                self._reload_rows()
+                try:
+                    self._persist_index()  # also when the pull found no change
+                except Exception:
+                    logger.debug("Watchlist: persist failed", exc_info=True)
+        self._apply_outcome(outcome)
 
     def _apply_outcome(self, outcome: watch_pull.PullOutcome) -> None:
         """Main thread: apply one pull's outcome to its row."""
@@ -890,7 +933,7 @@ class WatchlistView(Widget):
             self._persist_index()
         self._changed([path])
 
-    # -- thread marshalling (mirrors DiffsView's _run_bg/_post exactly) -----
+    # -- thread marshalling ---------------------------------------------------
 
     def _run_bg(self, fn, name: str) -> None:
         """Run ``fn`` on a worker thread, or inline if no app context exists."""
@@ -906,16 +949,20 @@ class WatchlistView(Widget):
             return False
 
     def _post(self, fn, *args) -> None:
-        """Run ``fn(*args)`` on the Textual main thread (``call_from_thread``)."""
-        if threading.current_thread() is threading.main_thread():
+        """Run ``fn(*args)`` on the UI thread without blocking the caller
+        (:class:`UiDispatcher`; never ``call_from_thread``, which waits for
+        the UI and deadlocked before). Inline on the main thread or when
+        not mounted yet. Every hand-off goes through the one dispatcher, so
+        they run in the order they were posted (``pull_role``'s
+        ``_pulling.add`` before its result).
+        """
+        if threading.current_thread() is threading.main_thread() or not (
+            self._ui.bound
+        ):
             fn(*args)
             return
-        try:
-            self.app.call_from_thread(fn, *args)
-        except Exception:
-            logger.debug(
-                "WatchlistView: call_from_thread marshal failed", exc_info=True
-            )
+        if not self._ui.post(fn, *args):
+            logger.debug("WatchlistView: UI loop gone, dropped %s", fn)
 
     def _notify(self, message: str, severity: str = "information") -> None:
         try:

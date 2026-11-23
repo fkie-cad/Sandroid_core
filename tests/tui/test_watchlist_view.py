@@ -911,3 +911,112 @@ async def test_a_pull_records_the_file_type_and_the_row_keeps_it(monkeypatch) ->
         await until(pilot, lambda: done == [None])
         assert view.type_of(other).kind == "json"
         assert other not in view.rows
+
+
+# -- the pull signal: one code path updates the ★ row, whoever pulled ----------
+
+
+@pytest.fixture
+def _core_without_device(monkeypatch):
+    """The core's default access (the AI path) asks no device either."""
+    from sandroid.core import watch_pull
+
+    monkeypatch.setattr(watch_pull, "device_facts", lambda paths, adb=None: {})
+    monkeypatch.setattr(watch_pull, "device_is_dir", lambda path, adb=None: False)
+    monkeypatch.setattr(watch_pull, "device_clock_sample", lambda: None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_core_without_device")
+async def test_a_pull_from_another_thread_updates_the_row_through_the_signal(
+    monkeypatch,
+) -> None:
+    """An AI-style pull (the core on a worker thread, a path watched after
+    mount) reaches the mounted lens through the pull signal: the row is
+    added, updated and its watch persisted, without ``call_from_thread``.
+    """
+    from sandroid.core import watch_pull
+
+    monkeypatch.setattr(
+        FileExtractionService, "pull_file", _fake_pull_file({PATH_A: "one\n"})
+    )
+    app = _WatchlistHarness()
+    async with app.run_test() as pilot:
+        view = app.query_one(WatchlistView)
+        await pilot.pause()
+        assert watchlist_store.has_pull_listener(view._on_pull_signal)
+        monkeypatch.setattr(
+            app,
+            "call_from_thread",
+            lambda *a, **k: pytest.fail("call_from_thread must not be used"),
+        )
+        get_forensic_service().add_spotlight_file(PATH_A)  # the AI tool's watch
+        outcomes: list = []
+        worker = threading.Thread(
+            target=lambda: outcomes.append(
+                watch_pull.pull_version(PATH_A, trigger="ai", actor="ai")
+            )
+        )
+        worker.start()
+        worker.join(10.0)
+        (outcome,) = outcomes
+        assert outcome.kind == "version"
+        await until(pilot, lambda: PATH_A in view.rows and view.rows[PATH_A].version)
+        info = view.rows[PATH_A]
+        assert info.state is RowState.BASELINE_ONLY
+        assert info.version == outcome.version
+        assert info.file_type is not None
+        assert watchlist_store.load_membership() == [PATH_A]
+    assert not watchlist_store.has_pull_listener(view._on_pull_signal)
+
+
+@pytest.mark.asyncio
+async def test_the_lens_own_pull_is_signalled_once_and_applied_once(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        FileExtractionService, "pull_file", _fake_pull_file({PATH_A: "one\n"})
+    )
+    get_forensic_service().add_spotlight_file(PATH_A)
+    heard: list = []
+    applied: list = []
+    real_apply = WatchlistView._apply_pull_result
+
+    def _apply(self, path, *args):
+        applied.append(path)
+        return real_apply(self, path, *args)
+
+    monkeypatch.setattr(WatchlistView, "_apply_pull_result", _apply)
+    app = _WatchlistHarness()
+    async with app.run_test() as pilot:
+        view = app.query_one(WatchlistView)
+        await pilot.pause()
+        watchlist_store.subscribe_pulls(lambda p, o: heard.append(o))
+        view.pull([PATH_A])
+        await until(pilot, lambda: not view.is_pulling(PATH_A) and applied)
+        await pilot.pause()
+        assert [o.trigger for o in heard] == ["manual"]
+        assert applied == [PATH_A]
+        assert view.rows[PATH_A].state is RowState.BASELINE_ONLY
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_core_without_device")
+async def test_a_quick_look_by_someone_else_rereads_the_type(monkeypatch) -> None:
+    from sandroid.core import watch_pull
+
+    content = {PATH_A: "plain text\n"}
+    monkeypatch.setattr(FileExtractionService, "pull_file", _fake_pull_file(content))
+    app = _WatchlistHarness()
+    async with app.run_test() as pilot:
+        view = app.query_one(WatchlistView)
+        await pilot.pause()
+        assert view.type_of(PATH_A) is None  # no copy yet (cached)
+        worker = threading.Thread(
+            target=lambda: watch_pull.pull_quicklook(PATH_A, actor="ai")
+        )
+        worker.start()
+        worker.join(10.0)
+        await until(pilot, lambda: PATH_A not in view._look_types)
+        assert view.type_of(PATH_A) is not None
+        assert view.rows == {}  # a quick look never watches
