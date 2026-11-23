@@ -107,6 +107,21 @@ def files_only_in_effect(config: Any) -> bool:
 # Regex to strip ANSI escape sequences and carriage returns from PTY output.
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\r")
 
+
+def _drain_buffer(buf: deque) -> list:
+    """Everything in ``buf``, taken out with ``popleft`` until it is empty.
+
+    Race-free with a reader that appends meanwhile (``list(buf)`` then
+    ``buf.clear()`` would drop what came in between).
+    """
+    out = []
+    while True:
+        try:
+            out.append(buf.popleft())
+        except IndexError:
+            return out
+
+
 #: Hard ceiling on ``MonitorController.get_recent_events``'s ``limit``,
 #: regardless of what is requested -- mirrors ``ai/tools/flow_query.py``'s
 #: ``_MAX_LIMIT`` hard-cap convention.
@@ -2620,6 +2635,16 @@ class MonitorController:
                 logger.debug("on_backend_fallback callback failed", exc_info=True)
         return self._launch_fsmon(config)
 
+    @staticmethod
+    def _task_target(config: MonitorConfig) -> str:
+        """What the task's "Started: Monitor on ..." line names: "whole
+        device" for a Whole device session (not its /data root or the
+        selected app), else the app or the path.
+        """
+        if getattr(config, "whole_device", False):
+            return "whole device"
+        return config.app_name if config.app_name else config.target_path
+
     def _register_and_start(
         self, config: MonitorConfig, wrapper: Any, mode_desc: str
     ) -> bool:
@@ -2637,7 +2662,7 @@ class MonitorController:
             display_name="Monitor",
             instance=wrapper,
             stop_callback=wrapper.stop,
-            app_name=config.app_name if config.app_name else config.target_path,
+            app_name=self._task_target(config),
         )
 
         # The device this session records: every file/monitor line of the
@@ -3109,6 +3134,9 @@ class MonitorController:
         translator = getattr(monitor_process_wrapper, "translator", None)
         flush_interval = self._get_buffer_interval()
         file_event = _timeline_file_event(monitor_process_wrapper)
+        # The reader and the timed flusher both flush: one at a time, so the
+        # batches reach the UI in order.
+        flush_lock = threading.Lock()
 
         if translator is not None:
             # kprobe: deque of already-correlated items (translate-ahead).
@@ -3143,14 +3171,16 @@ class MonitorController:
                         )
 
             def flush_to_ui() -> None:
-                if not item_buffer:
-                    return
-                batch = list(item_buffer)
-                item_buffer.clear()
-                try:
-                    self._call_from_thread(_publish_monitor_batch, batch)
-                except Exception:
-                    logger.debug("Failed to flush kprobe batch to UI", exc_info=True)
+                with flush_lock:
+                    batch = _drain_buffer(item_buffer)
+                    if not batch:
+                        return
+                    try:
+                        self._call_from_thread(_publish_monitor_batch, batch)
+                    except Exception:
+                        logger.debug(
+                            "Failed to flush kprobe batch to UI", exc_info=True
+                        )
 
         else:
             # fsmon: deque of raw lines; items built on the main thread.
@@ -3184,14 +3214,31 @@ class MonitorController:
                         )
 
             def flush_to_ui() -> None:
-                if not line_buffer:
-                    return
-                batch = list(line_buffer)
-                line_buffer.clear()
-                try:
-                    self._call_from_thread(self._log_monitor_output_batch, batch)
-                except Exception:
-                    logger.debug("Failed to flush monitor batch to UI", exc_info=True)
+                with flush_lock:
+                    batch = _drain_buffer(line_buffer)
+                    if not batch:
+                        return
+                    try:
+                        self._call_from_thread(self._log_monitor_output_batch, batch)
+                    except Exception:
+                        logger.debug(
+                            "Failed to flush monitor batch to UI", exc_info=True
+                        )
+
+        # The reader flushes only when a new line comes and readline()
+        # blocks: after a quiet spell the tail of a write burst stayed in
+        # the buffer until any later line (late rows, an extra "no change"
+        # pull). This timer flushes every flush_interval until the reader
+        # ends.
+        stop_flusher = threading.Event()
+
+        def timed_flush() -> None:
+            while not stop_flusher.wait(max(flush_interval, 0.01)):
+                flush_to_ui()
+
+        flusher = threading.Thread(
+            target=timed_flush, name="monitor-flush", daemon=True
+        )
 
         def read_output():
             """Read monitor output in background thread."""
@@ -3219,6 +3266,9 @@ class MonitorController:
                 else:
                     time.sleep(0.01)
 
+            # The timer's last flush (if one is running) ends before ours.
+            stop_flusher.set()
+            flusher.join(timeout=5.0)
             # Final flush of remaining output
             flush_to_ui()
 
@@ -3255,7 +3305,14 @@ class MonitorController:
             except Exception:
                 logger.debug("Failed to signal monitor ended", exc_info=True)
 
-        thread = threading.Thread(target=read_output, daemon=True)
+        def run_reader() -> None:
+            try:
+                read_output()
+            finally:
+                stop_flusher.set()  # also when the reader died
+
+        thread = threading.Thread(target=run_reader, daemon=True)
+        flusher.start()
         thread.start()
 
     def _get_running_monitor_config(self) -> Any:

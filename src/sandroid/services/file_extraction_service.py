@@ -528,16 +528,19 @@ class FileExtractionService:
         Returns:
             Error message string if an error was detected, None otherwise.
         """
-        from sandroid.core.adb_utils import detect_adb_pull_error
+        from sandroid.core.adb_utils import adb_warnings_quiet, detect_adb_pull_error
 
         err = detect_adb_pull_error(combined_output, "")
         if err:
             # A missing SQLite companion is normal (WAL mode has no -journal,
             # a checkpointed db no -wal): pulled best-effort, never a warning.
+            # Nor a file the caller expects may be missing (inside
+            # quiet_adb_warnings: a Rewind's Before of a new file).
             companion = remote_path.endswith(("-wal", "-journal", "-shm"))
+            expected = companion or adb_warnings_quiet()
             log = (
                 self._logger.debug
-                if companion and "not found" in err.lower()
+                if expected and "not found" in err.lower()
                 else self._logger.warning
             )
             log(f"ADB pull error for {remote_path}: {err}")

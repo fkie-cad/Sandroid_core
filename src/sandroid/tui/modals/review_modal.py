@@ -107,6 +107,7 @@ class ReviewModal(ForensicModal[None]):
         width: 50;
         height: 1;
         border: none;
+        margin: 0;
     }
     ReviewModal SelectionList {
         height: auto;
@@ -151,8 +152,13 @@ class ReviewModal(ForensicModal[None]):
     ReviewModal #review-scope-row {
         height: auto;
     }
+    /* The Selects are compact (one line): a top padding on the labels put
+       "Show" and "Runs" one line below their lists. */
     ReviewModal #review-scope-row Label {
-        padding: 1 1 0 0;
+        padding: 0 1 0 0;
+    }
+    ReviewModal #review-scope-row #review-runs-label {
+        padding: 0 1 0 2;
     }
     ReviewModal #review-scope {
         width: 30;
@@ -410,7 +416,9 @@ class ReviewModal(ForensicModal[None]):
         self._rows_of = {}
         title = "Files that changed"
         if self._filling:
-            title += "   (still filling: the app is writing)"
+            # No app chosen: no app to name as the writer.
+            who = "the app is writing" if rec.pkg else "files are still being written"
+            title += f"   (still filling: {who})"
         self.query_one("#files-title", Static).update(title)
         monitor = rewind.monitor_words(rec.monitor_on, rec.monitor_on_stop)
         line = self.query_one("#review-monitor", Static)

@@ -34,6 +34,11 @@ def quiet_adb_warnings():
         _quiet.depth = depth
 
 
+def adb_warnings_quiet() -> bool:
+    """True inside :func:`quiet_adb_warnings` on this thread."""
+    return bool(getattr(_quiet, "depth", 0))
+
+
 def quote_host_arg(arg: str, windows: bool | None = None) -> str:
     """Quote one argument for the *host* shell used by ``shell=True``.
 

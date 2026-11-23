@@ -1107,7 +1107,10 @@ class FilesPanel(Widget):
         """``/data/data/<pkg>/`` of the monitored app, if known."""
         _running, task = self._monitor_task()
         config = getattr(getattr(task, "instance", None), "config", None)
-        app_name = getattr(config, "app_name", None) or getattr(task, "app_name", None)
+        app_name = getattr(config, "app_name", None)
+        if not app_name and not getattr(config, "whole_device", False):
+            # A Whole device task is registered as "whole device", no app.
+            app_name = getattr(task, "app_name", None)
         return f"/data/data/{app_name}/" if app_name else None
 
     @staticmethod
@@ -1196,6 +1199,35 @@ class FilesPanel(Widget):
         self._dirty = True
         self.refresh_rows()
         self.refresh_bindings()
+        if self._scope is None:
+            # A run's rows load later (``_apply_review`` re-inspects then).
+            self._reinspect_in_scope()
+
+    def _reinspect_in_scope(self) -> None:
+        """The open Inspector still shows a Files row of the other scope
+        (``L`` back to live kept the run's tabs and copies until it was
+        closed): show the same file in this scope, else the cursor row.
+        """
+        ms = self._main_screen()
+        if ms is None or not getattr(ms, "inspector_is_open", False):
+            return
+        key = getattr(ms.inspector_content, "key", None)
+        if not (isinstance(key, tuple) and len(key) == 3 and key[0] == "files"):
+            return
+        if key[1] == (self._scope or "live"):
+            return
+        path = key[2]
+        row = next((r for r in self._rows if r.key == path and r.group is None), None)
+        if row is None and self._scope is None:
+            row = self._row_for(path)
+        if row is None:
+            row = self.current_row()
+        if row is None or row.fold:
+            ms.close_inspector()
+        elif row.group is not None:
+            ms.update_inspector(self._group_inspector(row))
+        else:
+            self._reinspect(row)
 
     # -- EventBus wiring (non-blocking, thread-safe) ----------------------------
 
@@ -1696,6 +1728,8 @@ class FilesPanel(Widget):
             if copy:
                 self._select_pending_copy(pending, copy)
             self._inspect_pending(pending, unique.get(pending))
+        else:
+            self._reinspect_in_scope()
 
     def _select_pending_copy(self, path: str, version: str) -> None:
         """Select the recording's copy ``version`` of ``path`` in this run's

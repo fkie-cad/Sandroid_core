@@ -1430,3 +1430,36 @@ async def test_j_opens_the_newest_recording_on_its_versions(tmp_path, monkeypatc
         await until(pilot, lambda: ms.query_one("#inspector").tab_name == "Versions")
         await pilot.click("#inspector-body", offset=(3, 0))
         await until(pilot, lambda: ms.scope_run == str(run_dir))
+
+
+async def test_back_to_live_refreshes_the_open_inspector(tmp_path, monkeypatch):
+    """E2E: after ``L`` an open Inspector kept the run's tabs and copies
+    until it was closed and reopened.
+    """
+    from sandroid.tui.app import SandroidTUI
+
+    _dirs, run_dir = _recording_run(tmp_path, monkeypatch)
+    get_forensic_service().add_spotlight_file(TXT)
+    app = SandroidTUI()
+    async with app.run_test(size=(160, 45)) as pilot:
+        ms = await boot(app, pilot)
+        await pilot.press("3")
+        await settle(pilot)
+        panel = ms.lens_widget("files")
+        panel.refresh_rows()
+        panel.table.focus()
+        await settle(pilot)
+        await pilot.press("enter")
+        await until(pilot, lambda: ms.inspector_is_open)
+        await pilot.press("J")
+        await until(pilot, lambda: ms.scope_run == str(run_dir))
+        await until(pilot, lambda: ms.inspector_content.key[1] == str(run_dir))
+        assert list(dict(ms.inspector_content.tabs)) == ["Summary", "Diff", "Versions"]
+        await pilot.press("L")
+        await until(pilot, lambda: ms.scope_run is None)
+        await until(pilot, lambda: ms.inspector_content.key == ("files", "live", TXT))
+        assert ms.inspector_is_open
+        tabs = dict(ms.inspector_content.tabs)
+        assert "Diff" not in tabs
+        text = _sections_text(tabs["Versions"], 90)
+        assert text.startswith("In 1 recording: 10:38")

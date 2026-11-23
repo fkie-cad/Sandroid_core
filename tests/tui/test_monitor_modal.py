@@ -549,7 +549,12 @@ async def test_whole_device_start_builds_the_config(monkeypatch) -> None:
     app = _ModalHarness()
     async with app.run_test() as pilot:
         await pilot.pause()
-        assert app.screen._get_selected_mode() == "device"
+        modal = app.screen
+        assert modal._get_selected_mode() == "device"
+        # E2E: reopened on Whole device, the hints were the Path mode's.
+        hint = str(modal.query_one("#path-hint").render())
+        assert "Whole device: every process's events" in hint
+        assert not modal.query_one("#device-hint").has_class("hidden")
 
 
 @pytest.mark.asyncio

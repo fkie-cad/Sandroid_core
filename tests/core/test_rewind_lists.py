@@ -143,6 +143,49 @@ def test_diff_entries_carry_detail_and_owner_and_state_words():
     assert rewind.state_words({"state": "new", "detail": ""}) == "new"
 
 
+def test_sandroids_own_helper_files_are_left_out_of_the_diff():
+    """E2E: the first recording listed Sandroid's own uihelper.jar push as
+    "new". Only its exact helper paths go; other /data/local/tmp files stay.
+    """
+    tmp = "/data/local/tmp"
+    start = {f"{tmp}/frida-server": _fact(), f"{tmp}/sandroid/clock_hold": _fact()}
+    stop = {
+        f"{tmp}/sandroid-uihelper.jar": _fact(),
+        f"{tmp}/sandroid-shots/1-1.png": _fact(),
+        f"{tmp}/gost": _fact(),
+        f"{tmp}/dropped.bin": _fact(),  # not ours: malware drops files here
+        f"{tmp}/sandroid-uihelper.jar.bak": _fact(),  # not an exact match
+    }
+    out = rewind.diff_file_lists(start, stop)
+    assert sorted(e["path"] for e in out) == [
+        f"{tmp}/dropped.bin",
+        f"{tmp}/sandroid-uihelper.jar.bak",
+    ]
+
+
+def test_own_helper_paths_match_the_modules_that_write_them():
+    from sandroid.core import device_clock, device_guard, fsmon, uihelper
+    from sandroid.core.kprobe_tracer import KprobeTracer
+    from sandroid.core.proxy_manager import _CA_STAGE_PATH
+    from sandroid.services import identity, setup_checks, tracking_service
+    from sandroid.world import helper
+
+    for path in (
+        uihelper.REMOTE_JAR,
+        device_guard.RELAY_CONFIG,
+        _CA_STAGE_PATH,
+        KprobeTracer._CHECK_FILE,
+        tracking_service.PIDFILE,
+        fsmon.FSMon.FS_MON_BINARY,
+        f"{uihelper.REMOTE_SHOT_DIR}/1-1.png",
+        device_clock.HOLD_MARKER,
+        setup_checks.SELINUX_MARKER,
+        f"{helper.DEVICE_DIR}/x",
+        f"{identity.DEVICE_DIR}/x",
+    ):
+        assert rewind.is_own_device_file(path), path
+
+
 # -- owners -------------------------------------------------------------------
 
 _PACKAGES = (

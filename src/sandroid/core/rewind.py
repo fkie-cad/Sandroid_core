@@ -70,6 +70,9 @@ UNCHANGED = "replay did not change it"
 #: A copy's file is gone from the Files lens folder: nothing to compare.
 NOT_COMPARED = "could not compare"
 NO_REPLAY = "no replay yet"
+#: The latest run was a plain Rewind, but a Rewind + Replay ran before: an
+#: older replay's copy is not compared (``file_result(with_replay=False)``).
+PLAIN_REWIND = "last run was a plain Rewind, no replay to compare"
 NOT_COPIED = "After (replay) was not copied"
 #: A Rewind + Replay whose steps did not reach what your run did (a typed
 #: field reads something else, or steps missed their elements): never a
@@ -905,17 +908,65 @@ def classify(old: FileFact | None, new: FileFact | None) -> tuple[str, str] | No
     return None
 
 
+_TMP = "/data/local/tmp"
+#: Files Sandroid itself puts on the device (helpers it pushes, its own
+#: markers), at their default paths: never listed as changed in the Review.
+#: Exact paths only -- the rest of /data/local/tmp stays listed (malware
+#: drops files there). ``tests/core/test_rewind_lists.py`` checks these
+#: against the constants of the modules that write them.
+OWN_DEVICE_FILES = frozenset(
+    {
+        f"{_TMP}/sandroid-uihelper.jar",  # core/uihelper.py REMOTE_JAR
+        f"{_TMP}/frida-server",  # frida_manager (default install dir)
+        f"{_TMP}/gost",  # proxy relay (proxy_manager, device_guard)
+        f"{_TMP}/ipt2socks",  # the relay before gost
+        f"{_TMP}/sandroid-relay.yaml",  # device_guard RELAY_CONFIG
+        f"{_TMP}/sandroid-ca.pem",  # proxy_manager _CA_STAGE_PATH
+        f"{_TMP}/.sandroid-ca-manifest",  # proxy_manager _CA_SCRIPT
+        f"{_TMP}/.sandroid-ca-seeded",
+        f"{_TMP}/cert-der.crt",  # proxy_manager _DEFAULT_DEVICE_CERT_PATH
+        f"{_TMP}/sandroid_kpcheck",  # kprobe_tracer _CHECK_FILE
+        f"{_TMP}/sandroid_getevent.pid",  # tracking_service PIDFILE
+        f"{_TMP}/sandroid_screenshot.png",  # emulator_service screencap
+        *(f"{_TMP}/fsmon-{arch}" for arch in ("arm64", "arm", "x86", "x86_64")),
+        # proxy_manager: the browsers' command-line flag files it pushes.
+        *(
+            f"{base}/{name}"
+            for base in ("/data/local", _TMP)
+            for name in (
+                "chrome-command-line",
+                "android-webview-command-line",
+                "webview-command-line",
+                "content-shell-command-line",
+            )
+        ),
+    }
+)
+#: Folders only Sandroid writes to: every file under them is its own
+#: (world/identity helper, clock and SELinux markers; UI helper screenshots).
+OWN_DEVICE_DIRS = (f"{_TMP}/sandroid/", f"{_TMP}/sandroid-shots/")
+
+
+def is_own_device_file(path: str) -> bool:
+    """True for a file Sandroid itself put on the device (:data:`OWN_DEVICE_FILES`)."""
+    return path in OWN_DEVICE_FILES or path.startswith(OWN_DEVICE_DIRS)
+
+
 def diff_file_lists(
     start: dict[str, FileFact], stop: dict[str, FileFact]
 ) -> list[dict[str, Any]]:
-    """New, changed and deleted files between two lists."""
+    """New, changed and deleted files between two lists (Sandroid's own
+    helper files left out: :func:`is_own_device_file`).
+    """
     out: list[dict[str, Any]] = []
     for path, fact in stop.items():
+        if is_own_device_file(path):
+            continue
         verdict = classify(start.get(path), fact)
         if verdict is not None:
             out.append(_entry(path, verdict[0], fact, verdict[1]))
     for path, fact in start.items():
-        if path not in stop:
+        if path not in stop and not is_own_device_file(path):
             out.append(_entry(path, "deleted", fact))
     return sort_changes(out)
 
@@ -1800,7 +1851,14 @@ def file_result(
         run_lines, run_note = _diff_lines(path, before, after)
         res.action_text = "\n".join(run_lines) if run_lines else run_note
         if replay is None:
-            res.verdict = NOT_COPIED if with_replay and replays else NO_REPLAY
+            # "no replay yet" only when no Rewind + Replay ever ran (or
+            # copied anything), whatever the latest run was.
+            if not (replays or replays_of(rec)):
+                res.verdict = NO_REPLAY
+            elif with_replay:
+                res.verdict = NOT_COPIED
+            else:
+                res.verdict = PLAIN_REWIND
             return res
         res.note = diverged_note(rec.runs[-1] if rec.runs else None)
         rep_lines, rep_note = _diff_lines(path, before, replay)

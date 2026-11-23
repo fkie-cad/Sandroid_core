@@ -1085,7 +1085,16 @@ class WatchlistView(Widget):
 
         current = watchlist_store.reset_current(path)
         current_main = current / basename
-        result = fx.pull_file(path, str(current_main))
+        if rewind is not None:
+            from sandroid.core.adb_utils import quiet_adb_warnings
+
+            # A Rewind role may find no file (a file new in the recording
+            # has no Before, a deleted one no After): expected, so adb's
+            # "failed to stat" is no WARNING. Real failures are logged below.
+            with quiet_adb_warnings():
+                result = fx.pull_file(path, str(current_main))
+        else:
+            result = fx.pull_file(path, str(current_main))
         if not result.success:
             error = result.error or "Pull failed"
             if rewind is not None and (
@@ -1095,10 +1104,18 @@ class WatchlistView(Widget):
                 # deleted one after): a fact of the role, not an error.
                 # Empty facts alone prove nothing: they are also what a
                 # failed stat (device gone, adb hiccup) returns.
+                logger.info(
+                    f"Rewind: {path} is not on the device for "
+                    f"{rewind.get('role')} (new or deleted in the recording)"
+                )
                 watchlist_store.discard_current(path)
                 timeline_pull(path, trigger, ok=True, error="not on the device")
                 self._post(self._pulling.discard, path)
                 return "absent", None
+            if rewind is not None:
+                logger.warning(
+                    f"Rewind: pulling {path} for {rewind.get('role')} failed: {error}"
+                )
             # No empty .current/ (or row folder) left by a failed pull.
             watchlist_store.discard_current(path)
             timeline_pull(path, trigger, ok=False, error=result.error)

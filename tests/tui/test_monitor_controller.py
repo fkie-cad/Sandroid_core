@@ -30,6 +30,9 @@ this task changed.
 
 from __future__ import annotations
 
+import threading
+from types import SimpleNamespace
+
 import pytest
 
 from sandroid.core.events import Event, EventBus, EventType
@@ -3608,3 +3611,115 @@ def test_pipe_and_socket_writes_are_no_files_timeline_lines(monkeypatch):
     assert [i.path for i in items] == ["/socket:UNIX", f"{_FF}/files/places.sqlite-wal"]
     paths = [line["data"].get("path") for line in lines if line["src"] == "files"]
     assert "/socket:UNIX" not in paths
+
+
+def test_whole_device_start_names_the_whole_device(monkeypatch):
+    """E2E: a Whole device start logged "Started: Monitor on /data" (or on
+    the selected app): the task names the whole device.
+    """
+    from types import SimpleNamespace
+
+    from sandroid.core.adb import Adb
+
+    monkeypatch.setattr(Adb, "get_target_device", classmethod(lambda cls: "emu-9"))
+    controller = _make_controller()
+    monkeypatch.setattr(controller, "_start_output_reader", lambda wrapper: None)
+    registered: list[dict] = []
+    tasks = SimpleNamespace(register=lambda **kw: registered.append(kw))
+    monkeypatch.setattr(controller, "_get_task_service", lambda: tasks)
+    wrapper = SimpleNamespace(stop=lambda: None, stop_requested=False)
+    for app_name in ("", "com.x"):
+        config = MonitorConfig(
+            mode="path",
+            app_name=app_name,
+            target_path="/data",
+            target_paths=["/data", "/sdcard"],
+            whole_device=True,
+            backend="kprobe",
+        )
+        assert controller._register_and_start(config, wrapper, "whole device")
+    assert [kw["app_name"] for kw in registered] == ["whole device"] * 2
+    config = MonitorConfig(mode="pid", app_name="com.x", backend="kprobe")
+    assert MonitorController._task_target(config) == "com.x"
+    config = MonitorConfig(mode="path", target_path="/data/local/tmp")
+    assert MonitorController._task_target(config) == "/data/local/tmp"
+
+
+class _BurstThenQuietProc:
+    """A write burst, then a long quiet spell: ``readline`` blocks."""
+
+    def __init__(self, lines):
+        self._lines = list(lines)
+        self.release = threading.Event()
+        self.done = False
+        self.stdout = self
+
+    def readline(self):
+        if self._lines:
+            return self._lines.pop(0)
+        self.release.wait(10.0)  # no further line until the test ends it
+        self.done = True
+        return ""
+
+    def poll(self):
+        return 0 if self.done else None
+
+    def __iter__(self):
+        return iter([])
+
+
+@pytest.mark.parametrize("kprobe", [False, True])
+def test_a_lone_burst_tail_reaches_the_ui_without_a_further_line(monkeypatch, kprobe):
+    """The reader flushed only when a new line came: the burst's tail stayed
+    in the buffer through a quiet spell. The timed flush delivers it within
+    about 2x flush_interval, for both pipelines.
+    """
+    import time as _time
+
+    interval = 0.2
+    batches: list[tuple[float, list]] = []
+    ended = threading.Event()
+    controller = _make_controller()
+    controller._monitor_ended = ended.set
+    monkeypatch.setattr(controller, "_get_buffer_interval", lambda: interval)
+    monkeypatch.setattr(
+        controller,
+        "_log_monitor_output_batch",
+        lambda batch: batches.append((_time.monotonic(), list(batch))),
+    )
+    import sandroid.tui.controllers.monitor_controller as mc
+
+    monkeypatch.setattr(
+        mc,
+        "_publish_monitor_batch",
+        lambda batch: batches.append((_time.monotonic(), list(batch))),
+    )
+    lines = [
+        _fse("FSE_CONTENT_MODIFIED", f"/data/data/com.x/f{i}.txt") + "\n"
+        for i in range(3)
+    ]
+    proc = _BurstThenQuietProc(lines)
+    translator = None
+    if kprobe:
+        translator = SimpleNamespace(feed=lambda line: [build_monitor_item(line)])
+    wrapper = SimpleNamespace(
+        process=proc,
+        translator=translator,
+        stop_requested=True,
+        record_event=lambda _e: None,
+    )
+    start = _time.monotonic()
+    controller._start_output_reader(wrapper)
+    try:
+        deadline = start + 5.0
+        while _time.monotonic() < deadline:
+            if sum(len(b) for _t, b in batches) == 3:
+                break
+            _time.sleep(0.01)
+        assert sum(len(b) for _t, b in batches) == 3, batches
+        # The tail came while readline() still blocked, within ~2 intervals.
+        assert not proc.done
+        assert batches[-1][0] - start <= 2 * interval + 0.15
+    finally:
+        proc.release.set()
+        assert ended.wait(5.0)

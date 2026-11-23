@@ -1055,6 +1055,56 @@ def test_pull_role_says_absent_only_when_the_file_is_missing(role_view):
     )
 
 
+def test_a_new_files_missing_before_is_no_warning(role_view, monkeypatch, caplog):
+    """E2E: a Rewind logged a WARNING pulling Before of a file new in the
+    recording (it has none): expected, logged at info; a real failure of a
+    role pull still warns.
+    """
+    import logging
+
+    from sandroid.core.adb_utils import adb_warnings_quiet
+    from sandroid.services.file_extraction_service import (
+        ExtractionResult,
+        FileExtractionService,
+    )
+
+    quiet: list[bool] = []
+
+    def pull(self, remote_path, local_path, compute_hash=False):
+        quiet.append(adb_warnings_quiet())
+        # The real service's check, as adb answers for a missing file.
+        err = self._detect_pull_error(
+            "adb: error: failed to stat remote object: No such file", remote_path
+        )
+        return ExtractionResult(remote_path, local_path, False, error=err)
+
+    monkeypatch.setattr(FileExtractionService, "pull_file", pull)
+    path = "/data/local/tmp/gfd/new2.txt"
+    with caplog.at_level(logging.DEBUG):
+        assert role_view.pull_role(path, "before", "rec-1", 2) == ("absent", None)
+    assert quiet == [True]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("not on the device" in r.getMessage() for r in caplog.records)
+    # Outside a Rewind (a plain watch pull) a missing file still warns.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        FileExtractionService()._detect_pull_error("failed to stat remote object", path)
+    assert [r.levelno for r in caplog.records] == [logging.WARNING]
+    # A real failure of a role pull still warns.
+    caplog.clear()
+    role_view.state["error"] = "Permission denied"
+    monkeypatch.setattr(
+        FileExtractionService,
+        "pull_file",
+        lambda self, r, loc, compute_hash=False: ExtractionResult(
+            r, loc, False, error="Permission denied"
+        ),
+    )
+    with caplog.at_level(logging.DEBUG):
+        assert role_view.pull_role(path, "before", "rec-1", 2)[1] == "Permission denied"
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
 def test_a_failed_load_still_allows_after(controller):
     rec = _rec()
     rec.runs = [{"n": 2, "kind": "rewind", "result": "stopped", "loaded": False}]
@@ -2608,3 +2658,50 @@ async def test_review_with_one_run_shows_no_counts():
         )
         assert not modal.query_one("#review-runs").display
         assert not modal.query_one("#review-counts", Static).display
+
+
+async def test_still_filling_names_no_app_without_one():
+    """E2E: "the app is writing" showed with no app selected."""
+    rec = _rec()
+    rec.pkg = None
+    modal = ReviewModal(rec, FakeController())
+    app = Host(modal)
+    async with app.run_test(size=(200, 55)) as pilot:
+        await settle(pilot)
+        modal.refresh_lists(filling=True)
+        await settle(pilot)
+        title = str(modal.query_one("#files-title", Static).render())
+        assert "(still filling: files are still being written)" in title
+        assert "the app" not in title
+        rec.pkg = "org.x"
+        modal.refresh_lists(filling=True)
+        await settle(pilot)
+        title = str(modal.query_one("#files-title", Static).render())
+        assert "(still filling: the app is writing)" in title
+
+
+async def test_show_runs_and_name_labels_sit_beside_their_fields():
+    """E2E: "Show" and "Runs" rendered a line below their (compact) Select
+    lists, "Name" above its field.
+    """
+    from textual.widgets import Input, Label, Select
+
+    rec = _rec()
+    rec.runs = [
+        {"n": 2, "kind": "rewind-replay", "result": "replayed",
+         "changed_paths": [rec.changed[0]["path"]]},
+    ]  # fmt: skip
+    modal = ReviewModal(rec, FakeController())
+    app = Host(modal)
+    async with app.run_test(size=(200, 55)) as pilot:
+        await settle(pilot)
+        row = modal.query_one("#review-scope-row")
+        show, scope, runs_label, runs = list(row.children)
+        assert runs_label.display and runs.display  # two runs: "Runs" shows
+        for label, field in ((show, scope), (runs_label, runs)):
+            assert isinstance(label, Label) and isinstance(field, Select)
+            assert label.content_region.y == field.content_region.y
+            assert label.content_region.right <= field.region.x
+        name = modal.query_one("#review-name-row Label", Label)
+        field = modal.query_one("#review-name", Input)
+        assert name.content_region.y == field.content_region.y

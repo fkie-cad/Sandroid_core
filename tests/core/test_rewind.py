@@ -1060,7 +1060,33 @@ def test_failed_after_replay_says_not_copied_and_a_plain_rewind_hides_it(files_r
     rec.set_role(path, "after_replay", None)
     assert rewind.file_result(rec, path).verdict == rewind.NOT_COPIED
     rec.set_role(path, "after_replay", "v002_10-00-01")
-    assert rewind.file_result(rec, path, with_replay=False).verdict == rewind.NO_REPLAY
+    res = rewind.file_result(rec, path, with_replay=False)
+    assert res.verdict == rewind.PLAIN_REWIND
+
+
+def test_a_plain_rewind_after_replays_never_says_no_replay_yet(files_root):
+    """E2E: a plain Rewind on a recording with replays said "no replay yet"
+    (it looked at the latest run only)."""
+    path = "/data/data/p/files/w.txt"
+    rec = rewind.Recording(rec_id="rec-1", name="R", pkg="p", serial="s")
+    rec.set_role(path, "before", _version(path, "v001_10-00-00", b"a\n"))
+    rec.set_role(path, "after", _version(path, "v002_10-00-01", b"b\n"))
+    # Never replayed: no replay yet, also after plain Rewinds.
+    rec.runs = [{"n": 1, "kind": "rewind", "result": "rewound"}]
+    assert rewind.file_result(rec, path, with_replay=False).verdict == (
+        rewind.NO_REPLAY
+    )
+    # A replay ran (it diverged and copied nothing), then a plain Rewind.
+    rec.runs = [
+        {"n": 1, "kind": "rewind-replay", "result": "diverged"},
+        {"n": 2, "kind": "rewind", "result": "rewound"},
+    ]
+    res = rewind.file_result(rec, path, with_replay=False)
+    assert res.verdict == rewind.PLAIN_REWIND
+    assert res.verdict != rewind.NO_REPLAY
+    # The latest run is that replay: its copy is missing.
+    rec.runs = rec.runs[:1]
+    assert rewind.file_result(rec, path).verdict == rewind.NOT_COPIED
 
 
 def test_a_failed_before_pull_keeps_the_earlier_before(tmp_path, monkeypatch):

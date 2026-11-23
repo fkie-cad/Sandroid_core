@@ -611,6 +611,7 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
         mode, the path rows in Whole device, "Only files" in Path mode.
         """
         device = mode_id == "mode-device"
+        self._sync_path_hint(mode_id)
         try:
             self.query_one("#follow-app", Checkbox).disabled = mode_id != "mode-pid"
         except Exception:
@@ -745,30 +746,36 @@ class MonitorConfigModal(ForensicModal[MonitorConfig]):
     def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         """Handle mode selection change."""
         self._sync_follow(event.pressed.id)
-        # Update path hint based on mode
+
+    def _sync_path_hint(self, mode_id: str | None) -> None:
+        """The path hint of the chosen mode (also on mount: the dialog
+        reopened on a remembered Whole device showed the Path text).
+        """
+        if mode_id is None:
+            return
         try:
             path_hint = self.query_one("#path-hint", Label)
-            aliases = (
-                " /data/data/<pkg> also covers /data/user/0/<pkg> and "
-                "/data/user_de/0/<pkg>."
-            )
-            if event.pressed.id == "mode-pid":
-                path_hint.update(
-                    "[dim]App mode: the app's events, narrowed to paths under "
-                    f"this prefix.{aliases}[/dim]"
-                )
-            elif event.pressed.id == "mode-device":
-                path_hint.update(
-                    "[dim]Whole device: every process's events under /data "
-                    "and shared storage; the paths are not used.[/dim]"
-                )
-            else:
-                path_hint.update(
-                    "[dim]Path mode: every process's events under this "
-                    f"directory (path prefix).{aliases}[/dim]"
-                )
         except Exception:
-            pass
+            return
+        aliases = (
+            " /data/data/<pkg> also covers /data/user/0/<pkg> and "
+            "/data/user_de/0/<pkg>."
+        )
+        if mode_id == "mode-pid":
+            path_hint.update(
+                "[dim]App mode: the app's events, narrowed to paths under "
+                f"this prefix.{aliases}[/dim]"
+            )
+        elif mode_id == "mode-device":
+            path_hint.update(
+                "[dim]Whole device: every process's events under /data "
+                "and shared storage; the paths are not used.[/dim]"
+            )
+        else:
+            path_hint.update(
+                "[dim]Path mode: every process's events under this "
+                f"directory (path prefix).{aliases}[/dim]"
+            )
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
         """Follow toggled: the App choice says what it will watch."""
