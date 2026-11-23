@@ -1141,10 +1141,14 @@ class RecordingController:
             except Exception:
                 logger.debug("renaming the Sessions row failed", exc_info=True)
 
-    def set_pinned(self, pinned: bool) -> None:
+    def set_pinned(self, pinned: bool, rec: Any = None) -> None:
+        """Keep (``pinned``) a recording's start point or not: ``rec`` (the
+        Review's recording), else the current one. Saved at once: quit and
+        the next recording read it.
+        """
         from sandroid.core import rewind
 
-        rec = self._rec
+        rec = rec if rec is not None else self._rec
         if rec is None or not rec.start_point_name:
             return
         rec.start_point["pinned"] = bool(pinned)

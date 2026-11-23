@@ -1188,17 +1188,29 @@ def group_changes(
 def late_process_names(lines: Iterable[dict]) -> dict[tuple, str]:
     """``{(dev, pid): name}`` from ``monitor/names`` lines: processes the
     monitor named only after their file lines said "pid N".
+
+    Also ``{(dev, tid): name}`` for the lines' ``threads`` (``{tid: {"pid",
+    "name"}}``): a thread whose file lines carried no process id ("tid N";
+    such a line's ``pid`` is the tid) and whose process was found later.
+    Thread and process ids share one number space on Linux, so both live
+    in the same map.
     """
     out: dict[tuple, str] = {}
     for line in lines:
         if line.get("src") != "monitor" or line.get("kind") != "names":
             continue
-        names = (line.get("data") or {}).get("names") or {}
-        if not isinstance(names, dict):
-            continue
-        for pid, name in names.items():
-            if name and str(pid).isdigit():
-                out[(line.get("dev"), int(pid))] = str(name)
+        data = line.get("data") or {}
+        names = data.get("names") or {}
+        if isinstance(names, dict):
+            for pid, name in names.items():
+                if name and str(pid).isdigit():
+                    out[(line.get("dev"), int(pid))] = str(name)
+        threads = data.get("threads") or {}
+        if isinstance(threads, dict):
+            for tid, owner in threads.items():
+                name = owner.get("name") if isinstance(owner, dict) else None
+                if name and str(tid).isdigit():
+                    out[(line.get("dev"), int(tid))] = str(name)
     return out
 
 
@@ -1206,9 +1218,10 @@ def writer_name(line: dict, late: dict[tuple, str] | None = None) -> str | None:
     """The process (never its thread) behind a ``files/*`` line.
 
     Its full name (``data.proc``) when the monitor knew it then, else a
-    name learnt later for its pid (:func:`late_process_names`), else the
-    process part of what the live view showed (``"main"`` of ``"main ·
-    Cache2 I/O"``; ``"pid N"`` for a process that exited unnamed).
+    name learnt later for its pid or, for a thread-only line ("tid N"),
+    its tid (:func:`late_process_names`), else the process part of what
+    the live view showed (``"main"`` of ``"main · Cache2 I/O"``; ``"pid
+    N"`` / ``"tid N"`` for a process or thread that exited unnamed).
     """
     data = line.get("data") or {}
     name = data.get("proc")

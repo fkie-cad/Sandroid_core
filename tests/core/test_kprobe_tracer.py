@@ -980,6 +980,30 @@ def test_write_probes_fetch_the_dentry_chain_within_the_tracefs_limit():
     assert defs["mkdirr"] == "r:mkdirr do_mkdirat ret=$retval:s32"
 
 
+def test_every_probe_fetches_its_threads_comm_and_falls_back_without(tmp_path):
+    """``tcomm=$comm`` on every probe, in ONE loop; a probe the kernel
+    rejects with it is installed plain (``||``), never left out.
+    """
+    events = "/t/kprobe_events"
+    (step,) = KprobeTracer._install_steps("/t", KprobeTracer._PROBE_NAMES)
+    for definition in KprobeTracer._PROBE_DEFS:
+        assert shlex.quote(definition) in step
+    assert step.endswith(
+        f'; do echo "$d tcomm=\\$comm" >> {events} 2>/dev/null'
+        f' || echo "$d" >> {events}; done'
+    )
+    (path_step,) = KprobeTracer._install_steps(
+        "/t", KprobeTracer._active_probes("path")
+    )
+    assert "p:nc " not in path_step
+    assert "p:vw " in path_step
+    # The device shell writes each definition verbatim plus the comm arg.
+    local = step.replace(events, str(tmp_path / "kprobe_events"))
+    subprocess.run(["/bin/sh", "-c", local], check=True)
+    written = (tmp_path / "kprobe_events").read_text().splitlines()
+    assert written == [f"{d} tcomm=$comm" for d in KprobeTracer._PROBE_DEFS]
+
+
 def test_parse_mounts_and_kernel_dev():
     from sandroid.core.kprobe_tracer import kernel_dev, parse_mounts
 

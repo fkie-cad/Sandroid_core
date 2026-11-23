@@ -54,7 +54,7 @@ class FakeController:
     def rename(self, name):
         self.names.append(name)
 
-    def set_pinned(self, pinned):
+    def set_pinned(self, pinned, rec=None):
         pass
 
     def results(self, rec):
@@ -431,6 +431,70 @@ async def test_esc_on_the_stop_question_keeps_the_rewind_running():
         await until(pilot, lambda: app.screen is modal)
         assert not ctl.stopped
         assert not ctl.closed
+
+
+async def test_keep_checkbox_clicks_and_keys_pin_the_start_point(
+    controller, monkeypatch
+):
+    """E2E: the stock ``▐X▌`` looked the same on and off, so a click seemed
+    to do nothing (a second click undid it). The box reads ``[x]`` / ``[ ]``
+    and every click, Space and Enter pins or unpins THIS recording's start
+    point, saved at once (quit deletes only an unkept one).
+    """
+    from textual.widgets import Checkbox
+
+    from sandroid import services
+
+    deleted: list = []
+
+    class Emu:
+        def delete_snapshot(self, name, serial=None, **kw):
+            deleted.append(name)
+            return True
+
+    monkeypatch.setattr(services, "get_emulator_service", lambda: Emu())
+    monkeypatch.setattr(controller, "rewind_problem", lambda rec=None: None)
+    rec = _rec()
+    controller._rec = rec
+    modal = ReviewModal(rec, controller)
+    app = Host(modal)
+    async with app.run_test(size=(200, 55)) as pilot:
+        await until(pilot, lambda: app.screen is modal)
+        await settle(pilot)
+        keep = modal.query_one("#review-keep", Checkbox)
+        assert not keep.disabled
+        assert keep.value is False
+        assert str(keep.render().plain).startswith("[ ] Keep this start point")
+
+        def saved_pinned() -> bool:
+            saved = rewind.recording_dir(rec.rec_id) / "recording.json"
+            return bool(json.loads(saved.read_text())["start_point"].get("pinned"))
+
+        await pilot.click("#review-keep")
+        await until(pilot, lambda: keep.value is True)
+        assert rec.pinned
+        assert saved_pinned()
+        assert str(keep.render().plain).startswith("[x]")
+        # A click on the label toggles too.
+        await pilot.click("#review-keep", offset=(8, 0))
+        await until(pilot, lambda: keep.value is False)
+        assert not rec.pinned
+        assert not saved_pinned()
+        # Keyboard: Space and Enter on the focused box.
+        keep.focus()
+        await settle(pilot)
+        await pilot.press("space")
+        await until(pilot, lambda: keep.value is True)
+        assert rec.pinned
+        await pilot.press("enter")
+        await until(pilot, lambda: keep.value is False)
+        assert not rec.pinned
+        await pilot.press("space")
+        await until(pilot, lambda: rec.pinned)
+        assert app.screen is modal  # Enter never closed Review
+    # Kept: quit leaves this start point alone.
+    assert controller.delete_session_start_point() is False
+    assert deleted == []
 
 
 async def test_huge_diff_lines_are_clipped_in_the_review():

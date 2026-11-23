@@ -127,6 +127,10 @@ def _chain_args(dentry: str, first: int = 0) -> str:
 
 _FILE_DENTRY = f"+{_F_DENTRY}($arg1)"
 
+#: The probes' fetch arg with the writing thread's comm (see
+#: :meth:`KprobeTracer._install_steps`).
+COMM_FIELD = "tcomm"
+
 
 class KprobeTracer:
     """Kernel tracefs kprobe filesystem-monitor backend (mirrors ``FSMon``)."""
@@ -769,15 +773,47 @@ class KprobeTracer:
             )
         return cls._PROBE_NAMES
 
+    # Every probe also fetches ``tcomm=$comm`` (:data:`COMM_FIELD`): the
+    # writing thread's own comm (``current->comm``) when the event fires.
+    # The line prefix's comm comes from ftrace's comm cache, which misses a
+    # thread born just before its event (``<...>``): adbd's per-pull ``sync
+    # svc`` thread, a short-lived ``sh``. Named ``tcomm``, not ``comm``:
+    # ``comm`` is a generic filter field of every event, and
+    # ``task_newtask`` lines carry their own ``comm=`` (the new task's).
+
     @classmethod
     def _install_steps(cls, tracefs: str, probe_names: tuple[str, ...]) -> list[str]:
-        """Append the mode-appropriate probe set to the global kprobe_events."""
+        """Append the mode-appropriate probe set to the global kprobe_events.
+
+        Each probe is installed with ``tcomm=$comm``; a kernel that rejects
+        ``$comm`` for it gets the probe without (the write fails, ``||``
+        installs the plain definition): never a missing probe, the lines then
+        name the thread by the cached comm alone. One ``for`` loop over the
+        definitions (split only past :attr:`_BATCH_MAX`), so the fallback
+        costs no extra round-trip.
+        """
         events = f"{tracefs}/kprobe_events"
-        return [
-            f"echo {cls._dq(definition)} >> {events}"
+        defs = [
+            cls._dq(definition)
             for name, definition in zip(cls._PROBE_NAMES, cls._PROBE_DEFS, strict=True)
             if name in probe_names
         ]
+        body = (
+            f'; do echo "$d {COMM_FIELD}=\\$comm" >> {events} 2>/dev/null'
+            f' || echo "$d" >> {events}; done'
+        )
+        steps: list[str] = []
+        chunk: list[str] = []
+        for quoted in defs:
+            if chunk and len(" ".join([*chunk, quoted])) + len(body) + 9 > (
+                cls._BATCH_MAX - 200
+            ):
+                steps.append(f"for d in {' '.join(chunk)}{body}")
+                chunk = []
+            chunk.append(quoted)
+        if chunk:
+            steps.append(f"for d in {' '.join(chunk)}{body}")
+        return steps
 
     @classmethod
     def _enable_steps(cls, tracefs: str, probe_names: tuple[str, ...]) -> list[str]:
@@ -1050,6 +1086,28 @@ class KprobeTracer:
         ONE adb round-trip; parsed by :func:`parse_process_names`.
         """
         return parse_process_names(cls._shell("ps -A -o PID,NAME 2>/dev/null"))
+
+    #: Threads one :meth:`list_thread_pids` call asks about at most (keeps
+    #: the command under :attr:`_BATCH_MAX`).
+    THREADS_PER_READ = 150
+
+    @classmethod
+    def list_thread_pids(cls, tids: list[int]) -> dict[int, int] | None:
+        """``{tid: process id}`` from ``/proc/<tid>/status`` ``Tgid:``.
+
+        ONE adb round-trip for threads whose trace lines carried no TGID
+        (``(-------)``). ``/proc/<tid>`` exists for every live thread (it is
+        only left out of ``/proc``'s listing); a thread that already exited
+        is simply missing from the result. ``None``: the read failed.
+        """
+        tids = [int(t) for t in tids][: cls.THREADS_PER_READ]
+        if not tids:
+            return {}
+        files = " ".join(f"{t}/status" for t in tids)
+        out = cls._shell(
+            f"cd /proc && grep -H '^Tgid:' {files} 2>/dev/null; echo TGIDS-READ"
+        )
+        return parse_thread_pids(out)
 
     @classmethod
     def add_pids(cls, pids: list[int]) -> AddResult:
@@ -2088,6 +2146,28 @@ def parse_process_names(text: str) -> dict[int, str] | None:
         if len(parts) >= 2 and parts[0].isdigit():
             names[int(parts[0])] = " ".join(parts[1:])
     return names if ok else None
+
+
+_TGID_LINE_RE = re.compile(r"^(\d+)/status:Tgid:\s*(\d+)\s*$")
+
+
+def parse_thread_pids(text: str) -> dict[int, int] | None:
+    """``grep -H '^Tgid:' <tid>/status ...`` -> ``{tid: tgid}``.
+
+    ``None`` without the trailing ``TGIDS-READ`` marker (an adb failure),
+    so a failed read is never taken for "every thread exited".
+    """
+    out: dict[int, int] = {}
+    ok = False
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line == "TGIDS-READ":
+            ok = True
+            continue
+        m = _TGID_LINE_RE.match(line)
+        if m and int(m.group(2)) > 0:
+            out[int(m.group(1))] = int(m.group(2))
+    return out if ok else None
 
 
 def parse_add_output(text: str) -> AddResult:

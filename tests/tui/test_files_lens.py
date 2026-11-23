@@ -2917,6 +2917,45 @@ async def test_inspector_names_the_process_and_takes_a_late_name() -> None:
         assert "com.google.android.deskclock (1897)" in by
 
 
+@pytest.mark.asyncio
+async def test_a_thread_only_writer_takes_its_process_once_learnt() -> None:
+    """A "tid N" event (no TGID on its trace line) counts for its process
+    once the monitor learnt the thread's process: Events and "by".
+    """
+    from dataclasses import replace
+
+    app = _Harness()
+    async with app.run_test() as pilot:
+        panel = app.query_one(FilesPanel)
+        await pilot.pause()
+        base = _items(_fse("FSE_CONTENT_MODIFIED", DB))[0]
+        panel.ingest(
+            [
+                replace(base, process="tid 12771", pid=12771, tid=12771),
+                replace(
+                    base,
+                    process="com.google.android.gms",
+                    process_name="com.google.android.gms",
+                    pid=5000,
+                    tid=5000,
+                ),
+            ],
+            now=T0,
+        )
+        panel.refresh_rows()
+        events = _plain(_tab(panel.inspect_selected(), "Events"))
+        assert "tid 12771" in events
+        panel.learn_process_names({}, {12771: (5000, "com.google.android.gms")})
+        inspected = panel.inspect_selected()
+        events = _plain(_tab(inspected, "Events"))
+        assert "com.google.android.gms · tid 12771 (pid 5000)" in events
+        summary = _plain(_tab(inspected, "Summary"))
+        by = next(line for line in summary.splitlines() if "by" in line.split())
+        # One process, not "PID 12771" next to it.
+        assert "com.google.android.gms (5000)" in by
+        assert "12771" not in by
+
+
 def test_process_words_in_plain_words() -> None:
     from sandroid.tui.widgets.monitor_view import process_words
 
@@ -2925,12 +2964,23 @@ def test_process_words_in_plain_words() -> None:
     assert process_words("pid 7 · sh", 7, {7: "toybox"}) == "toybox · sh (pid 7)"
     assert process_words("cat", None) == "cat"
     assert process_words("", 9) == "pid 9"
+    # Thread-only events: "tid N", resolved through the thread's process.
+    assert process_words("tid 12771", 12771) == "tid 12771"
+    assert (
+        process_words("tid 12771 · Binder:5000_3", 12771, {5000: "gms"}, {12771: 5000})
+        == "gms · Binder:5000_3 (pid 5000)"
+    )
+    assert (
+        process_words("tid 12771", 12771, {12771: "gms"}, {12771: 5000})
+        == "gms · tid 12771 (pid 5000)"
+    )
 
 
 def test_an_unnamed_short_lived_read_is_still_ours() -> None:
     from sandroid.ai.device_files import is_own_read_process
 
     assert is_own_read_process("pid 4242 · cat")
+    assert is_own_read_process("tid 4243 · cat")
     assert is_own_read_process("cat")
     assert not is_own_read_process("pid 4242 · Alarm")
 

@@ -1446,8 +1446,9 @@ class FilesPanel(Widget):
         if note or data.get("monitor_status"):
             self._update_caption()  # the caption shows the monitor's scope
         names = data.get("process_names")
-        if names:
-            self.learn_process_names(names)
+        threads = data.get("process_threads")
+        if names or threads:
+            self.learn_process_names(names or {}, threads)
         batch = data.get("batch")
         if batch:
             self.ingest(batch)
@@ -1474,11 +1475,15 @@ class FilesPanel(Widget):
         watch = getattr(getattr(task, "instance", None), "watch", None)
         return watch if running and hasattr(watch, "caption") else None
 
-    def learn_process_names(self, names: dict[int, str]) -> None:
+    def learn_process_names(
+        self,
+        names: dict[int, str],
+        threads: dict[int, tuple[int, str]] | None = None,
+    ) -> None:
         """Process names the monitor learnt after their events: the rows'
-        "pid N" becomes the process's name.
+        "pid N" becomes the process's name, "tid N" its thread's process.
         """
-        touched = self.activity.learn_names(names)
+        touched = self.activity.learn_names(names, threads)
         if touched:
             self._dirty = True
             self._refresh_inspector(touched)
@@ -3496,7 +3501,11 @@ class FilesPanel(Widget):
                 top = sorted(pids.items(), key=lambda kv: -kv[1])[:3]
                 names = []
                 for pid, _n in top:
-                    label = act.pid_labels.get(pid)
+                    # A thread's process (merged above) may have no event
+                    # of its own on this row: its late-learnt name.
+                    label = act.pid_labels.get(pid) or (
+                        self.activity.process_names.get(pid)
+                    )
                     names.append(f"{label} ({pid})" if label else f"PID {pid}")
                 grid.add_row("by", ", ".join(names))
             elif procs and not act.pids:
@@ -3640,7 +3649,13 @@ class FilesPanel(Widget):
 
         def flush() -> None:
             if run:
-                self._event_line(out, run[0], len(run), self.activity.process_names)
+                self._event_line(
+                    out,
+                    run[0],
+                    len(run),
+                    self.activity.process_names,
+                    self.activity.thread_pids,
+                )
                 run.clear()
 
         for ev in reversed(act.events):
@@ -3857,7 +3872,11 @@ class FilesPanel(Widget):
 
     @staticmethod
     def _event_line(
-        out: Text, ev, n: int = 1, names: dict[int, str] | None = None
+        out: Text,
+        ev,
+        n: int = 1,
+        names: dict[int, str] | None = None,
+        threads: dict[int, int] | None = None,
     ) -> None:
         """One Events line (``n`` > 1: a run of identical events)."""
         if out:
@@ -3877,7 +3896,7 @@ class FilesPanel(Widget):
         elif ev.other:
             extra.append(f"from {app_relative(ev.other)}")
         if ev.process or ev.pid is not None:
-            extra.append(process_words(ev.process, ev.pid, names))
+            extra.append(process_words(ev.process, ev.pid, names, threads))
         if extra:
             out.append("  " + " · ".join(extra), style=_c("dim"))
         if n > 1:

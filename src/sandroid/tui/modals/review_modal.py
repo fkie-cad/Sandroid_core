@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 from rich.text import Text
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
 from textual.widgets import (
     Button,
     Checkbox,
@@ -44,7 +45,6 @@ from .base import ForensicModal
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
-    from textual.content import Content
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +65,21 @@ def _short(path: str, pkg: str | None, limit: int = 60) -> str:
             path = path[len(root) :]
             break
     return path if len(path) <= limit else "…" + path[-(limit - 1) :]
+
+
+class KeepBox(Checkbox):
+    """The "Keep this start point" box, drawn ``[x]`` / ``[ ]``.
+
+    The stock checkbox draws the same ``▐X▌`` either way and tells on from
+    off by the X's colour alone (off: nearly the button's background). In a
+    terminal or capture without colour, or at a glance, a click seemed to
+    change nothing -- so it was clicked again, which undid it.
+    """
+
+    @property
+    def _button(self) -> Content:
+        style = self.get_visual_style("toggle--button")
+        return Content.assemble(("[x]" if self.value else "[ ]", style))
 
 
 class ReviewModal(ForensicModal[None]):
@@ -148,6 +163,19 @@ class ReviewModal(ForensicModal[None]):
         height: 1;
         border: none;
         padding: 0;
+        background: transparent;
+    }
+    ReviewModal #review-keep > .toggle--button {
+        background: transparent;
+        color: $text-muted;
+    }
+    ReviewModal #review-keep.-on > .toggle--button {
+        background: transparent;
+        color: $success;
+        text-style: bold;
+    }
+    ReviewModal #review-keep:disabled > .toggle--button {
+        color: $foreground-disabled;
     }
     ReviewModal #review-scope-row {
         height: auto;
@@ -259,7 +287,7 @@ class ReviewModal(ForensicModal[None]):
                 yield Button("Rewind + Replay", id="rewind-replay", classes="-primary")
                 yield Button("Rewind", id="rewind", classes="-secondary")
                 yield Button("Close", id="close", classes="-secondary")
-                yield Checkbox("Keep this start point", rec.pinned, id="review-keep")
+                yield KeepBox("Keep this start point", rec.pinned, id="review-keep")
 
     def on_mount(self) -> None:
         super().on_mount()
@@ -859,7 +887,10 @@ class ReviewModal(ForensicModal[None]):
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
         if event.checkbox.id == "review-keep":
-            self.controller.set_pinned(event.value)
+            event.stop()
+            # This Review's recording: an older one's Review pins its own
+            # start point, never the controller's current recording's.
+            self.controller.set_pinned(event.value, self.rec)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()

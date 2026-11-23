@@ -913,7 +913,7 @@ class PathActivity:
         if event.pid is not None:
             self.pids[event.pid] = self.pids.get(event.pid, 0) + 1
             head, sep, _thread = event.process.partition(" · ")
-            if sep and not head.startswith("pid "):
+            if sep and not head.startswith(("pid ", "tid ")):
                 self.pid_labels[event.pid] = head
             elif event.process_name:
                 # A main thread: "com.x" alone (its thread is its name).
@@ -966,17 +966,29 @@ _INDEX_COMPANIONS = ("-shm",)
 
 
 def process_words(
-    process: str, pid: int | None, names: dict[int, str] | None = None
+    process: str,
+    pid: int | None,
+    names: dict[int, str] | None = None,
+    threads: dict[int, int] | None = None,
 ) -> str:
     """An event's writer in plain words for the Inspector:
     ``"android.process.acore · ackgroundThread (pid 1234)"``.
 
     A ``"pid N · <thread>"`` (the name was not known yet when the event
-    came) takes the name ``names`` learnt for N since.
+    came) takes the name ``names`` learnt for N since. A ``"tid N ·
+    <thread>"`` (a thread-only event: ``pid`` is the tid) takes its
+    process from ``threads`` (tid -> pid) and that process's name:
+    ``"com.google.android.gms · tid 12771 (pid 5000)"``.
     """
     head, sep, thread = (process or "").partition(" · ")
     if pid is None:
         return process or ""
+    if head == f"tid {pid}":
+        owner = (threads or {}).get(pid, pid)
+        name = (names or {}).get(owner) or (names or {}).get(pid)
+        if name:
+            return f"{name} · {thread if sep else head} (pid {owner})"
+        return process  # its process is not known: no "(pid N)" either
     if head == f"pid {pid}" and names and names.get(pid):
         head = names[pid]
         process = f"{head} · {thread}" if sep else head
@@ -1148,12 +1160,26 @@ class FileActivity:
             if row is None or not row.settle(now, force_all):
                 self._pending_keys.discard(key)
 
-    def learn_names(self, names: dict[int, str]) -> set[str]:
+    def learn_names(
+        self,
+        names: dict[int, str],
+        threads: dict[int, tuple[int, str]] | None = None,
+    ) -> set[str]:
         """Process names learnt late: rows whose events said "pid N" are
-        by that process from now on (Summary "by", Events). Returns the
-        touched row keys.
+        by that process from now on (Summary "by", Events). ``threads``
+        (``{tid: (pid, name)}``): rows whose events said "tid N" count for
+        that process (:attr:`thread_pids`). Returns the touched row keys.
         """
         names = {int(pid): str(name) for pid, name in names.items() if name}
+        for tid, (pid, name) in (threads or {}).items():
+            if not name:
+                continue
+            tid, pid = int(tid), int(pid)
+            if pid != tid:
+                self.thread_pids[tid] = pid
+            names.setdefault(pid, str(name))
+            # A row's "tid N" entry is keyed by the tid (its events' pid).
+            names.setdefault(tid, str(name))
         self.process_names.update(names)
         touched: set[str] = set()
         for key, row in self.paths.items():

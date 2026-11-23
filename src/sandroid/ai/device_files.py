@@ -141,9 +141,9 @@ def is_own_read_process(name: Any) -> bool:
     """
     head, _sep, thread = str(name or "").partition(" · ")
     head = head.strip().lower()
-    if head.startswith("pid ") and thread:
-        # "pid N · cat": a short-lived read exits before the monitor's
-        # process-name read; its thread name is the command.
+    if head.startswith(("pid ", "tid ")) and thread:
+        # "pid N · cat" / "tid N · cat": a short-lived read exits before
+        # the monitor's process-name read; its thread name is the command.
         head = thread.strip().lower()
     return head.rsplit("/", 1)[-1] in OWN_READ_PROCESSES
 

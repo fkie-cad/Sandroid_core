@@ -52,6 +52,9 @@ from sandroid.tui.controllers.monitor_controller import (
     parse_monitor_line,
 )
 
+#: The real method: the autouse fixture below replaces it (no device).
+_REAL_LIST_THREAD_PIDS = KprobeTracer.__dict__["list_thread_pids"]
+
 
 @pytest.fixture(autouse=True)
 def _clean_monitor_task():
@@ -96,6 +99,9 @@ def _default_kprobe_unsupported(monkeypatch):
     monkeypatch.setattr(KprobeTracer, "read_lost_events", classmethod(lambda c: None))
     # ... and its process-name cache reads the process table (adb).
     monkeypatch.setattr(KprobeTracer, "list_process_names", classmethod(lambda c: {}))
+    monkeypatch.setattr(
+        KprobeTracer, "list_thread_pids", classmethod(lambda c, tids: {})
+    )
     yield
     KprobeTracer._kprobe_cache.clear()
 
@@ -3770,7 +3776,11 @@ def _names_watch(device, *, late=None, clock=None, whole_device=True):
         config,
         "kprobe",
         device=device,
-        on_names=(lambda names: late.append(names)) if late is not None else None,
+        on_names=(
+            (lambda names, threads=None: late.append(names))
+            if late is not None
+            else None
+        ),
         now=lambda: _T,
         clock=lambda: clock["t"],
     )
@@ -3990,6 +4000,216 @@ def test_kprobe_setup_names_processes_in_every_scope(monkeypatch):
     _process, translator, _desc = controller._kprobe_setup(config)
     (item,) = translator.feed(_ACORE)
     assert item.process == "android.process.acore · ackgroundThread"
+
+
+# -- Thread-only writers: "<...>-TID (-------)" lines ------------------------
+
+from sandroid.core.kprobe_tracer import parse_thread_pids
+
+#: A Whole device line of a thread the kernel had no TGID for yet, whose
+#: comm fell out of ftrace's comm cache (no probe comm either).
+_TID_ONLY = _ACORE.replace(
+    " ackgroundThread-1300    (   1234)", " <...>-12771 (-------)"
+)
+
+
+class _ThreadsDevice(_NamesDevice):
+    """A process table plus ``/proc/<tid>/status`` Tgid answers."""
+
+    def __init__(self, names=None, owners=None):
+        super().__init__(names)
+        self.owners = dict(owners or {})
+        self.thread_reads: list[list[int]] = []
+
+    def thread_pids(self, tids):
+        self.thread_reads.append(list(tids))
+        return {t: self.owners[t] for t in tids if t in self.owners}
+
+
+def _threads_translator(watch):
+    translator = KprobeStreamTranslator()
+    translator.reset(watch.config)
+    translator.set_process_names(watch.process_name, watch.thread_pid)
+    return translator
+
+
+def test_tgid_status_parser():
+    text = "12771/status:Tgid:\t5000\n6294/status:Tgid:  6200\nTGIDS-READ\n"
+    assert parse_thread_pids(text) == {12771: 5000, 6294: 6200}
+    assert parse_thread_pids("TGIDS-READ\n") == {}  # every thread exited
+    assert parse_thread_pids("error: device offline") is None
+
+
+def test_list_thread_pids_reads_proc_status_in_one_call(monkeypatch):
+    calls: list[str] = []
+
+    def shell(cls, cmd):
+        calls.append(cmd)
+        return "12771/status:Tgid:\t5000\nTGIDS-READ\n"
+
+    monkeypatch.setattr(KprobeTracer, "list_thread_pids", _REAL_LIST_THREAD_PIDS)
+    monkeypatch.setattr(KprobeTracer, "_shell", classmethod(shell))
+    assert KprobeTracer.list_thread_pids([12771, 6294]) == {12771: 5000}
+    (cmd,) = calls
+    assert "grep -H '^Tgid:' 12771/status 6294/status" in cmd
+    assert KprobeTracer.list_thread_pids([]) == {}
+    assert len(calls) == 1  # nothing to ask: no adb call
+
+
+def test_a_thread_only_line_is_tid_n_and_queued_without_an_adb_call():
+    device = _ThreadsDevice({5000: "com.google.android.gms"}, {12771: 5000})
+    watch = _names_watch(device)
+    watch.refresh_names(force=True)
+    (item,) = _threads_translator(watch).feed(_TID_ONLY)
+    assert item.process == "tid 12771"
+    assert (item.pid, item.tid, item.process_name) == (12771, 12771, "")
+    assert device.thread_reads == []  # never on the reader thread
+    assert 12771 in watch._wanted_tids
+    assert watch._names_wake.is_set()
+
+
+def test_a_late_thread_resolves_in_the_live_view_review_and_collapses(monkeypatch):
+    timeline: list = []
+    monkeypatch.setattr(
+        _mc,
+        "_timeline_monitor",
+        lambda kind, summary, **kw: timeline.append((kind, summary, kw)),
+    )
+    device = _ThreadsDevice({5000: "com.google.android.gms"}, {12771: 5000})
+    clock = {"t": 100.0}
+    late: list = []
+    watch = _names_watch(device, clock=clock)
+    watch.on_names = lambda names, threads: late.append((names, threads))
+    watch.serial = "emulator-5560"
+    watch.refresh_names(force=True)
+    translator = _threads_translator(watch)
+    (first,) = translator.feed(_TID_ONLY)
+    clock["t"] += 1.0
+    assert watch.refresh_names()
+    assert device.thread_reads == [[12771]]
+    assert late == [({}, {12771: (5000, "com.google.android.gms")})]
+    assert watch._wanted_tids == {}
+    # The thread's next line: its process by name.
+    (later,) = translator.feed(_TID_ONLY)
+    assert later.process == "com.google.android.gms · tid 12771"
+    assert (later.pid, later.process_name) == (5000, "com.google.android.gms")
+    ((kind, _summary, kw),) = timeline
+    assert kind == "names"
+    assert kw["data"] == {
+        "threads": {"12771": {"pid": 5000, "name": "com.google.android.gms"}}
+    }
+    # Review: "tid 12771" and the process's own line are ONE writer.
+    lines = [
+        {
+            "src": "files",
+            "kind": "modify",
+            "dev": "emulator-5560",
+            "pid": first.pid,
+            "tid": first.tid,
+            "data": {"path": first.path, "process": first.process},
+        },
+        {
+            "src": "files",
+            "kind": "modify",
+            "dev": "emulator-5560",
+            "pid": 5000,
+            "tid": 5000,
+            "data": {
+                "path": first.path,
+                "process": "com.google.android.gms",
+                "proc": "com.google.android.gms",
+            },
+        },
+        {"src": "monitor", "kind": kind, "dev": kw["dev"], "data": kw["data"]},
+    ]
+    assert _rewind.monitor_writers(lines) == {first.path: ["com.google.android.gms"]}
+    # Without the names line it stays two writers (nothing learnt).
+    assert _rewind.monitor_writers(lines[:2]) == {
+        first.path: ["tid 12771", "com.google.android.gms"]
+    }
+
+
+def test_thread_reads_share_the_name_debounce():
+    device = _ThreadsDevice({}, {})
+    clock = {"t": 100.0}
+    watch = _names_watch(device, clock=clock)
+    assert watch.thread_pid(12771) is None
+    assert watch.refresh_names()
+    assert watch.thread_pid(6294) is None
+    clock["t"] += 0.4
+    assert not watch.refresh_names()
+    clock["t"] += 0.6
+    assert watch.refresh_names()
+    assert device.thread_reads == [[12771], [6294, 12771]]
+
+
+def test_a_thread_gone_before_any_read_stays_tid_n():
+    """A short-lived thread exits before the read: /proc has no trace of
+    it. After NAMES_TRIES reads it is given up on (no more reads for it).
+    """
+    device = _ThreadsDevice({}, {})
+    clock = {"t": 100.0}
+    late: list = []
+    watch = _names_watch(device, clock=clock)
+    watch.on_names = lambda names, threads: late.append(threads)
+    translator = _threads_translator(watch)
+    translator.feed(_TID_ONLY)
+    for _ in range(watch.NAMES_TRIES):
+        clock["t"] += 1.0
+        watch.refresh_names()
+    assert watch._wanted_tids == {}
+    assert 12771 in watch._tids_gone
+    assert late == []
+    watch._names_wake.clear()
+    (item,) = translator.feed(_TID_ONLY)
+    assert item.process == "tid 12771"
+    assert not watch._names_wake.is_set()
+
+
+def test_a_failed_thread_read_counts_for_nothing():
+    device = _ThreadsDevice({}, {})
+    device.thread_pids = lambda tids: None  # adb failure
+    clock = {"t": 100.0}
+    watch = _names_watch(device, clock=clock)
+    watch.thread_pid(12771)
+    for _ in range(watch.NAMES_TRIES + 1):
+        clock["t"] += 1.0
+        watch.refresh_names()
+    assert watch._wanted_tids == {12771: 0}
+
+
+# -- The probes' own comm (tcomm=$comm) ---------------------------------------
+
+
+def test_a_new_adbd_sync_thread_is_self_by_its_probe_comm():
+    """Each pull runs in a new adbd "sync svc" thread: ftrace's comm cache
+    has not seen it yet ("<...>"), the probe's own comm has.
+    """
+    translator = KprobeStreamTranslator()
+    translator.reset(_names_watch(_NamesDevice({})).config)
+    line = _TID_ONLY.replace("<...>-12771", "<...>-13001") + ' tcomm="sync svc 12"'
+    assert translator.feed(line) == []
+
+
+def test_a_new_sh_thread_stays_visible_under_its_probe_comm():
+    device = _ThreadsDevice({}, {})
+    watch = _names_watch(device)
+    translator = _threads_translator(watch)
+    line = _TID_ONLY.replace("<...>-12771", "<...>-13002") + ' tcomm="sh"'
+    (item,) = translator.feed(line)
+    assert item.process == "tid 13002 · sh"
+    # The comm is remembered for the thread's later prefix-only lines.
+    (again,) = translator.feed(_TID_ONLY.replace("<...>-12771", "<...>-13002"))
+    assert again.process == "tid 13002 · sh"
+
+
+def test_the_probe_comm_wins_over_the_prefix_comm():
+    device = _NamesDevice({1234: "android.process.acore"})
+    watch = _names_watch(device)
+    watch.refresh_names(force=True)
+    line = _ACORE + ' tcomm="SyncThread"'
+    (item,) = _names_translator(watch).feed(line)
+    assert item.process == "android.process.acore · SyncThread"
 
 
 # -- Whole device: never "the selected app" ----------------------------------
