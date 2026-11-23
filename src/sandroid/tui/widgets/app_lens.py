@@ -2375,6 +2375,18 @@ def _stripe_indexes(rows: list[Row]) -> list[int]:
     return out
 
 
+def _not_installed(facts: Any) -> bool:
+    """The last AppOps read said the package is not installed."""
+    from sandroid.services.app_info_service import NOT_INSTALLED_REASON
+
+    appops = getattr(facts, "appops", None)
+    return (
+        appops is not None
+        and getattr(appops, "ok", True) is False
+        and getattr(appops, "reason", None) == NOT_INSTALLED_REASON
+    )
+
+
 class AppLensSections(Vertical):
     """The App lens's seven sections and the off-thread data behind them."""
 
@@ -2937,7 +2949,12 @@ class AppLensSections(Vertical):
             RUNTIME_MIN_INTERVAL - 0.5
         ):
             return
-        self._start_runtime({"appops"})
+        kinds = {"appops"}
+        if _not_installed(facts):
+            # Uninstalled (a snapshot load, adb uninstall): re-read the rest
+            # too, so the rows say so and a reinstall shows its new facts.
+            kinds |= {*EVENT_KINDS, "details"}
+        self._start_runtime(kinds)
 
     # -- applying results (UI thread) --------------------------------------
 

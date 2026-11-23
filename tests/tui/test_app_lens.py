@@ -1002,6 +1002,35 @@ async def test_appops_poll_only_while_visible(fake):
         assert "appops" in sections_calls
 
 
+async def test_poll_rereads_every_fact_while_the_app_is_not_installed(fake):
+    """An uninstalled app (snapshot load, adb uninstall) kept its old uid and
+    install date in the IDENTITY rows; the poll now re-reads the details and
+    grants too, so the rows say so and a reinstall shows its new facts.
+    """
+    from sandroid.services.app_info_service import NOT_INSTALLED_REASON
+
+    app = _app()
+    async with app.run_test(size=(160, 45)) as pilot:
+        ms = await boot(app, pilot)
+        sections = _sections(ms)
+        await until(pilot, lambda: _loaded(sections) and not sections._runtime_inflight)
+        before = len(FakeService.calls)
+        sections._last_runtime = sections.facts.appops_at = 0.0
+        sections._poll_tick()
+        await until(pilot, lambda: not sections._runtime_inflight)
+        assert {m for m, _p, _t in FakeService.calls[before:]} == {"appops"}
+
+        sections.facts.appops = AppOpsState(
+            package=PKG, ok=False, reason=NOT_INSTALLED_REASON
+        )
+        before = len(FakeService.calls)
+        sections._last_runtime = sections.facts.appops_at = 0.0
+        sections._poll_tick()
+        await until(pilot, lambda: not sections._runtime_inflight)
+        polled = {m for m, _p, _t in FakeService.calls[before:]}
+        assert {"appops", "details", "permissions"} <= polled
+
+
 async def test_no_app_keeps_the_old_panel_and_no_inspector(fake):
     fake["pkg"] = None
     app = _app()

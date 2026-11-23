@@ -61,6 +61,10 @@ from sandroid.services.component_info_parser import (
 
 logger = logging.getLogger(__name__)
 
+#: ``reason`` of the AppOps / grants / details facts when the package is not
+#: installed (any more): the device said "Unknown package" / "Unable to find".
+NOT_INSTALLED_REASON = "not installed"
+
 #: ``Adb.send_adb_command``'s 30s default is too short for pulling a real
 #: APK (WhatsApp's 139MB base.apk took ~52s on a live emulator).
 APK_PULL_TIMEOUT_SECONDS = 180
@@ -712,11 +716,14 @@ def parse_permission_state(
     if not block:
         state.ok = False
         stripped = (dumpsys_output or "").strip()
-        state.reason = (
-            "package not found in dumpsys output"
-            if stripped
-            else "empty dumpsys output (device offline?)"
-        )
+        if f"unable to find package: {package.lower()}" in stripped.lower():
+            state.reason = NOT_INSTALLED_REASON
+        else:
+            state.reason = (
+                "package not found in dumpsys output"
+                if stripped
+                else "empty dumpsys output (device offline?)"
+            )
         return state
 
     # App-declared permissions in the top-level "Permissions:" section.
@@ -1262,6 +1269,15 @@ def get_appops(package: str, serial: str | None = None) -> AppOpsState:
             ops = parse_appops(output)
             if ops:
                 return AppOpsState(package=package, ops=ops, source=source)
+            if f"unknown package: {package.lower()}" in output.lower():
+                # Uninstalled (e.g. after a snapshot load): ``cmd appops get``
+                # would only add a "No UID" adb warning on every poll.
+                return AppOpsState(
+                    package=package,
+                    source=source,
+                    ok=False,
+                    reason=NOT_INSTALLED_REASON,
+                )
             if "no operations" in output.lower():
                 return AppOpsState(package=package, source=source)
     except Exception as exc:
@@ -3550,6 +3566,8 @@ class AppInfoService:
         except Exception as exc:
             return Fact(ok=False, reason=str(exc))
         if f"Package [{package}]" not in (stdout or ""):
+            if f"unable to find package: {package.lower()}" in (stdout or "").lower():
+                return Fact(ok=False, reason=NOT_INSTALLED_REASON)
             why = (stderr or "").strip() or "package not found (device offline?)"
             return Fact(ok=False, reason=why[:200])
         details = parse_extended_package_info(stdout)

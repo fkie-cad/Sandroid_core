@@ -331,7 +331,8 @@ def test_permission_state_api34_declared_and_hidden_copy_ignored():
     ("text", "reason"),
     [
         ("", "empty dumpsys output"),
-        ("Unable to find package: com.example.app", "package not found"),
+        ("Unable to find package: com.example.app", "not installed"),
+        ("Package [other.app] (1234):", "package not found"),
     ],
 )
 def test_permission_state_unknown_package(text, reason):
@@ -693,10 +694,10 @@ def test_get_appops_falls_back_to_cmd_appops(fake_adb):
 
 
 def test_get_appops_reports_reason_on_errors(fake_adb):
-    fake_adb({"appops": "Error: Unknown package: com.example.app"})
+    fake_adb({"appops": "Error: No UID for com.example.app in user 0"})
     state = ais.get_appops(PKG)
     assert not state.ok
-    assert "Unknown package" in state.reason
+    assert "No UID" in state.reason
 
     fake_adb({})
     assert "device offline" in ais.get_appops(PKG).reason
@@ -2719,3 +2720,26 @@ def test_permission_counts_keep_a_real_zero():
     assert permission_counts(read)[0] == 0  # read; the app requests nothing
     unread = SimpleNamespace(ok=False, permissions=[], api_level=None)
     assert permission_counts(unread)[0] is None  # dumpsys not read
+
+
+def test_uninstalled_package_reads_as_not_installed(fake_adb):
+    """After an uninstall (or a snapshot load) the App lens polled AppOps
+    every 10 s and each poll's ``cmd appops get`` fallback logged an adb
+    "No UID" warning. ``dumpsys appops`` already says "Unknown package".
+    """
+    fake = fake_adb(
+        {
+            "dumpsys appops": f"Unknown package: {PKG}",
+            "dumpsys package": f"Unable to find package: {PKG}",
+        }
+    )
+    state = ais.get_appops(PKG)
+    assert not state.ok
+    assert state.reason == ais.NOT_INSTALLED_REASON
+    assert [c for c, _s in fake.calls] == [f"shell dumpsys appops --package {PKG}"]
+
+    details = ais.AppInfoService().details(PKG)
+    assert details.ok is False
+    assert details.reason == ais.NOT_INSTALLED_REASON
+    grants = ais.get_permission_state(PKG)
+    assert grants.reason == ais.NOT_INSTALLED_REASON
