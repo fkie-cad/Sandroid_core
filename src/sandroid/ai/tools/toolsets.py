@@ -217,6 +217,9 @@ TOOLSET_TABLE: dict[str, ToolsetEntry] = {
     # Reads Files rows' content off the device into the session's content
     # cache (REVERSIBLE: it asks); bounded by tool_time_remaining().
     "read_device_files": _e("lenses", core=True, timeout_s=300),
+    # Reads a database's local copy (never the device): READ_ONLY, 5 s query
+    # timeout plus opening the copy.
+    "query_database": _e("lenses", timeout_s=60),
     # agents (ai/agents.py; registered lazily by orchestrator_extra_tools, so
     # they may be absent). spawn_agent's risk depends on its profile (operator spawns ask,
     # researcher spawns do not), so remembered rules are keyed by profile; with

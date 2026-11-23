@@ -70,6 +70,48 @@ def _row(path, last=100.0, scope=None, shown=True):
     }
 
 
+def _fake_pull_core(monkeypatch, dev, tmp_path) -> list[tuple[str, str | None]]:
+    """The Files lens pull core (``core/watch_pull``) on the fake device:
+    adb pull, stat + sha256sum, folder test; the evidence under tmp_path.
+    Returns the pulls made as ``(device path, serial it ran on)``.
+    """
+    import hashlib
+
+    from sandroid.core import watch_pull, watchlist_store
+
+    monkeypatch.setenv(watchlist_store.FILES_DIR_ENV, str(tmp_path / "ev" / "files"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    pulls: list[tuple[str, str | None]] = []
+
+    def facts(paths, adb=None):
+        return {
+            p: {
+                "mtime": dev.mtimes[p],
+                "size": len(dev.files[p]),
+                "sha256": hashlib.sha256(dev.files[p]).hexdigest(),
+            }
+            for p in paths
+            if p in dev.files
+        }
+
+    def pull_file(remote, local):
+        pulls.append((remote, Adb.get_target_device()))
+        if dev.on_read is not None:
+            dev.on_read(None)
+        ok = remote in dev.files
+        if ok:
+            Path(local).parent.mkdir(parents=True, exist_ok=True)
+            Path(local).write_bytes(dev.files[remote])
+        error = None if ok else "adb: error: failed to stat remote object"
+        return type("R", (), {"success": ok, "error": error})()
+
+    monkeypatch.setattr(watch_pull, "device_facts", facts)
+    monkeypatch.setattr(watch_pull, "device_is_dir", lambda p, adb=None: p in dev.dirs)
+    monkeypatch.setattr(watch_pull, "device_clock_sample", lambda: None)
+    monkeypatch.setattr(watch_pull, "_default_pull", pull_file)
+    return pulls
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """Session store + fake device + Files rows; returns a namespace."""
@@ -107,6 +149,7 @@ def env(tmp_path, monkeypatch):
         "DeviceFileReader",
         lambda serial, **kw: real(serial, run=dev.run, popen=dev.popen, **kw),
     )
+    pulls = _fake_pull_core(monkeypatch, dev, tmp_path)
     rows = [
         _row(P_PREFS),
         _row(P_JSON),
@@ -124,8 +167,16 @@ def env(tmp_path, monkeypatch):
 
     e = Env()
     e.dev, e.rows, e.store, e.lines = dev, rows, store, lines
+    e.pulls = pulls
     e.root = session / "ai" / "content_cache"
-    yield e
+    # The pull core writes files/pull lines through the timeline service:
+    # an in-memory capture sink, there from the start (the world token).
+    from sandroid.core import timeline
+
+    timeline.reset_for_tests()
+    with timeline.capture() as e.timeline:
+        yield e
+    timeline.reset_for_tests()
     rh.reset_for_tests()
     arb.reset_for_tests()
 
@@ -170,7 +221,7 @@ def test_reads_counts_and_never_returns_content(env):
         assert argv[1:3] == ["-s", SERIAL]
         assert P_REVIEW not in " ".join(argv)
     # One timeline audit line, no content in it.
-    (args, kw) = env.lines[-1]
+    args, kw = env.lines[-1]
     assert args == ("ai", "files_read")
     assert kw["data"]["read"] == 4
     assert JWT not in json.dumps(kw, default=str)
@@ -272,7 +323,9 @@ def test_where_keys_and_validation(env):
         device_content.read_device_files(where={"bogus": 1})
 
 
-def test_watchlist_is_never_touched(env, monkeypatch):
+def test_an_unwatched_database_becomes_its_quick_look_and_nothing_is_watched(
+    env, monkeypatch
+):
     from sandroid import services
     from sandroid.core import watchlist_store
 
@@ -283,7 +336,58 @@ def test_watchlist_is_never_touched(env, monkeypatch):
         if hasattr(watchlist_store, name):
             monkeypatch.setattr(watchlist_store, name, boom)
     monkeypatch.setattr(services, "get_forensic_service", boom)
-    assert device_content.read_device_files()["read"] == 4
+    result = device_content.read_device_files()
+    assert result["read"] == 4
+    assert result["databases_pulled"] == [{"path": P_DB, "kept_as": "quicklook"}]
+    # Only the database went through the pull core (with its companions),
+    # every pull on the pinned serial.
+    assert [p for p, _s in env.pulls] == [P_DB, P_DB + "-wal", P_DB + "-journal"]
+    assert {s for _p, s in env.pulls} == {SERIAL}
+    record = watchlist_store.quicklook_record(P_DB)
+    assert record["trigger"] == "quicklook"
+    assert record["serial"] == SERIAL
+    copy = watchlist_store.quicklook_file(P_DB)
+    assert (copy.parent / "app.db-wal").is_file()
+    entry = df.load_entry(P_DB, env.root)
+    assert entry.meta["copy"] == str(copy)
+    assert entry.meta["copy_source"] == "quicklook"
+    assert "session_key=deadbeefcafebabe" in entry.digest()
+    assert watchlist_store.version_dirs(P_DB) == []
+    # A files/pull line by the AI on the pinned device.
+    (line,) = [x for x in env.timeline if (x["src"], x["kind"]) == ("files", "pull")]
+    assert (line["actor"], line["dev"]) == ("ai", SERIAL)
+    # Its reads are noted (the monitor does not show them as the app's).
+    assert df.has_tool_reads(P_DB)
+    assert df.has_tool_reads(P_DB + "-wal")
+
+
+def test_a_watched_database_gets_a_new_version_then_a_check(env):
+    from sandroid.core import watchlist_store
+
+    env.rows[4]["watched"] = True
+    first = device_content.read_device_files(keys=[P_DB], only_missing=False)
+    assert first["read"] == 1
+    assert first["databases_pulled"][0]["kept_as"] == "version"
+    (version,) = watchlist_store.version_dirs(P_DB)
+    record = watchlist_store.version_record(version)
+    assert (record["trigger"], record["serial"]) == ("ai", SERIAL)
+    assert watchlist_store.quicklook_file(P_DB) is None
+    # The same bytes again: one checks.jsonl line, no new version.
+    env.dev.mtimes[P_DB] += 1
+    again = device_content.read_device_files(keys=[P_DB], only_missing=False)
+    assert again["databases_pulled"][0]["unchanged"] is True
+    assert len(watchlist_store.version_dirs(P_DB)) == 1
+    assert watchlist_store.version_checks(P_DB)
+
+
+def test_an_old_database_entry_without_a_copy_is_read_again(env):
+    device_content.read_device_files(keys=[P_DB])
+    entry = df.load_entry(P_DB, env.root)
+    meta = {k: v for k, v in entry.meta.items() if not k.startswith("copy")}
+    df.write_entry(env.root, P_DB, meta, digest=entry.digest(), match=entry.match())
+    again = device_content.read_device_files(keys=[P_DB])
+    assert again["read"] == 1
+    assert "copy" in df.load_entry(P_DB, env.root).meta
 
 
 def test_cancel_after_the_first_file_is_partial_and_keeps_the_entry(env):
@@ -712,3 +816,189 @@ def test_a_match_wins_over_a_content_time_out(env, monkeypatch):
     hit = lens_rows.find_rows("files", {"content_contains": "needle", "regex": True})
     assert len(hit["keys"]) == 8  # every row matched in its diff
     assert "content_not_searched" not in hit
+
+
+# -- query_database ---------------------------------------------------------------
+
+
+def _users_db(path: Path) -> Path:
+    import sqlite3
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT, password TEXT,"
+        " note TEXT, photo BLOB);"
+        "CREATE TABLE log (line TEXT);"
+        "CREATE VIEW mails AS SELECT email FROM users;"
+    )
+    con.executemany(
+        "INSERT INTO users VALUES (?, ?, ?, ?, ?)",
+        [
+            (i, f"u{i}@x.org", f"pw-{i}", "n" * 300, b"\x00\x01" * 40)
+            for i in range(1, 251)
+        ],
+    )
+    con.execute("INSERT INTO log VALUES ('hello')")
+    con.commit()
+    con.close()
+    return path
+
+
+@pytest.fixture
+def qdb(env, monkeypatch):
+    """A quick-look copy of P_DB holding the users database."""
+    from sandroid.core import watchlist_store
+
+    device_content.close_browsers()
+    look = watchlist_store.quicklook_dir(P_DB)
+    _users_db(look / "app.db")
+    (look / "acquisition.json").write_text(
+        json.dumps({"pulled_at": "2026-11-23T10:00:00+00:00", "trigger": "quicklook"})
+    )
+    yield env
+    device_content.close_browsers()
+
+
+def test_query_database_registration():
+    spec = get_tool_registry().get_spec("query_database")
+    assert spec.risk == RiskTier.READ_ONLY
+    assert not spec.resources
+    entry = TOOLSET_TABLE["query_database"]
+    assert entry.toolset == "lenses"
+    assert entry.core is False
+
+
+def test_query_database_schema(qdb):
+    out = device_content.query_database(P_DB)
+    assert out["copy"]["source"] == "quicklook"
+    assert out["masked"] is False
+    by_name = {t["name"]: t for t in out["tables"]}
+    users = by_name["users"]
+    assert (users["kind"], users["rows"], users["identity"]) == ("table", 250, ["id"])
+    assert users["columns"][0] == {"name": "id", "type": "INTEGER", "pk": 1}
+    assert users["select"] == 'SELECT rowid, * FROM "users" ORDER BY rowid LIMIT 20'
+    assert by_name["log"]["identity"] == "rowid"
+    assert by_name["mails"]["identity"] is None
+    assert by_name["mails"]["select"] == 'SELECT * FROM "mails" LIMIT 20'
+    assert out["tables_total"] == 3
+    # Nothing touched the device.
+    assert qdb.dev.calls == []
+    assert qdb.pulls == []
+
+
+def test_query_database_rows_and_caps(qdb):
+    out = device_content.query_database(
+        P_DB, sql="SELECT id, email, note, photo FROM users ORDER BY id", max_rows=3
+    )
+    assert out["columns"] == ["id", "email", "note", "photo"]
+    assert out["rows"][0]["email"] == "u1@x.org"
+    assert out["rows"][0]["note"] == "n" * 199 + "…"
+    assert out["rows"][0]["photo"].startswith("[blob, 80 bytes] 0001")
+    assert (out["row_count"], out["truncated"]) == (3, True)
+    assert out["truncated_reason"] == "max_rows"
+    assert out["cells_clipped"] == 3
+    big = device_content.query_database(
+        P_DB, sql="SELECT note FROM users", max_rows=200, max_cell_chars=1000
+    )
+    assert big["truncated_reason"] == "size"
+    assert len(json.dumps(big["rows"])) <= device_content.QUERY_RESULT_BYTES + 1100
+    dup = device_content.query_database(P_DB, sql="SELECT id, id FROM users LIMIT 1")
+    assert dup["rows"] == [{"id": 1, "id (2)": 1}]
+    with pytest.raises(ToolError) as err:
+        device_content.query_database(P_DB, sql="DELETE FROM users")
+    assert err.value.details["reason"] == "query_error"
+    with pytest.raises(ToolError) as err:
+        device_content.query_database(P_DB, max_rows=201)
+    assert err.value.code == "invalid_arguments"
+
+
+def test_query_database_masks_secret_columns(qdb, monkeypatch):
+    monkeypatch.setattr("sandroid.ai.row_classifier.mask_enabled", lambda: True)
+    out = device_content.query_database(
+        P_DB, sql="SELECT id, password AS p, upper(password) FROM users LIMIT 1"
+    )
+    assert out["rows"] == [{"id": 1, "p": None, "upper(password)": None}]
+    assert out["masked_columns"] == ["users.password"]
+    assert out["masked"] is True
+    where = device_content.query_database(
+        P_DB, sql="SELECT count(*) FROM users WHERE password = 'pw-1'"
+    )
+    assert where["rows"] == [{"count(*)": 0}]
+    schema = device_content.query_database(P_DB)
+    users = next(t for t in schema["tables"] if t["name"] == "users")
+    cols = {c["name"]: c for c in users["columns"]}
+    assert cols["password"]["masked"] is True
+    assert cols["email"]["masked"] is True  # personal data, like the digests
+    assert "masked" not in cols["note"]
+
+
+def test_query_database_without_a_local_copy(env):
+    with pytest.raises(ToolError) as err:
+        device_content.query_database(P_DB)
+    assert err.value.details["reason"] == "no_local_copy"
+    assert f"read_device_files(keys=[{P_DB!r}])" in err.value.hint
+    assert env.dev.calls == []
+    with pytest.raises(ToolError) as err:
+        device_content.query_database(P_JSON)
+    assert err.value.details["reason"] == "no_local_copy"
+
+
+def test_query_database_after_read_device_files_and_not_sqlite(env):
+    device_content.read_device_files(keys=[P_DB, P_JSON])
+    out = device_content.query_database(P_DB, sql="SELECT email FROM accounts")
+    # The WAL-only row is in the pulled copy (its -wal pulled with it).
+    assert out["rows"] == [{"email": "alice@example.com"}]
+    import shutil
+
+    from sandroid.core import watchlist_store
+
+    look = watchlist_store.quicklook_dir(P_JSON)
+    look.mkdir(parents=True)
+    (look / "conf.json").write_text("{}")
+    with pytest.raises(ToolError) as err:
+        device_content.query_database(P_JSON)
+    assert err.value.details["reason"] == "not_sqlite"
+    shutil.rmtree(look)
+
+
+def test_query_database_review_rows_use_the_run_copy(env, tmp_path):
+    run = tmp_path / "run-1"
+    _users_db(run / "raw" / "second_pull" / P_REVIEW.lstrip("/"))
+    (run / "run.json").write_text("{}")
+    env.rows[-1]["scope"] = str(run)
+    out = device_content.query_database(P_REVIEW, sql="SELECT count(*) AS n FROM log")
+    assert out["rows"] == [{"n": 1}]
+    assert out["copy"]["source"] == "run"
+    assert out["copy"]["label"] == "after the run"
+
+
+def test_browser_cache_keeps_two_and_never_closes_one_in_use(tmp_path):
+    device_content.close_browsers()
+    dbs = [_users_db(tmp_path / f"d{i}.db") for i in range(3)]
+    with device_content.database_browser(dbs[0]) as first:
+        with device_content.database_browser(dbs[0]) as again:
+            assert again is first
+        with device_content.database_browser(dbs[1]):
+            pass
+        with device_content.database_browser(dbs[2]):
+            pass
+        # Evicted while in use: still open.
+        assert first.page("log")[1] == [("hello",)]
+        device_content.close_browsers()
+        assert first.page("log")[1] == [("hello",)]
+    with pytest.raises(Exception):
+        first.page("log")
+    # A changed file is a new browser.
+    with device_content.database_browser(dbs[1]) as one:
+        pass
+    import sqlite3
+
+    con = sqlite3.connect(dbs[1])
+    con.execute("INSERT INTO log VALUES ('more')")
+    con.commit()
+    con.close()
+    with device_content.database_browser(dbs[1]) as two:
+        assert two is not one
+        assert len(two.page("log")[1]) == 2
+    device_content.close_browsers()

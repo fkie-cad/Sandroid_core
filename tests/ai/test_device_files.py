@@ -492,6 +492,45 @@ def test_read_into_cache_sqlite_with_wal(tmp_path):
     assert all(a[4].startswith("cat ") for a in cats)  # no head for a .db name
 
 
+def test_read_into_cache_sqlite_through_a_db_copy(tmp_path):
+    """read_device_files pulls a database into the evidence (db_copy) and
+    renders the digest from that copy; nothing is streamed with cat.
+    """
+    main, wal = _wal_db(tmp_path)
+    path = "/data/data/com.x/databases/app.db"
+    dev = FakeDevice({path: main, path + "-wal": wal})
+    kept = tmp_path / "evidence"
+    kept.mkdir()
+    (kept / "app.db").write_bytes(main)
+    (kept / "app.db-wal").write_bytes(wal)
+    asked = []
+
+    def copy(p):
+        asked.append(p)
+        return df.DbCopy("read", kept / "app.db", len(main) + len(wal), "quicklook")
+
+    out = _read(dev, tmp_path / "c", path, db_copy=copy)
+    assert asked == [path]
+    assert (out.status, out.bytes_read) == ("read", len(main) + len(wal))
+    assert out.entry.meta["copy"] == str(kept / "app.db")
+    assert out.entry.meta["copy_source"] == "quicklook"
+    assert "alice@example.com" in out.entry.digest()
+    assert not any(p.argv[4].startswith("cat ") for p in dev.procs)
+    # Stopped, gone, failed.
+    stopped = _read(dev, tmp_path / "c", path, db_copy=lambda p: df.DbCopy("busy"))
+    assert (stopped.status, stopped.entry) == ("busy", None)
+    gone = _read(dev, tmp_path / "c", path, db_copy=lambda p: df.DbCopy("gone"))
+    assert gone.status == "gone"
+    assert gone.entry.negative
+    failed = _read(dev, tmp_path / "c", path, db_copy=lambda p: df.DbCopy("error"))
+    assert (failed.status, failed.entry) == ("error", None)
+    # A .db name holding JSON: rendered like any file.
+    (kept / "app.db").write_text('{"a": 1}')
+    other = _read(dev, tmp_path / "c", path, db_copy=copy)
+    assert other.status == "read"
+    assert other.entry.meta["label"] != "sqlite"
+
+
 def test_sqlite_too_big_and_skip(tmp_path, monkeypatch):
     main, _wal = _wal_db(tmp_path)
     path = "/data/data/com.x/databases/app.db"

@@ -19,9 +19,11 @@ Read path (:class:`DeviceFileReader`):
   size, mtime, type; error lines become ``gone`` / ``permission_denied``.
 * **Capped reads**: ``exec-out head -c N+1`` (binary-safe argv, no host
   shell), and the host kills the stream once it has N+1 bytes. SQLite
-  files are copied whole with ``cat`` (main file plus ``-wal``, together at
-  most 16 MB). Every read has a timeout (15 s head, 60 s database) and
-  stops on the turn's cancel event or the tool deadline.
+  files (main file plus ``-wal``, together at most 16 MB) are copied by the
+  caller's ``db_copy`` (``read_device_files``: the Files lens pull core,
+  into a kept version or the quick-look copy, see :class:`DbCopy`), else
+  streamed whole with ``cat``. Every read has a timeout (15 s head, 60 s
+  database) and stops on the turn's cancel event or the tool deadline.
 * **No leases.** Reads change nothing on the device; a held
   :attr:`~sandroid.ai.arbiter.ResourceId.WORLD` lease (snapshot restore,
   emulator restart) makes the tool answer ``busy`` instead.
@@ -29,7 +31,8 @@ Read path (:class:`DeviceFileReader`):
 Cache (``<session>/ai/content_cache/<sha1(path)>/``, folder 0700, files
 0600, each written atomically): ``meta.json`` (path, serial, row ``last``,
 device mtime and size, ``read_at``, kind, truncated, root mode),
-``raw.bin`` (text files; database copies are not kept), ``match.txt`` (the
+``raw.bin`` (text files; databases: ``meta.json``'s ``copy`` names the
+pulled evidence copy, nothing is copied in here), ``match.txt`` (the
 full decoded text, searched locally, never sent to the model) and
 ``digest.txt`` (the rendering shown). An entry is stale when the row's
 last content change is newer than the one it was read for, the device
@@ -1065,6 +1068,76 @@ def remember_unreadable(
     return write_entry(root, path, meta, digest="", match="")
 
 
+@dataclass
+class DbCopy:
+    """A database copied to the host for ``read_device_files``.
+
+    Attributes:
+        status: ``read``, ``gone``, ``cancelled`` / ``deadline`` / ``busy``
+            (stopped, nothing kept) or ``error``.
+        file: The local copy's main file (its ``-wal`` / ``-journal`` next
+            to it) when ``read``.
+        bytes: Bytes pulled (0 when the device hashes matched a kept
+            version and nothing was pulled).
+        source: ``version`` or ``quicklook``.
+        version: The version folder's name (``version``).
+        detail: The error text.
+    """
+
+    status: str
+    file: Path | None = None
+    bytes: int = 0
+    source: str = ""
+    version: str | None = None
+    detail: str = ""
+
+
+def _cache_db_copy(
+    root: Path,
+    path: str,
+    meta: dict[str, Any],
+    got: DbCopy,
+    used: int,
+    sqlite: str,
+    cap: int,
+    negative: Callable[[str, int], FileOutcome],
+) -> FileOutcome:
+    """The cache entry of a database pulled into the evidence (*got*); a
+    copy that is no database after all (``x.db`` holding JSON) is rendered
+    like any file.
+    """
+    from sandroid.ai.row_classifier import render_content
+
+    used += got.bytes
+    if got.status in ("cancelled", "deadline", "busy"):
+        return FileOutcome(got.status, used)
+    if got.status == "gone":
+        return negative("gone", used)
+    if got.status != "read" or got.file is None or not got.file.is_file():
+        logger.debug(f"read_device_files: pulling {path} failed: {got.detail}")
+        return FileOutcome("error", used)
+    meta.update(copy=str(got.file), copy_source=got.source, copy_version=got.version)
+    with open(got.file, "rb") as f:
+        head = f.read(cap + 1)
+    files: dict[str, bytes] = {}
+    if head.startswith(_SQLITE_MAGIC):
+        rendered = render_content(path, db=got.file, sqlite=sqlite)
+        truncated = False
+    else:
+        rendered = render_content(path, head[:cap], size=got.file.stat().st_size)
+        truncated = len(head) > cap
+        if rendered.kind != "binary":
+            files[_RAW] = head[:cap]
+    status = "binary" if rendered.kind == "binary" else "read"
+    meta.update(
+        kind=rendered.kind, label=rendered.label, truncated=truncated, status=status
+    )
+    entry = write_entry(
+        root, path, meta, digest=rendered.digest, match=rendered.match, files=files
+    )
+    return FileOutcome(status, used, entry)
+
+
 def read_into_cache(
     reader: DeviceFileReader,
     root: Path,
@@ -1077,11 +1150,18 @@ def read_into_cache(
     sqlite: str = "sample",
     budget_left: int | None = None,
     world: str | None = None,
+    db_copy: Callable[[str], DbCopy] | None = None,
 ) -> FileOutcome:
     """Read one regular file (stat *st*) and write its cache entry.
 
     Unreadable outcomes (gone, permission denied, too big, SQLite skipped)
     write a negative entry.
+
+    *db_copy*: how a SQLite database is copied to the host (``path ->``
+    :class:`DbCopy`): ``read_device_files`` pulls it into the session's
+    evidence (a kept version or the quick-look copy) and the digest is
+    rendered from that copy (the entry's ``copy``); without it the
+    database is streamed with ``cat`` into a throwaway temp copy.
     """
     from sandroid.ai.row_classifier import render_content
 
@@ -1142,6 +1222,10 @@ def read_into_cache(
             return negative("too_big", used)
         if budget_left is not None and used + total > budget_left:
             return FileOutcome("budget", used)
+        if db_copy is not None:
+            return _cache_db_copy(
+                root, path, meta, db_copy(path), used, sqlite, cap, negative
+            )
         main = reader.cat(path, DB_COPY_CAP)
         used += len(main.data)
         if main.stop:
@@ -1209,6 +1293,7 @@ __all__ = [
     "DB_COPY_CAP",
     "NEGATIVE_STATUSES",
     "CacheEntry",
+    "DbCopy",
     "DeviceFileReader",
     "FileOutcome",
     "Stat",
