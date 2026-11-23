@@ -476,6 +476,21 @@ def _is_watched(path: str, watched: set[str]) -> bool:
         return False
 
 
+def _keeps_versions(path: str, watched: set[str]) -> bool:
+    """A path whose database pulls become kept versions: a ★ path, or one
+    that already has kept versions (it was watched before) -- the
+    Inspector shows the newest version then, so the AI reads that copy too.
+    """
+    if _is_watched(path, watched):
+        return True
+    try:
+        from sandroid.core import watchlist_store
+
+        return bool(watchlist_store.version_dirs(path))
+    except Exception:
+        return False
+
+
 def _db_puller(
     serial: str,
     should_stop: Any,
@@ -484,8 +499,9 @@ def _db_puller(
 ) -> Any:
     """``path ->`` :class:`~sandroid.ai.device_files.DbCopy`: pull a
     database (+ ``-wal`` / ``-journal``) through the Files lens's pull core,
-    pinned to *serial*: a new version of a watched file (``trigger: "ai"``;
-    no copy when the device hashes match the newest version), else the
+    pinned to *serial*: a new version of a watched file or of one with
+    kept versions (``trigger: "ai"``; no copy when the device hashes match
+    the newest version), else the
     file's one quick-look copy (it replaces the analyst's). The reads are
     noted, so the monitor does not count them as the app's activity.
     """
@@ -498,7 +514,7 @@ def _db_puller(
         stop = should_stop()
         if stop:
             return df.DbCopy(stop)
-        keep = _is_watched(path, watched)
+        keep = _keeps_versions(path, watched)
         members = [path, *(path + s for s in watch_pull.SQLITE_COMPANIONS)]
         t0 = time.time()
         try:

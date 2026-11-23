@@ -380,6 +380,22 @@ def test_a_watched_database_gets_a_new_version_then_a_check(env):
     assert watchlist_store.version_checks(P_DB)
 
 
+def test_a_database_with_kept_versions_reads_a_new_version(env):
+    """A path that was watched before (kept versions, no longer starred):
+    the AI pulls a version too, so it and the Inspector see the same copy.
+    """
+    from sandroid.core import watchlist_store
+
+    env.rows[4]["watched"] = True
+    device_content.read_device_files(keys=[P_DB], only_missing=False)
+    env.rows[4]["watched"] = False
+    env.dev.mtimes[P_DB] += 1
+    again = device_content.read_device_files(keys=[P_DB], only_missing=False)
+    assert again["databases_pulled"][0]["kept_as"] == "version"
+    assert watchlist_store.quicklook_file(P_DB) is None
+    assert len(watchlist_store.version_dirs(P_DB)) == 1  # same bytes: a check
+
+
 def test_an_old_database_entry_without_a_copy_is_read_again(env):
     device_content.read_device_files(keys=[P_DB])
     entry = df.load_entry(P_DB, env.root)
