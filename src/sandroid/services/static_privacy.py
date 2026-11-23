@@ -26,7 +26,9 @@ words ("sent to X", "stored on device") are used only for observed hits.
 from __future__ import annotations
 
 import importlib.util
+import json
 import logging
+import re
 import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -54,6 +56,11 @@ CAPS: dict[str, int] = {
     "findings": 20,
     "keys": 40,
     "notes": 10,
+    # Sandroid's own caps beyond the shared reference (summary_version 1):
+    # short lists inside rows, SDKs, findings, consent and coverage.
+    "row_lists": 20,
+    "cmps": 10,
+    "string": 500,
 }
 #: The summary written into meta.json (indent 2, nested under
 #: ``insight.summary``) stays at or below this many bytes.
@@ -373,16 +380,15 @@ def _summarize(section: dict[str, Any]) -> dict[str, Any] | None:
         return items[:n]
 
     errors = [str(e) for e in _l(section.get("errors"))]
-    if (
-        section.get("schema_version") != SUPPORTED_SCHEMA
-        or section.get("status") == "failure"
-    ):
-        return {
+    schema = section.get("schema_version")
+    if not _is_supported(schema) or section.get("status") == "failure":
+        stub = {
             "summary_version": SUMMARY_VERSION,
-            "schema_version": section.get("schema_version"),
+            "schema_version": schema if type(schema) is int else None,
             "status": section.get("status"),
             "errors": errors[: CAPS["errors"]],
         }
+        return _clip_strings(stub)[0]
     rows_all = section.get("data_safety", {}).get("rows")
     all_sites = section.get("call_sites")
     parts = (
@@ -402,25 +408,39 @@ def _summarize(section: dict[str, Any]) -> dict[str, Any] | None:
     ):
         return None
     by_id = {c.get("id"): c for c in all_sites}
+    small = CAPS["row_lists"]
     out_rows: list[dict[str, Any]] = []
+    # Order-preserving lists with a set beside each: linear, not quadratic.
     wanted: list[str] = []
+    wanted_set: set[str] = set()
     for r in cap(rows_all, CAPS["rows"]):
         ids: list[str] = []
+        ids_set: set[str] = set()
         for e in _l(r.get("evidence")):
             for i in _l(_d(e).get("call_site_ids")):
-                if i in by_id and i not in ids:
+                if i in by_id and i not in ids_set:
+                    ids_set.add(i)
                     ids.append(i)
         kept = cap(ids, CAPS["row_call_site_ids"])
         for i in kept:
-            if i not in wanted:
+            if i not in wanted_set:
+                wanted_set.add(i)
                 wanted.append(i)
         hint = r.get("sharing_hint")
+        row = {k: r.get(k) for k in _ROW_KEEP}
+        for key in ("permissions", "sdks_collecting", "purpose_hints", "compliance"):
+            if isinstance(row[key], list):
+                row[key] = cap(row[key], small)
         out_rows.append(
             {
-                **{k: r.get(k) for k in _ROW_KEEP},
+                **row,
                 "origins": cap(r.get("origins"), CAPS["row_origins"]),
                 "sharing_hint": (
-                    {k: hint.get(k) for k in ("value", "confidence", "sdk_ids")}
+                    {
+                        "value": hint.get("value"),
+                        "confidence": hint.get("confidence"),
+                        "sdk_ids": cap(hint.get("sdk_ids"), small),
+                    }
                     if isinstance(hint, dict)
                     else None
                 ),
@@ -449,6 +469,44 @@ def _summarize(section: dict[str, Any]) -> dict[str, Any] | None:
             "writes": ch.get("writes"),
         }
 
+    def sdk(s: dict[str, Any]) -> dict[str, Any]:
+        out_sdk = {k: s.get(k) for k in _SDK_KEEP}
+        out_sdk["recipient_labels"] = cap(s.get("recipient_labels"), small)
+        out_sdk["flags"] = cap(s.get("flags"), small)
+        out_sdk["collects"] = [
+            {k: c.get(k) for k in ("data_type", "item", "mode", "status", "source")}
+            for c in cap(s.get("collects"), small)
+            if isinstance(c, dict)
+        ]
+        return out_sdk
+
+    def finding(f: Any) -> dict[str, Any]:
+        f = _d(f)
+        ev = _d(f.get("evidence"))
+        return {
+            "id": f.get("id"),
+            "title": f.get("title"),
+            "severity": f.get("severity"),
+            "confidence": f.get("confidence"),
+            "summary": f.get("summary"),
+            "data_types": cap(ev.get("data_types"), small),
+            "sdk_ids": cap(ev.get("sdk_ids"), small),
+            "call_site_count": len(_l(ev.get("call_site_ids"))),
+            "compliance": cap(f.get("compliance"), small),
+        }
+
+    findings = [finding(f) for f in cap(section["findings"], CAPS["findings"])]
+    # Only the references the kept rows and findings name.
+    referenced = {
+        str(i) for item in [*out_rows, *findings] for i in _l(item.get("compliance"))
+    }
+    refs = {
+        str(k): {kk: _d(v).get(kk) for kk in ("framework", "display", "title", "url")}
+        for k, v in section["compliance_refs"].items()
+        if str(k) in referenced
+    }
+    if len(refs) < sum(1 for k in section["compliance_refs"] if str(k) in referenced):
+        truncated = True
     generator = section["generator"]
     app = section["app"]
     coverage = section["coverage"]
@@ -478,25 +536,13 @@ def _summarize(section: dict[str, Any]) -> dict[str, Any] | None:
         "rows": out_rows,
         "call_sites": [_compact_site(by_id[i]) for i in wanted if i in kept_sites],
         "sdks": [
-            {
-                **{k: s.get(k) for k in _SDK_KEEP if k != "collects"},
-                "collects": [
-                    {
-                        k: c.get(k)
-                        for k in ("data_type", "item", "mode", "status", "source")
-                    }
-                    for c in _l(s.get("collects"))
-                    if isinstance(c, dict)
-                ],
-            }
-            for s in cap(section["sdks"], CAPS["sdks"])
-            if isinstance(s, dict)
+            sdk(s) for s in cap(section["sdks"], CAPS["sdks"]) if isinstance(s, dict)
         ],
         "consent": {
             "verdict": consent.get("verdict"),
             "cmps": [
                 {k: _d(c).get(k) for k in ("id", "name", "confidence")}
-                for c in _l(consent.get("cmps"))
+                for c in cap(consent.get("cmps"), CAPS["cmps"])
             ],
             "tcf": io(consent.get("tcf")),
             "gpp": io(consent.get("gpp")),
@@ -509,42 +555,87 @@ def _summarize(section: dict[str, Any]) -> dict[str, Any] | None:
                     "origin": _d(c).get("origin"),
                     "call_site_count": len(_l(_d(c).get("call_site_ids"))),
                 }
-                for c in _l(consent.get("controls"))
+                for c in cap(consent.get("controls"), small)
             ],
         },
         "manifest_flags": [
             {k: _d(f).get(k) for k in ("key", "sdk_id", "value", "state", "effect")}
             for f in cap(section.get("manifest_flags"), CAPS["flags"])
         ],
-        "findings": [
-            {
-                "id": _d(f).get("id"),
-                "title": _d(f).get("title"),
-                "severity": _d(f).get("severity"),
-                "confidence": _d(f).get("confidence"),
-                "summary": _d(f).get("summary"),
-                "data_types": _l(_d(_d(f).get("evidence")).get("data_types")),
-                "sdk_ids": _l(_d(_d(f).get("evidence")).get("sdk_ids")),
-                "call_site_count": len(
-                    _l(_d(_d(f).get("evidence")).get("call_site_ids"))
-                ),
-                "compliance": _l(_d(f).get("compliance")),
-            }
-            for f in cap(section["findings"], CAPS["findings"])
-        ],
-        "compliance_refs": {
-            str(k): {
-                kk: _d(v).get(kk) for kk in ("framework", "display", "title", "url")
-            }
-            for k, v in section["compliance_refs"].items()
-        },
+        "findings": findings,
+        "compliance_refs": refs,
         "coverage": {
             **{k: coverage.get(k) for k in _COVERAGE_KEEP},
+            "secondary_code": cap(coverage.get("secondary_code"), small),
+            "code_outside_dex": cap(coverage.get("code_outside_dex"), small),
             "notes": cap(coverage.get("notes"), CAPS["notes"]),
         },
     }
-    out["truncated"] = truncated
-    return out
+    out, clipped = _clip_strings(out)
+    out["truncated"] = truncated or clipped
+    return _fit(out)
+
+
+def _is_supported(schema: Any) -> bool:
+    """``schema_version`` is exactly the int 1 (not ``True``, not ``"1"``)."""
+    return type(schema) is int and schema == SUPPORTED_SCHEMA
+
+
+def meta_bytes(summary: Any) -> int:
+    """Bytes of ``summary`` as written in meta.json (indent 2, nested)."""
+    doc = {"insight": {"summary": {SECTION_KEY: summary}}}
+    return len(json.dumps(doc, indent=2, ensure_ascii=False).encode())
+
+
+def _clip_strings(value: Any) -> tuple[Any, bool]:
+    """Every string cut to ``CAPS["string"]`` characters; ``(value, cut)``."""
+    limit = CAPS["string"]
+    if isinstance(value, str):
+        if len(value) > limit:
+            return value[: limit - 1] + "…", True
+        return value, False
+    if isinstance(value, dict):
+        out, cut = {}, False
+        for k, v in value.items():
+            out[k], c = _clip_strings(v)
+            cut = cut or c
+        return out, cut
+    if isinstance(value, list):
+        items, cut = [], False
+        for v in value:
+            item, c = _clip_strings(v)
+            items.append(item)
+            cut = cut or c
+        return items, cut
+    return value, False
+
+
+def _fit(out: dict[str, Any]) -> dict[str, Any]:
+    """Enforce :data:`SIZE_LIMIT`: drop the call sites, then the rows'
+    evidence, then their origins; as a last resort a stub that says so.
+    """
+    if meta_bytes(out) <= SIZE_LIMIT:
+        return out
+    out["truncated"] = True
+    out["call_sites"] = []
+    for row in out["rows"]:
+        row["call_site_ids"] = []
+    if meta_bytes(out) <= SIZE_LIMIT:
+        return out
+    for row in out["rows"]:
+        row["evidence"] = []
+    if meta_bytes(out) <= SIZE_LIMIT:
+        return out
+    for row in out["rows"]:
+        row["origins"] = []
+    if meta_bytes(out) <= SIZE_LIMIT:
+        return out
+    return {
+        "summary_version": SUMMARY_VERSION,
+        "schema_version": out.get("schema_version"),
+        "status": "failure",
+        "errors": ["the privacy summary is over the size limit"],
+    }
 
 
 def _compact_evidence(e: dict[str, Any]) -> dict[str, Any]:
@@ -582,6 +673,9 @@ def _compact_site(c: dict[str, Any]) -> dict[str, Any]:
 #: Words of the ``no_insight`` state (the same hint as TRACKERS & SDKs).
 NO_INSIGHT_WORDS = "press a to run static analysis (cached per APK)"
 NOT_ANALYSED_WORDS = "privacy not analysed in the last static analysis"
+#: Status of the stub kept for a section Sandroid could not read.
+UNREADABLE = "unreadable"
+UNREADABLE_WORDS = "the privacy section of the last static analysis could not be read"
 
 _LAYER_LOCK = threading.Lock()
 _LAYER_CACHE: bool | None = None
@@ -628,7 +722,8 @@ def summary_of(static: Any) -> dict[str, Any] | None:
 def privacy_state(static: Any) -> tuple[str, str]:
     """``(state, words)`` of a :class:`StaticOverview` (design §4.4).
 
-    States: ``no_insight``, ``not_analysed``, ``failed``, ``unsupported``,
+    States: ``no_insight``, ``not_analysed``, ``unreadable``, ``failed``,
+    ``unsupported``,
     ``analysed``. The words are the sentence a view shows for that state
     (for ``analysed``: ``""``, or "partial: <errors>").
     """
@@ -654,25 +749,52 @@ def privacy_state(static: Any) -> tuple[str, str]:
 
 def state_of_summary(summary: dict[str, Any]) -> tuple[str, str]:
     """``(state, words)`` of a summary dict (never ``no_insight``)."""
+    errors = [str(e) for e in _l(summary.get("errors")) if e]
+    if summary.get("status") == UNREADABLE:
+        return "unreadable", UNREADABLE_WORDS
     if summary.get("status") == "failure":
-        errors = [str(e) for e in _l(summary.get("errors")) if e]
         first = errors[0] if errors else "no reason given"
         return "failed", f"privacy analysis failed: {first}; press a to retry"
     schema = summary.get("schema_version")
     version = summary.get("summary_version")
-    if schema != SUPPORTED_SCHEMA or (
-        isinstance(version, int) and version > SUMMARY_VERSION
-    ):
-        fmt = schema if schema != SUPPORTED_SCHEMA else f"summary {version}"
+    if type(version) is int and version > SUMMARY_VERSION:
         return (
             "unsupported",
-            f"privacy section from a newer Dexray Insight (format {fmt}); "
+            f"privacy summary from a newer Sandroid (summary {version}); "
             "update Sandroid",
         )
+    if not _is_supported(schema):
+        if type(schema) is int and schema > SUPPORTED_SCHEMA:
+            words = f"privacy section from a newer Dexray Insight (format {schema})"
+            return "unsupported", words + "; update Sandroid"
+        return "unsupported", "privacy section in an unknown format"
     if summary.get("status") == "partial":
-        errors = [str(e) for e in _l(summary.get("errors")) if e]
         return "analysed", "partial: " + ("; ".join(errors[:3]) or "some steps failed")
     return "analysed", ""
+
+
+def unreadable_stub(results: Any) -> dict[str, Any] | None:
+    """What meta.json keeps when Insight wrote a privacy section that
+    :func:`privacy_summary` could not read (``None`` when there is none:
+    the key is absent or null).
+    """
+    section = _section_of(results)
+    if section is None:
+        return None
+    schema = section.get("schema_version") if isinstance(section, dict) else None
+    return {
+        "summary_version": SUMMARY_VERSION,
+        "schema_version": schema if type(schema) is int else None,
+        "status": UNREADABLE,
+        "errors": ["Sandroid could not read the privacy section"],
+    }
+
+
+def report_words(words: str) -> str:
+    """State words without the TUI's key hint (``; press a ...``), for the
+    report and the AI tool.
+    """
+    return re.sub(r";\s*press a\b.*$", "", str(words or "")).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -720,11 +842,10 @@ def via_text(summary: dict[str, Any], row: dict[str, Any]) -> tuple[str, bool]:
         if word not in words:
             words.append(word)
     documented = False
-    if not words:
-        collecting = [names.get(str(s), str(s)) for s in _l(row.get("sdks_collecting"))]
-        if collecting:
-            words = [", ".join(collecting) + " (SDK documents collection)"]
-            documented = True
+    collecting = [names.get(str(s), str(s)) for s in _l(row.get("sdks_collecting"))]
+    if not words and collecting:
+        words = [", ".join(collecting) + " (SDK documents collection)"]
+        documented = True
     parts = [", ".join(words)] if words else []
     n = row.get("call_site_count")
     if isinstance(n, int) and n > 0:
@@ -734,6 +855,9 @@ def via_text(summary: dict[str, Any], row: dict[str, Any]) -> tuple[str, bool]:
         parts.append(
             ", ".join(perms[:2]) + (f" +{len(perms) - 2}" if len(perms) > 2 else "")
         )
+    if not documented and collecting and row.get("status") == "likely_collected":
+        # The row is SDK-documented: name the SDKs, not only the code origins.
+        parts.append("documented by " + ", ".join(collecting))
     return " · ".join(parts) or "—", documented
 
 

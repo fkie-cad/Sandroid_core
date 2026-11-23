@@ -1755,6 +1755,16 @@ def test_analysis_writes_a_static_timeline_line(
         lines.append((src, kind, kw))
 
     monkeypatch.setattr(timeline, "emit", emit)
+    from sandroid.services import static_privacy
+
+    derived = []
+    original = static_privacy.privacy_summary
+
+    def counting(results):
+        derived.append(1)
+        return original(results)
+
+    monkeypatch.setattr(static_privacy, "privacy_summary", counting)
     analyzer = _analyzer(monkeypatch, tmp_path, fake_asam)
     apk = tmp_path / "app.apk"
     apk.write_bytes(b"apk-bytes")
@@ -1775,7 +1785,10 @@ def test_analysis_writes_a_static_timeline_line(
     assert kw["data"]["package"] == PKG
     assert kw["data"]["privacy_analysed"] is True
     assert kw["data"]["privacy_counts"]["likely_collected"] == 5
-    assert "12 data types the code can access" in kw["summary"]
+    assert "(privacy: 12 data types (5 SDK-documented, 3 code can access))" in (
+        kw["summary"]
+    )
+    assert derived == [1]  # recorded once, reused by the timeline line
 
 
 def test_insight1_uses_legacy_call(monkeypatch, tmp_path, cache_root):

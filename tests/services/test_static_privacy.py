@@ -296,9 +296,27 @@ def test_a_crash_in_privacy_summary_keeps_the_tracker_summary(
     monkeypatch.setattr(sp, "privacy_summary", boom)
     key = ais.record_insight_result([H1], {**INSIGHT, "privacy_analysis": _section()})
     assert key == H1
-    summary = ais.ApkCache().read_meta(key)["insight"]["summary"]
-    assert summary["privacy_analysis"] is None
+    meta = ais.ApkCache().read_meta(key)
+    summary = meta["insight"]["summary"]
+    # The section was there: "could not be read", never "not analysed".
+    assert summary["privacy_analysis"]["status"] == "unreadable"
     assert summary["tracker_analysis"]["detected_trackers"][0]["name"] == "Adjust"
+
+
+def test_a_malformed_section_never_reads_switched_off(cache_root) -> None:
+    broken = {**_section(), "call_sites": "not a list"}
+    key = ais.record_insight_result([H1], {**INSIGHT, "privacy_analysis": broken})
+    meta = ais.ApkCache().read_meta(key)
+    meta["insight"]["privacy_layer"] = True  # an Insight with the layer
+    static = StaticOverview(package=PKG, meta=meta)
+    static.set_insight(ais.load_insight_results(meta))
+    state, words = sp.privacy_state(static)
+    assert state == "unreadable"
+    assert words == sp.UNREADABLE_WORDS
+    assert "switched off" not in words
+    # A null section is still "not analysed" (the module did not run).
+    assert sp.unreadable_stub({"privacy_analysis": None}) is None
+    assert sp.unreadable_stub({}) is None
 
 
 # ---------------------------------------------------------------------------
@@ -338,6 +356,15 @@ def test_states_and_their_words(monkeypatch) -> None:
         assert "(format 2)" in words
         partial = {**_summary(), "status": "partial", "errors": ["sdk step"]}
         assert sp.privacy_state(_static(partial)) == ("analysed", "partial: sdk step")
+        for odd in ("1", True, 0, None):
+            garbled = {**_summary(), "schema_version": odd}
+            assert sp.privacy_state(_static(garbled)) == (
+                "unsupported",
+                "privacy section in an unknown format",
+            )
+        newer_sandroid = {**_summary(), "summary_version": 2}
+        _state, words = sp.privacy_state(_static(newer_sandroid))
+        assert words.startswith("privacy summary from a newer Sandroid (summary 2)")
     finally:
         sp.reset_privacy_layer_cache()
 
@@ -483,7 +510,11 @@ def test_row_sdks_and_report_rows() -> None:
     assert len(rows) == 12
     ids = next(r for r in rows if r["data_type"] == "identifiers.other")
     assert ids["static"] == "SDK documents it"
-    assert ids["via"] == "Adjust, Braze, unattributed · 4 call sites · AD_ID"
+    assert ids["via"] == (
+        "Adjust, Braze, unattributed · 4 call sites · AD_ID · documented by "
+        "Google Analytics for Firebase, Firebase Crashlytics, Google Mobile Ads "
+        "(AdMob)"
+    )
     assert len(ids["call_sites"]) == 2
     assert ids["seen"] == "not checked"
     via, documented = sp.via_text(summary, summary["rows"][-2])  # diagnostics
@@ -546,3 +577,96 @@ def test_service_imports_no_ui_and_no_insight() -> None:
     assert imports
     assert not [i for i in imports if "sandroid.tui" in i or "sandroid.ai" in i]
     assert not [i for i in imports if "dexray_insight" in i]
+
+
+def test_report_words_drop_the_key_hint() -> None:
+    assert sp.report_words("privacy analysis failed: oom; press a to retry") == (
+        "privacy analysis failed: oom"
+    )
+    assert sp.report_words(
+        "privacy not analysed in the last static analysis; press a to analyse again"
+    ) == ("privacy not analysed in the last static analysis")
+    assert sp.report_words("partial: x") == "partial: x"
+
+
+def _blown(mutate) -> dict:
+    section = _section()
+    mutate(section)
+    summary = sp.privacy_summary(section)
+    assert summary is not None
+    return summary
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda s: s["coverage"].__setitem__(
+            "secondary_code", [f"assets/x{i:05d}.dex" for i in range(20_000)]
+        ),
+        lambda s: s.__setitem__("errors", ["e" * 200_000] * 3),
+        lambda s: s["consent"].__setitem__(
+            "controls", [copy.deepcopy(s["consent"]["controls"][0])] * 5_000
+        ),
+        lambda s: s["sdks"][0].__setitem__(
+            "collects", [copy.deepcopy(s["sdks"][0]["collects"][0])] * 500
+        ),
+        lambda s: s["compliance_refs"].update(
+            {f"X-{i}": {"framework": "x", "display": "x" * 400} for i in range(3_000)}
+        ),
+        lambda s: s["findings"].__setitem__(
+            0, {**s["findings"][0], "summary": "y" * 100_000}
+        ),
+    ],
+    ids=["secondary_code", "errors", "controls", "collects", "refs", "string"],
+)
+def test_uncapped_inputs_stay_under_the_size_limit(mutate, request) -> None:
+    summary = _blown(mutate)
+    assert _meta_bytes(summary) <= sp.SIZE_LIMIT
+    # Unreferenced compliance refs are dropped, not truncated.
+    assert summary["truncated"] is ("refs" not in request.node.callspec.id)
+    assert summary["status"] == "success"
+    # Only references the kept rows and findings name are kept.
+    named = {i for r in summary["rows"] for i in r["compliance"]} | {
+        i for f in summary["findings"] for i in f["compliance"]
+    }
+    assert set(summary["compliance_refs"]) <= named
+
+
+def test_the_final_guard_drops_parts_and_then_gives_a_stub() -> None:
+    summary = sp.privacy_summary(_section())
+    summary["call_sites"] = [{"x": "y" * 400}] * 2_000  # 800 KB
+    fitted = sp._fit(copy.deepcopy(summary))
+    assert fitted["call_sites"] == []
+    assert fitted["truncated"] is True
+    assert all(r["call_site_ids"] == [] for r in fitted["rows"])
+    assert _meta_bytes(fitted) <= sp.SIZE_LIMIT
+    summary["call_sites"] = []
+    summary["rows"] = [{"origins": [], "evidence": [], "x": "z" * 400}] * 2_000
+    stub = sp._fit(summary)
+    assert stub["status"] == "failure"
+    assert stub["errors"] == ["the privacy summary is over the size limit"]
+    assert sp.privacy_state(_static(stub))[0] == "failed"
+    huge = {"schema_version": 1, "status": "failure", "errors": ["e" * 2_000_000]}
+    assert _meta_bytes(sp.privacy_summary(huge)) < 2_000
+
+
+def test_twenty_thousand_call_sites_are_fast() -> None:
+    import time
+
+    section = _section()
+    base = section["call_sites"][5]
+    sites = []
+    for i in range(20_000):
+        c = copy.deepcopy(base)
+        c["id"] = f"cs-{i + 1:05d}"
+        sites.append(c)
+    section["call_sites"] = sites
+    ids = [c["id"] for c in sites]
+    for row in section["data_safety"]["rows"]:
+        row["evidence"] = [{**row["evidence"][0], "call_site_ids": ids}]
+    start = time.perf_counter()
+    summary = sp.privacy_summary(section)
+    elapsed = time.perf_counter() - start
+    assert summary["counts"]["call_sites"] == 20_000
+    assert len(summary["call_sites"]) == sp.CAPS["row_call_site_ids"]
+    assert elapsed < 1.0, f"{elapsed:.2f} s"

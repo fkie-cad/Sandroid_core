@@ -1162,13 +1162,19 @@ class StaticAnalysis(DataGatherBase):
             results = analysis_results if isinstance(analysis_results, dict) else {}
             general = (results.get("apk_overview") or {}).get("general_info") or {}
             package = general.get("package_name") or self.last_analysed_app
-            summary = privacy_summary(results)
+            summary = self._recorded_privacy_summary(apk_key)
+            if summary is False:  # nothing recorded: derive it here
+                summary = privacy_summary(results)
             state = state_of_summary(summary)[0] if summary else "not_analysed"
             counts = (summary or {}).get("counts") if state == "analysed" else None
             if state != "analysed":
                 privacy = "privacy not analysed" if not summary else f"privacy {state}"
             elif counts and counts.get("rows"):
-                privacy = f"privacy: {counts['rows']} data types the code can access"
+                privacy = (
+                    f"privacy: {counts['rows']} data types "
+                    f"({counts.get('likely_collected') or 0} SDK-documented, "
+                    f"{counts.get('may_be_collected') or 0} code can access)"
+                )
             else:
                 privacy = "privacy: no data types found by static analysis"
             timeline.emit(
@@ -1189,6 +1195,22 @@ class StaticAnalysis(DataGatherBase):
             )
         except Exception as e:
             logger.debug(f"Static analysis timeline line failed: {e}")
+
+    def _recorded_privacy_summary(self, apk_key: str | None):
+        """The privacy summary this run recorded in meta.json (``None`` when
+        it recorded none), or ``False`` when nothing was recorded at all.
+        """
+        if not apk_key:
+            return False
+        try:
+            from sandroid.services.app_info_service import load_insight_results
+
+            insight = load_insight_results(self._apk_cache().read_meta(apk_key))
+        except Exception:
+            return False
+        if insight is None:
+            return False
+        return insight.get("privacy_analysis")
 
     def _summary_line(self, security_file: str | None, results_dir: str) -> str:
         """Findings count and where the results are (N6-V6: they appeared

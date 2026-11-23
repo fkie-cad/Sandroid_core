@@ -2716,14 +2716,24 @@ def security_findings_text(found: Any) -> str | None:
 
 def _safe_privacy_summary(results: dict[str, Any]) -> dict[str, Any] | None:
     """:func:`~sandroid.services.static_privacy.privacy_summary`, isolated:
-    any failure there is ``None`` (not analysed), never a lost record.
+    any failure there never costs the rest of the record. ``None`` only when
+    the run has no privacy section; a section that could not be read keeps
+    an ``unreadable`` stub (never "not analysed" or "switched off").
     """
     try:
-        from sandroid.services.static_privacy import privacy_summary
+        from sandroid.services import static_privacy
 
-        return privacy_summary(results)
+        summary = static_privacy.privacy_summary(results)
+        if summary is None:
+            summary = static_privacy.unreadable_stub(results)
+        return summary
     except Exception:
         logger.debug("static privacy summary failed", exc_info=True)
+    try:
+        from sandroid.services.static_privacy import unreadable_stub
+
+        return unreadable_stub(results)
+    except Exception:
         return None
 
 
