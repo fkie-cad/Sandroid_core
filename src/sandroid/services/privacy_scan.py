@@ -3009,6 +3009,7 @@ class _BodyText:
         self.text = ""
         self.data = b""
         self.ctype = ""
+        self._nodes: list | None = None
         if not self.ok:
             return
         data, _truncated, decoded = body_bytes(body)
@@ -3020,7 +3021,6 @@ class _BodyText:
         self.data = data
         self.text = str(body.get("content") or "")[: cm.BODY_SCAN_CAP]
         self.ctype = cm.content_type(detail, side).lower()
-        self._nodes: list | None = None
 
     @property
     def nodes(self) -> list:
