@@ -708,6 +708,123 @@ def test_stop_worker_failure_still_returns_to_idle(controller, monkeypatch):
     assert indicator == [False]
 
 
+def _sweep_calls(monkeypatch) -> list[dict]:
+    """Patch ``privacy_scan.sweep_after_run``; its calls, with the thread."""
+    import threading
+
+    from sandroid.services import privacy_scan
+
+    calls: list[dict] = []
+
+    def sweep(package=None, serial=None, *, run_id=None, wait=0.0):
+        calls.append(
+            {
+                "package": package,
+                "serial": serial,
+                "run_id": run_id,
+                "wait": wait,
+                "thread": threading.current_thread().name,
+            }
+        )
+        return True
+
+    monkeypatch.setattr(privacy_scan, "sweep_after_run", sweep)
+    return calls
+
+
+def test_stopping_a_recording_sweeps_the_apps_data_on_its_own_thread(
+    controller, monkeypatch
+):
+    """The end-of-recording privacy file sweep lost its caller in the
+    Rewind redesign: stopping a recording sweeps the recorded app's data
+    folders again, on a worker thread (never the UI thread).
+    """
+    import threading
+    import time as _time
+    from types import SimpleNamespace
+
+    from sandroid.services.privacy_scan import SWEEP_WAIT_S
+
+    calls = _sweep_calls(monkeypatch)
+    controller._collect_changes = lambda rec, name: None
+    controller._late_writes = lambda rec, wait=None: None
+    controller._get_task_service = lambda: SimpleNamespace(unregister=lambda _n: None)
+    monkeypatch.setattr(type(controller), "_emit_phase",
+                        staticmethod(lambda *a, **k: 3))  # fmt: skip
+    rec = _rec()
+    controller._rec = rec
+    controller._state = "stopping"
+    controller._stop_worker(rec, open_review=False)
+    deadline = _time.monotonic() + 5
+    while not calls and _time.monotonic() < deadline:
+        _time.sleep(0.01)
+    assert calls == [
+        {
+            "package": "org.x",
+            "serial": "emulator-5560",
+            "run_id": None,
+            "wait": SWEEP_WAIT_S,
+            "thread": "rewind-privacy-sweep",
+        }
+    ]
+    assert calls[0]["thread"] != threading.main_thread().name
+    while controller._sweeping.is_set() and _time.monotonic() < deadline:
+        _time.sleep(0.01)
+    assert not controller._sweeping.is_set()
+    # Quitting: no sweep on the way out.
+    calls.clear()
+    controller._quitting = True
+    controller._state = "stopping"
+    controller._stop_worker(rec, open_review=False)
+    _time.sleep(0.1)
+    assert calls == []
+
+
+def test_rewind_replay_sweeps_before_the_run_is_saved_with_its_id(
+    controller, monkeypatch
+):
+    """After a Rewind + Replay the sweep runs before the run is saved and
+    its records carry the run's id (the run's Privacy tab includes them).
+    A plain Rewind (the device back at the start point) sweeps nothing.
+    """
+    calls = _sweep_calls(monkeypatch)
+    order: list[str] = []
+    saved: list = []
+
+    def run(self, replay=False):
+        return rewind.RunOutcome(
+            n=2, mode="rewind-replay" if replay else "rewind", result="replayed"
+        )
+
+    def persist(rec, outcome, run_id=None):
+        order.append("persist")
+        saved.append(run_id)
+        return run_id
+
+    monkeypatch.setattr(rewind.RewindRunner, "run", run)
+    monkeypatch.setattr(controller, "_persist", persist)
+    real = controller._privacy_sweep
+    controller._privacy_sweep = lambda rec, run_id=None: (
+        order.append("sweep"),
+        real(rec, run_id=run_id),
+    )[1]
+    rec = _rec()
+    controller._rec = rec
+    controller._state = "running"
+    out = controller._rewind_worker(rec, True, controller.view)
+    assert order == ["sweep", "persist"]
+    assert out["run_id"] == saved[0]
+    assert [c["run_id"] for c in calls] == [saved[0]]
+    assert calls[0]["package"] == "org.x"
+    # Rewind only: no sweep.
+    calls.clear()
+    order.clear()
+    controller._state = "running"
+    controller._rewind_worker(rec, False, controller.view)
+    assert order == ["persist"]
+    assert calls == []
+
+
 def test_quit_during_a_recording_finalises_it(controller, monkeypatch, tmp_path):
     """N4-B8: quitting while recording left recording.json with stopped=None
     and changed=0; now the capture stops and the recording is finalised.
@@ -828,7 +945,7 @@ def test_snapshot_load_failure_resumes_the_monitor_and_pulls_nothing(
     )
     monkeypatch.setattr(rewind.RewindRunner, "_emit", lambda self, *a, **k: 1)
     monkeypatch.setattr(controller, "_stop_monitor_before_revert", lambda: "cfg")
-    monkeypatch.setattr(controller, "_persist", lambda rec, out: None)
+    monkeypatch.setattr(controller, "_persist", lambda rec, out, run_id=None: None)
     resumed: list = []
     toasts: list = []
     controller._resume_monitor = lambda cfg: resumed.append(cfg) or True

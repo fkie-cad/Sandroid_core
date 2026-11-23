@@ -184,6 +184,10 @@ class RecordingController:
         self._review_watched: set[str] = set()
         #: Serialises the late file list with a Rewind's snapshot load.
         self._list_lock = threading.Lock()
+        #: The end-of-recording privacy file sweep pulls (a Rewind waits).
+        self._sweeping = threading.Event()
+        #: Sandroid quits: no privacy sweep after the recording stops.
+        self._quitting = False
 
     # -- plumbing -------------------------------------------------------------
 
@@ -847,7 +851,43 @@ class RecordingController:
         threading.Thread(
             target=self._late_writes, args=(rec,), name="rewind-late", daemon=True
         ).start()
+        if not self._quitting:
+            self._sweeping.set()
+            threading.Thread(
+                target=self._privacy_sweep,
+                args=(rec,),
+                name="rewind-privacy-sweep",
+                daemon=True,
+            ).start()
         return self.review_dict(rec)
+
+    def _privacy_sweep(self, rec: Any, run_id: str | None = None) -> bool:
+        """Sweep the recorded app's data folders for identity-profile values
+        (an active profile only; worker thread, bounded by ``SWEEP_WAIT_S``).
+
+        After a recording stops (``run_id`` None): on its own thread,
+        holding the list lock, so a Rewind's snapshot load waits for the
+        pulls. After a Rewind + Replay (``run_id``: the run about to be
+        saved): before the run is saved, so its Privacy tab and report list
+        what the app stored; the records carry the run id.
+        """
+        from sandroid.services.privacy_scan import SWEEP_WAIT_S, sweep_after_run
+
+        try:
+            if run_id is not None:
+                return sweep_after_run(
+                    rec.pkg, rec.serial, run_id=run_id, wait=SWEEP_WAIT_S
+                )
+            with self._list_lock:
+                if self._rec is not rec or self._state != "idle":
+                    return False  # a new recording started meanwhile
+                return sweep_after_run(rec.pkg, rec.serial, wait=SWEEP_WAIT_S)
+        except Exception:
+            logger.debug("privacy sweep after the recording failed", exc_info=True)
+            return False
+        finally:
+            if run_id is None:
+                self._sweeping.clear()
 
     def _collect_changes(self, rec: Any, list_name: str) -> None:
         """File-list diff + monitor paths + requests of the record window."""
@@ -1209,18 +1249,25 @@ class RecordingController:
         )
 
     def _rewind_worker(self, rec: Any, replay: bool, view: Any) -> dict[str, Any]:
-        from sandroid.core import rewind
+        from sandroid.core import rewind, run_history
 
         outcome = None
         run_id = None
         try:
+            if self._sweeping.is_set():
+                self._status("Waiting for the privacy file sweep")
             with self._list_lock:
-                pass  # a late file list in progress finishes first
+                pass  # a late file list or privacy sweep finishes first
             runner = rewind.RewindRunner(rec, self._deps(rec, view, replay))
             outcome = runner.run(replay=replay)
             if outcome.monitor_config is not None:
                 self._ui(self._resume_after, outcome.monitor_config)
-            run_id = self._persist(rec, outcome)
+            run_id = run_history.new_run_id()
+            if replay and not self._cancel.is_set():
+                # The replayed app's stored data, before the run is saved.
+                self._status("Sweeping the app's data for profile values")
+                self._privacy_sweep(rec, run_id=run_id)
+            run_id = self._persist(rec, outcome, run_id=run_id)
         except Exception as exc:
             logger.exception("Rewind failed")
             self._ui(self._log_error, f"Rewind failed: {exc}")
@@ -1449,8 +1496,10 @@ class RecordingController:
         t1 = end + rewind.REQUEST_SLACK_S if isinstance(end, (int, float)) else None
         return rewind.in_time(lines, t0, t1)
 
-    def _persist(self, rec: Any, outcome: Any) -> str | None:
-        """Save the Rewind as a run (Sessions lens); returns its id."""
+    def _persist(self, rec: Any, outcome: Any, run_id: str | None = None) -> str | None:
+        """Save the Rewind as a run (Sessions lens); returns its id
+        (``run_id``, else a new one).
+        """
         from sandroid.core import rewind, run_history
         from sandroid.core.timeline import timeline_folder
 
@@ -1477,7 +1526,7 @@ class RecordingController:
             mode_word = (
                 "Rewind + Replay" if outcome.mode == "rewind-replay" else "Rewind"
             )
-            run_id = run_history.new_run_id()
+            run_id = run_id or run_history.new_run_id()
             now = datetime.now().isoformat()
             record = run_history.RunRecord(
                 schema_version=run_history.SCHEMA_VERSION,
@@ -1556,6 +1605,7 @@ class RecordingController:
         without opening Review. Bounded by ``budget`` seconds.
         """
         deadline = time.monotonic() + budget
+        self._quitting = True
         if self._state == "running":
             self.stop_rewind("stopped by quit")
             self._run_done.wait(max(0.0, deadline - time.monotonic()))
