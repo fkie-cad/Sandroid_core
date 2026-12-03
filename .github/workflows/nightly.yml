@@ -60,9 +60,12 @@ jobs:
         }
         run full-1 full -n auto
         run full-2 full -n auto
-        for i in 1 2 3 4 5; do
-          run "quarantine-$i" tests -n auto -- -m quarantine
-        done
+        # With nothing quarantined, pytest collects no tests and exits 1.
+        if grep -rqE 'mark\.quarantine' tests --include='*.py' --exclude=conftest.py; then
+          for i in 1 2 3 4 5; do
+            run "quarantine-$i" tests -n auto -- -m quarantine
+          done
+        fi
         cp "$HOME/.cache/sandroid-tests/flakes.jsonl" .test-results/ 2>/dev/null || true
 
     - name: Report
@@ -149,3 +152,4 @@ jobs:
           !.test-results/latest
         retention-days: 30
         if-no-files-found: ignore
+        include-hidden-files: true

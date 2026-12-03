@@ -1,3 +1,9 @@
 # Pins for tools/test.sh's shared venv (uv pip install -c). The suite is
 # tested on Textual 8.2.x only; bump deliberately, together with the TUI tests.
 textual==8.2.8
+# Our own packages, pinned so that a new upstream release can't turn the
+# nightly red overnight (dexray-insight 2.2.0 did, 2026-11-24). Bump them
+# together with pyproject.toml's lower bounds.
+AndroidFridaManager==2.0.7
+dexray-insight==2.2.0
+dexray-intercept==1.0.1.9
